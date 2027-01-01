@@ -1,0 +1,68 @@
+namespace hemotype.cli
+
+/// The bundled agent skill as (path relative to the skill folder, contents): `SKILL.md` first.
+/// The text is embedded in this binary, so it matches the CLI version.
+pub fn skill_files() -> Vec<(str, str)> {
+    let files: Vec<(str, str)> = []
+    files.push(("SKILL.md", SKILL_MD.clone()))
+    files.push(("references/patterns.md", SKILL_PATTERNS.clone()))
+    files.push(("references/traps.md", SKILL_TRAPS.clone()))
+    files.push(("references/upgrade.md", SKILL_UPGRADE.clone()))
+    files
+}
+
+/// Options of [[install_skill]].
+@derive(Copy, Eq, Show)
+pub struct SkillOpts {
+    /// Also write `.claude/skills/hemotype/`.
+    pub claude: bool = false,
+    /// Overwrite existing files.
+    pub force: bool = false,
+}
+
+/// Writes the skill to `dir/.agents/skills/hemotype/` and, with `claude`, also to `dir/.claude/skills/hemotype/`.
+/// Without `force` it refuses, before writing anything, when a target file exists. Returns the paths written.
+pub fn install_skill(dir: str, opts: SkillOpts) -> Vec<str> needs { std.sys.Fs } fails { CliError } {
+    let roots: Vec<str> = [std.path.join(dir, ".agents/skills/hemotype")]
+    if opts.claude {
+        roots.push(std.path.join(dir, ".claude/skills/hemotype"))
+    }
+    if !opts.force {
+        for root in roots {
+            for f in skill_files() {
+                let target = std.path.join(root, f.0)
+                if std.sys.Fs.exists(target) ?? false {
+                    fail CliError { message: "refusing to overwrite $target (use --force)" }
+                }
+            }
+        }
+    }
+    let written: Vec<str> = []
+    for root in roots {
+        let part: Vec<str> = skill_write(root, skill_files())?
+        for p in part {
+            written.push(p.clone())
+        }
+    }
+    written
+}
+
+priv fn skill_write(root: str, files: Vec<(str, str)>) -> Vec<str> needs { std.sys.Fs } fails { CliError } {
+    let written: Vec<str> = []
+    try {
+        for f in files {
+            let target = std.path.join(root, f.0)
+            std.sys.Fs.make_dir_all(std.path.parent(target) ?? root)?
+            std.sys.write_text(target, f.1)?
+            written.push(target)
+        }
+    } catch {
+        std.sys.IoError { path, .. } => fail CliError { message: "cannot write $path" }
+    }
+    written
+}
+
+/// The last line `hemotype new` prints.
+pub fn new_done_message(target: str) -> str {
+    "project ready: cd $target && hemotype dev   (coding agent? run `hemotype skill install` inside it)"
+}

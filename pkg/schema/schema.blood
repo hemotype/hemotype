@@ -1,0 +1,337 @@
+namespace hemotype.schema
+
+/// The JSON type a schema accepts (`"type"` in JSON Schema). `Any` accepts every JSON value.
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    Any,
+    Null,
+    Bool,
+    Integer,
+    Number,
+    String,
+    Array,
+    Object,
+}
+
+/// How an object schema treats properties it does not list (`additionalProperties`).
+@derive(Copy, Eq, Show)
+pub enum Extra {
+    /// Unlisted properties are accepted (JSON Schema default).
+    Allow,
+    /// Unlisted properties are an error (`additionalProperties: false`).
+    Forbid,
+    /// Unlisted properties must match `Schema.additional` (a map such as `Map<str, T>`).
+    Typed,
+}
+
+/// One named property of an object schema.
+@derive(Eq, Show)
+pub struct Prop {
+    pub name: str,
+    pub schema: Schema,
+    pub required: bool,
+}
+
+/// A JSON Schema (2020-12 keywords used by OpenAPI 3.1).
+///
+/// Numbers in constraints (`minimum`, `maximum`, ...) are kept as raw JSON number text so integer
+/// precision is never lost; an empty string means "not set". `items`, `additional` hold zero or one
+/// schema. `enum_json`, `const_json`, `default_json` and `examples_json` hold raw JSON values.
+@derive(Eq, Show)
+pub struct Schema {
+    pub kind: Kind,
+    pub nullable: bool,
+    pub ref_name: str,
+    pub title: str,
+    pub description: str,
+    pub format: str,
+    pub properties: Vec<Prop>,
+    pub extra: Extra,
+    pub additional: Vec<Schema>,
+    pub items: Vec<Schema>,
+    pub any_of: Vec<Schema>,
+    pub one_of: Vec<Schema>,
+    pub enum_json: Vec<str>,
+    pub const_json: str,
+    pub min_len: Option<u64>,
+    pub max_len: Option<u64>,
+    pub pattern: str,
+    pub minimum: str,
+    pub maximum: str,
+    pub exclusive_minimum: str,
+    pub exclusive_maximum: str,
+    pub multiple_of: str,
+    pub min_items: Option<u64>,
+    pub max_items: Option<u64>,
+    pub unique_items: bool,
+    pub default_json: str,
+    pub examples_json: Vec<str>,
+    pub deprecated: bool,
+    pub read_only: bool,
+    pub write_only: bool,
+    pub extensions: Vec<(str, str)>,
+}
+
+/// A schema of kind `kind` with every other keyword unset.
+pub fn Schema.new(kind: Kind) -> Schema {
+    Schema {
+        kind: kind,
+        nullable: false,
+        ref_name: "",
+        title: "",
+        description: "",
+        format: "",
+        properties: [],
+        extra: .Allow,
+        additional: [],
+        items: [],
+        any_of: [],
+        one_of: [],
+        enum_json: [],
+        const_json: "",
+        min_len: .None,
+        max_len: .None,
+        pattern: "",
+        minimum: "",
+        maximum: "",
+        exclusive_minimum: "",
+        exclusive_maximum: "",
+        multiple_of: "",
+        min_items: .None,
+        max_items: .None,
+        unique_items: false,
+        default_json: "",
+        examples_json: [],
+        deprecated: false,
+        read_only: false,
+        write_only: false,
+        extensions: [],
+    }
+}
+
+/// Any JSON value (`{}`).
+pub fn Schema.any() -> Schema { Schema.new(.Any) }
+
+/// A JSON string.
+pub fn Schema.string() -> Schema { Schema.new(.String) }
+
+/// A JSON integer.
+pub fn Schema.integer() -> Schema { Schema.new(.Integer) }
+
+/// A JSON number (integer or fraction).
+pub fn Schema.number() -> Schema { Schema.new(.Number) }
+
+/// A JSON boolean.
+pub fn Schema.boolean() -> Schema { Schema.new(.Bool) }
+
+/// An object with no listed properties yet.
+pub fn Schema.object() -> Schema { Schema.new(.Object) }
+
+/// An array whose items match `item`.
+pub fn Schema.array(move item: Schema) -> Schema {
+    let s = Schema.new(.Array)
+    s.items.push(move item)
+    s
+}
+
+/// A reference to the component schema `name` (`{"$ref": "#/components/schemas/<name>"}`).
+pub fn Schema.reference(name: str) -> Schema {
+    let s = Schema.new(.Any)
+    s.ref_name = name.clone()
+    s
+}
+
+/// A named schema, as stored in `components.schemas` and in a registry.
+@derive(Eq, Show)
+pub struct Named {
+    pub name: str,
+    pub schema: Schema,
+}
+
+/// One validation failure, reported with every other failure of the same input.
+///
+/// `loc` is the path from the input root (`["body", "tags", "1"]`; array indexes are decimal text),
+/// `field` the dotted form (`tags[1]`), `rule` one of the stable rule names documented in `pkg/schema/README.md`,
+/// `input_json` the offending raw JSON value or `""` when absent.
+@derive(Eq, Show)
+pub struct FieldError {
+    pub loc: Vec<str>,
+    pub field: str,
+    pub rule: str,
+    pub message: str,
+    pub input_json: str,
+}
+
+// Fluent setters. Each takes the schema by `move` and returns it, so calls chain:
+// `Schema.string().min_len(1).max_len(280).describe("note text")`. Nested schemas and vectors are
+// passed by `move`; `matching`, `describe`, `titled`, `formatted`, `ge`, ... borrow their text.
+
+/// Accept `null` as well as the declared type.
+pub fn Schema.nullable(move s: Schema) -> Schema {
+    s.nullable = true
+    s
+}
+
+/// Set the `description`.
+pub fn Schema.describe(move s: Schema, text: str) -> Schema {
+    s.description = text.clone()
+    s
+}
+
+/// Set the `title`.
+pub fn Schema.titled(move s: Schema, text: str) -> Schema {
+    s.title = text.clone()
+    s
+}
+
+/// Set the `format` (`email`, `uuid`, `date-time`, ...).
+pub fn Schema.formatted(move s: Schema, fmt: str) -> Schema {
+    s.format = fmt.clone()
+    s
+}
+
+/// Add a required property.
+pub fn Schema.prop(move s: Schema, name: str, move schema: Schema) -> Schema {
+    s.properties.push(Prop { name: name.clone(), schema: move schema, required: true })
+    s
+}
+
+/// Add an optional property.
+pub fn Schema.optional_prop(move s: Schema, name: str, move schema: Schema) -> Schema {
+    s.properties.push(Prop { name: name.clone(), schema: move schema, required: false })
+    s
+}
+
+/// Reject properties that are not listed (`additionalProperties: false`).
+pub fn Schema.forbid_extra(move s: Schema) -> Schema {
+    s.extra = .Forbid
+    s
+}
+
+/// Make this a map: unlisted properties must match `additional`.
+pub fn Schema.values(move s: Schema, move additional: Schema) -> Schema {
+    s.extra = .Typed
+    s.additional.clear()
+    s.additional.push(move additional)
+    s
+}
+
+/// Minimum string length in Unicode scalar values.
+pub fn Schema.min_len(move s: Schema, n: u64) -> Schema {
+    s.min_len = .Some(n)
+    s
+}
+
+/// Maximum string length in Unicode scalar values.
+pub fn Schema.max_len(move s: Schema, n: u64) -> Schema {
+    s.max_len = .Some(n)
+    s
+}
+
+/// Require strings to match the regular expression `pattern` (anywhere in the text).
+pub fn Schema.matching(move s: Schema, pattern: str) -> Schema {
+    s.pattern = pattern.clone()
+    s
+}
+
+/// Inclusive minimum; `num_text` is a JSON number such as `"1"` or `"0.5"`.
+pub fn Schema.ge(move s: Schema, num_text: str) -> Schema {
+    s.minimum = num_text.clone()
+    s
+}
+
+/// Exclusive minimum (`exclusiveMinimum`).
+pub fn Schema.gt(move s: Schema, num_text: str) -> Schema {
+    s.exclusive_minimum = num_text.clone()
+    s
+}
+
+/// Inclusive maximum.
+pub fn Schema.le(move s: Schema, num_text: str) -> Schema {
+    s.maximum = num_text.clone()
+    s
+}
+
+/// Exclusive maximum (`exclusiveMaximum`).
+pub fn Schema.lt(move s: Schema, num_text: str) -> Schema {
+    s.exclusive_maximum = num_text.clone()
+    s
+}
+
+/// The number must be a multiple of `num_text`.
+pub fn Schema.multiple_of(move s: Schema, num_text: str) -> Schema {
+    s.multiple_of = num_text.clone()
+    s
+}
+
+/// Minimum number of array items.
+pub fn Schema.min_items(move s: Schema, n: u64) -> Schema {
+    s.min_items = .Some(n)
+    s
+}
+
+/// Maximum number of array items.
+pub fn Schema.max_items(move s: Schema, n: u64) -> Schema {
+    s.max_items = .Some(n)
+    s
+}
+
+/// Array items must be distinct (`uniqueItems`).
+pub fn Schema.unique(move s: Schema) -> Schema {
+    s.unique_items = true
+    s
+}
+
+/// Restrict to the listed raw JSON values (`"\"a\""`, `"3"`).
+pub fn Schema.enumerate(move s: Schema, json_values: Vec<str>) -> Schema {
+    s.enum_json = json_values.clone()
+    s
+}
+
+/// Set the default as raw JSON text.
+pub fn Schema.default_value(move s: Schema, json: str) -> Schema {
+    s.default_json = json.clone()
+    s
+}
+
+/// Append an example as raw JSON text.
+pub fn Schema.example(move s: Schema, json: str) -> Schema {
+    s.examples_json.push(json.clone())
+    s
+}
+
+/// Mark the schema as deprecated.
+pub fn Schema.deprecate(move s: Schema) -> Schema {
+    s.deprecated = true
+    s
+}
+
+/// Mark the schema as read-only (response only).
+pub fn Schema.read_only(move s: Schema) -> Schema {
+    s.read_only = true
+    s
+}
+
+/// Mark the schema as write-only (request only).
+pub fn Schema.write_only(move s: Schema) -> Schema {
+    s.write_only = true
+    s
+}
+
+/// Add a vendor extension; `name` should start with `x-` and `json` is raw JSON text.
+pub fn Schema.extension(move s: Schema, name: str, json: str) -> Schema {
+    s.extensions.push((name.clone(), json.clone()))
+    s
+}
+
+/// Accept a value matching at least one of `branches`.
+pub fn Schema.any_of(move s: Schema, move branches: Vec<Schema>) -> Schema {
+    s.any_of = move branches
+    s
+}
+
+/// Accept a value matching exactly one of `branches`.
+pub fn Schema.one_of(move s: Schema, move branches: Vec<Schema>) -> Schema {
+    s.one_of = move branches
+    s
+}

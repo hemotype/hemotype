@@ -1,0 +1,175 @@
+namespace hemotype.auth.tests
+
+priv const R3_SECRET: str = "0123456789abcdef0123456789abcdef"
+
+priv fn r3_req(headers: str) -> hemotype.auth.RequestView {
+    hemotype.auth.RequestView { method: "GET", path: "/x", headers: headers.clone(), query: "" }
+}
+
+priv fn r3_op() -> hemotype.auth.OpAuth {
+    hemotype.auth.OpAuth { public: false, scopes: ["read"] }
+}
+
+priv fn r3_status(d: hemotype.auth.Decision) -> u16 {
+    match d {
+        .Allow(_) => 0,
+        .Deny(x) => x.status,
+    }
+}
+
+priv fn r3_challenge(d: hemotype.auth.Decision) -> str {
+    match d {
+        .Allow(_) => "allowed",
+        .Deny(x) => x.www_authenticate.clone(),
+    }
+}
+
+priv fn r3_token(iss: str, aud: str) -> str needs { crypto.Crypto } {
+    let c = hemotype.auth.Claims { sub: "ada", iss: iss.clone(), aud: aud.clone(), exp: 500, scope: "read", ..hemotype.auth.Claims.new() }
+    hemotype.auth.sign_hs256(c, R3_SECRET) ?? ""
+}
+
+priv fn r3_bearer(tok: str) -> str {
+    "Authorization: Bearer ${tok}\r\n"
+}
+
+priv fn r3_oauth(issuer: str) -> hemotype.auth.AuthConfig {
+    let urls = hemotype.auth.OAuthUrls { authorization: "", token: "https://idp/token", refresh: "" }
+    hemotype.auth.AuthConfig.new().oauth2_client_credentials("oa", urls, [("read", "Read")], hemotype.auth.JwtVerifier { secret: R3_SECRET, issuer: issuer.clone() })
+}
+
+priv fn r3_oidc(issuer: str) -> hemotype.auth.AuthConfig {
+    hemotype.auth.AuthConfig.new().openid_connect("oidc", "https://idp/.well-known/openid-configuration", hemotype.auth.JwtVerifier { secret: R3_SECRET, issuer: issuer.clone() })
+}
+
+test "oauth2 and openid connect: with_audience checks aud" {
+    provide { crypto.Unaudited } {
+        let oa = r3_oauth("idp").with_audience("oa", "my-api")
+        let oidc = r3_oidc("idp").with_audience("oidc", "my-api")
+        let good = r3_bearer(r3_token("idp", "my-api"))
+        let wrong = r3_bearer(r3_token("idp", "other-api"))
+        let none = r3_bearer(r3_token("idp", ""))
+        assert r3_status(hemotype.auth.decide(oa, r3_op(), r3_req(good), 100)) == 0
+        assert r3_status(hemotype.auth.decide(oa, r3_op(), r3_req(wrong), 100)) == 401
+        assert r3_status(hemotype.auth.decide(oa, r3_op(), r3_req(none), 100)) == 401
+        assert r3_status(hemotype.auth.decide(oidc, r3_op(), r3_req(good), 100)) == 0
+        assert r3_status(hemotype.auth.decide(oidc, r3_op(), r3_req(wrong), 100)) == 401
+        let off = r3_oauth("idp")
+        assert r3_status(hemotype.auth.decide(off, r3_op(), r3_req(wrong), 100)) == 0
+    }
+}
+
+test "oauth2 and openid connect: wrong iss is refused and an empty issuer refuses everything" {
+    provide { crypto.Unaudited } {
+        let tok = r3_bearer(r3_token("evil", ""))
+        assert r3_status(hemotype.auth.decide(r3_oauth("idp"), r3_op(), r3_req(tok), 100)) == 401
+        assert r3_status(hemotype.auth.decide(r3_oidc("idp"), r3_op(), r3_req(tok), 100)) == 401
+        assert r3_status(hemotype.auth.decide(r3_oauth(""), r3_op(), r3_req(tok), 100)) == 401
+        assert r3_status(hemotype.auth.decide(r3_oidc(""), r3_op(), r3_req(r3_bearer(r3_token("", ""))), 100)) == 401
+        assert r3_status(hemotype.auth.decide(r3_oauth("idp"), r3_op(), r3_req(r3_bearer(r3_token("idp", ""))), 100)) == 0
+    }
+}
+
+priv fn r3_nonce_of(challenge: str) -> str {
+    let start = std.text.find(challenge, "nonce=\"") ?? 0
+    let tail = challenge[start + 7..challenge.len()]
+    tail[0..(std.text.find(tail, "\"") ?? 0)].clone()
+}
+
+priv fn r3_hex(s: str) -> str {
+    let raw: [u8] = s
+    std.enc.hex_str(std.crypto.sha256(raw))
+}
+
+priv fn r3_digest(nonce: str, nc: str) -> str {
+    let ha1 = hemotype.auth.digest_ha1("ada", "api", "pw")
+    let ha2 = r3_hex("GET:/x")
+    let response = r3_hex("${ha1}:${nonce}:${nc}:cn:auth:${ha2}")
+    "Authorization: Digest username=\"ada\", realm=\"api\", nonce=\"${nonce}\", uri=\"/x\", qop=auth, nc=${nc}, cnonce=\"cn\", response=\"${response}\", algorithm=SHA-256\r\n"
+}
+
+priv fn r3_digest_cfg(secret: str) -> hemotype.auth.AuthConfig {
+    let users: Vec<hemotype.auth.DigestUser> = [hemotype.auth.DigestUser { user: "ada", ha1: hemotype.auth.digest_ha1("ada", "api", "pw"), scopes: ["read"] }]
+    hemotype.auth.AuthConfig.new().digest("dg", "api", hemotype.auth.JwtVerifier { secret: secret.clone(), issuer: "" }, users)
+}
+
+test "a digest nonce is not a session cookie and a session value is not a nonce" {
+    provide { crypto.Unaudited } {
+        let digest_cfg = r3_digest_cfg(R3_SECRET)
+        let ch = r3_challenge(hemotype.auth.decide(digest_cfg, r3_op(), r3_req(""), 100))
+        let nonce = r3_nonce_of(ch)
+        assert nonce.len() > 10
+        let sess = hemotype.auth.AuthConfig.new().session("s", "sid", R3_SECRET)
+        let as_cookie = hemotype.auth.decide(sess, r3_op(), r3_req("Cookie: sid=${nonce}\r\n"), 120)
+        assert r3_status(as_cookie) == 401
+        assert hemotype.auth.unsign_at(nonce, R3_SECRET, 120) is .None
+        let cookie = hemotype.auth.sign_until("n100", R3_SECRET, 400) ?? ""
+        assert hemotype.auth.unsign_at(cookie, R3_SECRET, 120) is .Some("n100")
+        let forged = r3_digest(cookie, "00000001")
+        assert r3_status(hemotype.auth.decide(digest_cfg, r3_op(), r3_req(forged), 120)) == 401
+    }
+}
+
+test "sessions and digest need a secret of at least 32 bytes" {
+    provide { crypto.Unaudited } {
+        let short = "short-secret-of-31-bytes-xxxxxx"
+        assert short.len() == 31
+        assert (try hemotype.auth.sign_until("u", short, 0)) is .Err(.InvalidKeyLength)
+        let good = hemotype.auth.sign_until("u", R3_SECRET, 0) ?? ""
+        let sess = hemotype.auth.AuthConfig.new().session("s", "sid", short)
+        assert hemotype.auth.unsign_at(good, short, 0) is .None
+        assert r3_status(hemotype.auth.decide(sess, r3_op(), r3_req("Cookie: sid=${good}\r\n"), 1)) == 401
+        let dg = r3_digest_cfg(short)
+        let ch = r3_challenge(hemotype.auth.decide(dg, r3_op(), r3_req(""), 100))
+        assert r3_nonce_of(ch) == ""
+        let nonce = hemotype.auth.sign_until("n100", R3_SECRET, 400) ?? ""
+        assert r3_status(hemotype.auth.decide(dg, r3_op(), r3_req(r3_digest(nonce, "00000001")), 120)) == 401
+    }
+}
+
+test "digest: stale=true for an expired but well-signed nonce with the right response" {
+    provide { crypto.Unaudited } {
+        let cfg = r3_digest_cfg(R3_SECRET)
+        let nonce = r3_nonce_of(r3_challenge(hemotype.auth.decide(cfg, r3_op(), r3_req(""), 100)))
+        let late = hemotype.auth.decide(cfg, r3_op(), r3_req(r3_digest(nonce, "00000001")), 1000)
+        assert r3_status(late) == 401
+        assert r3_challenge(late).contains("stale=true")
+        let fresh_nonce = r3_nonce_of(r3_challenge(late))
+        assert fresh_nonce != nonce
+        let live = hemotype.auth.decide(cfg, r3_op(), r3_req(r3_digest(fresh_nonce, "00000001")), 1000)
+        assert r3_status(live) == 0
+        let bad_pw = "Authorization: Digest username=\"ada\", realm=\"api\", nonce=\"${nonce}\", uri=\"/x\", qop=auth, nc=00000001, cnonce=\"cn\", response=\"00\"\r\n"
+        let wrong = hemotype.auth.decide(cfg, r3_op(), r3_req(bad_pw), 1000)
+        assert !r3_challenge(wrong).contains("stale=true")
+    }
+}
+
+priv fn r3_go(cfg: hemotype.auth.AuthConfig, nonce: str, nc: str) -> u16 needs { crypto.Crypto, hemotype.auth.NonceLedger } {
+    r3_status(hemotype.auth.decide_with_ledger(cfg, r3_op(), r3_req(r3_digest(nonce, nc)), 120))
+}
+
+test "digest ledger: replayed or lower nc is refused, higher nc passes" {
+    provide { crypto.Unaudited, hemotype.auth.NonceLedger.Memory(10) } {
+        let cfg = r3_digest_cfg(R3_SECRET)
+        let nonce = r3_nonce_of(r3_challenge(hemotype.auth.decide(cfg, r3_op(), r3_req(""), 100)))
+        assert r3_go(cfg, nonce, "00000002") == 0
+        assert r3_go(cfg, nonce, "00000002") == 401
+        assert r3_go(cfg, nonce, "00000001") == 401
+        assert r3_go(cfg, nonce, "00000003") == 0
+        assert r3_status(hemotype.auth.decide(cfg, r3_op(), r3_req(r3_digest(nonce, "00000001")), 120)) == 0
+        let replay = hemotype.auth.decide_with_ledger(cfg, r3_op(), r3_req(r3_digest(nonce, "00000003")), 120)
+        assert r3_challenge(replay).starts_with("Digest realm=\"api\"")
+    }
+}
+
+test "digest ledger: bounded, evicts the oldest nonce" {
+    provide { hemotype.auth.NonceLedger.Memory(2) } {
+        assert hemotype.auth.NonceLedger.accept("a", 1)
+        assert hemotype.auth.NonceLedger.accept("b", 1)
+        assert hemotype.auth.NonceLedger.size() == 2
+        assert hemotype.auth.NonceLedger.accept("c", 1)
+        assert hemotype.auth.NonceLedger.size() == 2
+        assert !hemotype.auth.NonceLedger.accept("b", 1)
+        assert hemotype.auth.NonceLedger.accept("a", 1)
+    }
+}

@@ -1,0 +1,267 @@
+namespace hemotype
+
+@derive(std.Json, std.Eq, std.Show)
+priv struct WstMsg {
+    n: u64,
+    tag: str,
+}
+
+priv fn wst_mask() -> [u8; 4] { [0x37u8, 0xfau8, 0x21u8, 0x3du8] }
+
+priv fn wst_add_frame(mut inb: Vec<u8>, fin: bool, op: u8, payload: [u8]) {
+    let f = http.ws_encode_frame(fin, op, payload, Option.Some(wst_mask()))
+    inb.push_bytes(f.view_of())
+}
+
+priv fn wst_add(mut inb: Vec<u8>, op: u8, payload: [u8]) {
+    wst_add_frame(mut inb, true, op, payload)
+}
+
+priv fn wst_close_payload(code: u16, reason: str) -> Vec<u8> {
+    let p = ws_close_payload(code, reason)
+    p.view_of().to_vec()
+}
+
+priv fn wst_decode(raw: Vec<u8>) -> Vec<http.WsFrame> {
+    let out: Vec<http.WsFrame> = []
+    let at = 0u64
+    while at < raw.len() {
+        match http.ws_decode_frame(raw.view_of()[at..raw.len()], 1_048_576u64) {
+            http.WsDecoded.Frame { frame, consumed } => {
+                out.push(move frame)
+                at += consumed
+            },
+            _ => break,
+        }
+    }
+    out
+}
+
+priv fn wst_close_code(f: http.WsFrame) -> u16 {
+    let p = f.payload.view_of()
+    (p[0].to_u16() << 8) | p[1].to_u16()
+}
+
+priv fn wst_text(f: http.WsFrame) -> str {
+    std.bytes.to_str(f.payload.view_of()) ?? "<bad utf8>"
+}
+
+test "ws echo text and bytes" {
+    let inb: Vec<u8> = []
+    wst_add(mut inb, http.WS_OPCODE_TEXT, "héllo")
+    wst_add(mut inb, http.WS_OPCODE_BINARY, [1u8, 2u8, 255u8])
+    provide { std.sys.Net.Live, std.sys.Clock.Live } {
+        let ws = WebSocket.memory(WS_DEFAULT_MAX_MESSAGE, "", inb.view_of(), 0u64)
+        assert ws.receive() == WsMessage.Text("héllo")
+        ws.send_text("echo:héllo")
+        let v: Vec<u8> = [1u8, 2u8, 255u8]
+        assert ws.receive() == WsMessage.Bytes(v)
+        ws.send_bytes([9u8, 8u8])
+        let out = wst_decode(ws.finish())
+        assert out.len() == 2
+        assert out[0].opcode == http.WS_OPCODE_TEXT && !out[0].masked
+        assert wst_text(out[0]) == "echo:héllo"
+        assert out[1].opcode == http.WS_OPCODE_BINARY
+        assert out[1].payload.len() == 2
+    }
+}
+
+test "ws json round trip" {
+    let inb: Vec<u8> = []
+    wst_add(mut inb, http.WS_OPCODE_TEXT, "{\"n\":7,\"tag\":\"x\"}")
+    wst_add(mut inb, http.WS_OPCODE_TEXT, "{not json")
+    provide { std.sys.Net.Live, std.sys.Clock.Live } {
+        let ws = WebSocket.memory(WS_DEFAULT_MAX_MESSAGE, "", inb.view_of(), 0u64)
+        let m: WstMsg = ws.receive_json() ?? WstMsg { n: 0, tag: "" }
+        assert m == WstMsg { n: 7, tag: "x" }
+        ws.send_json(WstMsg { n: m.n + 1, tag: "y" })
+        let bad: Option<WsClose> = try {
+            let _x: WstMsg = ws.receive_json()?
+            Option.None
+        } catch {
+            e => Option.Some(e),
+        }
+        assert bad == Option.Some(WsClose { code: 1007, reason: "invalid json" })
+        let out = wst_decode(ws.finish())
+        assert wst_text(out[0]) == "{\"n\":8,\"tag\":\"y\"}"
+    }
+}
+
+test "ws answers ping with pong and ignores pong" {
+    let inb: Vec<u8> = []
+    wst_add(mut inb, http.WS_OPCODE_PING, "abc")
+    wst_add(mut inb, http.WS_OPCODE_PONG, "zzz")
+    wst_add(mut inb, http.WS_OPCODE_TEXT, "after")
+    provide { std.sys.Net.Live, std.sys.Clock.Live } {
+        let ws = WebSocket.memory(WS_DEFAULT_MAX_MESSAGE, "", inb.view_of(), 0u64)
+        assert ws.receive() == WsMessage.Text("after")
+        ws.ping("hi")
+        let out = wst_decode(ws.finish())
+        assert out.len() == 2
+        assert out[0].opcode == http.WS_OPCODE_PONG
+        assert wst_text(out[0]) == "abc"
+        assert out[1].opcode == http.WS_OPCODE_PING
+    }
+}
+
+test "ws close handshake carries code and reason and is echoed" {
+    let inb: Vec<u8> = []
+    wst_add(mut inb, http.WS_OPCODE_CLOSE, wst_close_payload(1001, "bye"))
+    provide { std.sys.Net.Live, std.sys.Clock.Live } {
+        let ws = WebSocket.memory(WS_DEFAULT_MAX_MESSAGE, "", inb.view_of(), 0u64)
+        assert ws.receive() == WsMessage.Close { code: 1001, reason: "bye" }
+        assert ws.is_closed()
+        assert ws.receive() is WsMessage.Close { .. }
+        ws.send_text("ignored after close")
+        let out = wst_decode(ws.finish())
+        assert out.len() == 1
+        assert out[0].opcode == http.WS_OPCODE_CLOSE
+        assert wst_close_code(out[0]) == 1001
+    }
+}
+
+test "ws server initiated close sends code and reason" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live } {
+        let ws = WebSocket.memory(WS_DEFAULT_MAX_MESSAGE, "", [], 0u64)
+        ws.close(4001, "custom")
+        ws.close(1000, "twice")
+        assert ws.is_closed()
+        let out = wst_decode(ws.finish())
+        assert out.len() == 1
+        assert wst_close_code(out[0]) == 4001
+        assert std.bytes.to_str(out[0].payload.view_of()[2..out[0].payload.len()])? == "custom"
+    }
+}
+
+test "ws peer disconnect without close frame reports 1006" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live } {
+        let ws = WebSocket.memory(WS_DEFAULT_MAX_MESSAGE, "", [], 0u64)
+        assert ws.receive() == WsMessage.Close { code: 1006, reason: "connection lost" }
+        let _ = ws.finish()
+    }
+}
+
+test "ws frames split across reads and fragmented messages are reassembled" {
+    let inb: Vec<u8> = []
+    wst_add_frame(mut inb, false, http.WS_OPCODE_TEXT, "Hel")
+    wst_add_frame(mut inb, false, http.WS_OPCODE_CONTINUATION, "lo ")
+    wst_add(mut inb, http.WS_OPCODE_PING, "p")
+    wst_add_frame(mut inb, true, http.WS_OPCODE_CONTINUATION, "world")
+    provide { std.sys.Net.Live, std.sys.Clock.Live } {
+        let ws = WebSocket.memory(WS_DEFAULT_MAX_MESSAGE, "", inb.view_of(), 3u64)
+        assert ws.receive() == WsMessage.Text("Hello world")
+        assert wst_decode(ws.finish()).len() == 1
+    }
+}
+
+test "ws oversized frame is refused with 1009" {
+    let inb: Vec<u8> = []
+    wst_add(mut inb, http.WS_OPCODE_TEXT, "0123456789")
+    provide { std.sys.Net.Live, std.sys.Clock.Live } {
+        let ws = WebSocket.memory(5u64, "", inb.view_of(), 0u64)
+        assert ws.receive() == WsMessage.Close { code: 1009, reason: "message too big" }
+        let out = wst_decode(ws.finish())
+        assert out.len() == 1 && wst_close_code(out[0]) == 1009
+    }
+}
+
+test "ws oversized fragmented message is refused with 1009" {
+    let inb: Vec<u8> = []
+    wst_add_frame(mut inb, false, http.WS_OPCODE_TEXT, "abcd")
+    wst_add_frame(mut inb, true, http.WS_OPCODE_CONTINUATION, "efgh")
+    provide { std.sys.Net.Live, std.sys.Clock.Live } {
+        let ws = WebSocket.memory(6u64, "", inb.view_of(), 0u64)
+        assert ws.receive() is WsMessage.Close { code: 1009, .. }
+        let _ = ws.finish()
+    }
+}
+
+test "ws malformed frames close with 1002 and never trap" {
+    let bad: Vec<Vec<u8>> = [
+        [0x71u8, 0x80u8, 0u8, 0u8, 0u8, 0u8],
+        [0x83u8, 0x80u8, 0u8, 0u8, 0u8, 0u8],
+        [0x09u8, 0x80u8, 0u8, 0u8, 0u8, 0u8],
+        [0x88u8, 0x81u8, 0u8, 0u8, 0u8, 0u8, 1u8],
+        [0x81u8, 0xfeu8, 0u8, 5u8, 0u8, 0u8, 0u8, 0u8],
+    ]
+    provide { std.sys.Net.Live, std.sys.Clock.Live } {
+        for raw in bad {
+            let ws = WebSocket.memory(WS_DEFAULT_MAX_MESSAGE, "", raw.view_of(), 0u64)
+            assert ws.receive() is WsMessage.Close { code: 1002, .. }
+            let out = wst_decode(ws.finish())
+            assert out.len() == 1 && wst_close_code(out[0]) == 1002
+        }
+    }
+}
+
+test "ws unmasked client frame is a protocol error" {
+    let f = http.ws_encode_frame(true, http.WS_OPCODE_TEXT, "hi", .None)
+    provide { std.sys.Net.Live, std.sys.Clock.Live } {
+        let ws = WebSocket.memory(WS_DEFAULT_MAX_MESSAGE, "", f.view_of(), 0u64)
+        assert ws.receive() is WsMessage.Close { code: 1002, .. }
+        let _ = ws.finish()
+    }
+}
+
+test "ws orphan continuation and interleaved data are protocol errors" {
+    let a: Vec<u8> = []
+    wst_add_frame(mut a, true, http.WS_OPCODE_CONTINUATION, "x")
+    let b: Vec<u8> = []
+    wst_add_frame(mut b, false, http.WS_OPCODE_TEXT, "a")
+    wst_add(mut b, http.WS_OPCODE_TEXT, "b")
+    provide { std.sys.Net.Live, std.sys.Clock.Live } {
+        let w1 = WebSocket.memory(WS_DEFAULT_MAX_MESSAGE, "", a.view_of(), 0u64)
+        assert w1.receive() is WsMessage.Close { code: 1002, .. }
+        let _ = w1.finish()
+        let w2 = WebSocket.memory(WS_DEFAULT_MAX_MESSAGE, "", b.view_of(), 0u64)
+        assert w2.receive() is WsMessage.Close { code: 1002, .. }
+        let _ = w2.finish()
+    }
+}
+
+test "ws invalid close codes and reserved bits or opcodes are protocol errors" {
+    let codes: Vec<u16> = [1004u16, 1005u16, 1006u16, 1015u16, 1016u16, 2999u16, 5000u16]
+    provide { std.sys.Net.Live, std.sys.Clock.Live } {
+        for code in codes {
+            let inb: Vec<u8> = []
+            wst_add(mut inb, http.WS_OPCODE_CLOSE, wst_close_payload(code, ""))
+            let ws = WebSocket.memory(WS_DEFAULT_MAX_MESSAGE, "", inb.view_of(), 0u64)
+            assert ws.receive() is WsMessage.Close { code: 1002, .. }
+            let out = wst_decode(ws.finish())
+            assert out.len() == 1 && wst_close_code(out[0]) == 1002
+        }
+        let ok: Vec<u8> = []
+        wst_add(mut ok, http.WS_OPCODE_CLOSE, wst_close_payload(3000, "bye"))
+        let good = WebSocket.memory(WS_DEFAULT_MAX_MESSAGE, "", ok.view_of(), 0u64)
+        assert good.receive() == WsMessage.Close { code: 3000, reason: "bye" }
+        let _ = good.finish()
+        let bad: Vec<Vec<u8>> = [
+            [0x83u8, 0x80u8, 0u8, 0u8, 0u8, 0u8],
+            [0x8bu8, 0x80u8, 0u8, 0u8, 0u8, 0u8],
+            [0xc1u8, 0x80u8, 0u8, 0u8, 0u8, 0u8],
+            [0xa1u8, 0x80u8, 0u8, 0u8, 0u8, 0u8],
+        ]
+        for raw in bad {
+            let ws = WebSocket.memory(WS_DEFAULT_MAX_MESSAGE, "", raw.view_of(), 0u64)
+            assert ws.receive() is WsMessage.Close { code: 1002, .. }
+            let _ = ws.finish()
+        }
+    }
+}
+
+test "ws close reason that is not utf-8 closes with 1007" {
+    let reason: Vec<u8> = [0x03u8, 0xe8u8, 0xffu8, 0xfeu8]
+    let inb: Vec<u8> = []
+    wst_add(mut inb, http.WS_OPCODE_CLOSE, reason.view_of())
+    let text: Vec<u8> = []
+    wst_add(mut text, http.WS_OPCODE_TEXT, [0xffu8, 0xfeu8])
+    provide { std.sys.Net.Live, std.sys.Clock.Live } {
+        let ws = WebSocket.memory(WS_DEFAULT_MAX_MESSAGE, "", inb.view_of(), 0u64)
+        assert ws.receive() is WsMessage.Close { code: 1007, .. }
+        let out = wst_decode(ws.finish())
+        assert out.len() == 1 && wst_close_code(out[0]) == 1007
+        let t = WebSocket.memory(WS_DEFAULT_MAX_MESSAGE, "", text.view_of(), 0u64)
+        assert t.receive() is WsMessage.Close { code: 1007, .. }
+        let _ = t.finish()
+    }
+}

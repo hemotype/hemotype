@@ -1,0 +1,191 @@
+namespace hemotype
+
+@derive(std.Json, Eq, Show, hemotype.Model)
+priv struct Draft {
+    @hemotype.Model(min_len: 1)
+    text: str,
+}
+
+@derive(std.Json, Eq, Show, hemotype.Model)
+priv struct Saved {
+    id: u64,
+    text: str,
+    owner: Option<Owner>,
+}
+
+@derive(std.Json, Eq, Show, hemotype.Model)
+priv struct Owner { name: str }
+
+@derive(Copy, Show, hemotype.Problem)
+@hemotype.Problem(status: 409, description: "The id is taken.")
+priv struct Taken { id: u64 }
+
+/// Keeps notes.
+@derive(http.Api, hemotype.ApiMeta)
+@http.Api(prefix: "/v1")
+@hemotype.Api(tags: "notes, core")
+priv service Notes {
+    /// Lists notes.
+    @http.get(path: "/notes")
+    fn list() -> Vec<Saved>
+
+    @http.post(path: "/notes", status: 201)
+    @hemotype.op(tags: "write", operation_id: "add_note", scopes: "notes:write,notes:read", response_description: "The new note")
+    @hemotype.response(status: 409, description: "Taken", model: "Taken")
+    fn add(draft: Draft) -> Saved fails { Taken, std.NotFound }
+
+    /// Finds one note.
+    /// Looks it up by id.
+    @http.get(path: "/notes/{id}")
+    @hemotype.op(deprecated: true, hidden: true)
+    @hemotype.param(id, description: "Note id", ge: 1, le: 1000, example: "7", deprecated: true)
+    fn get(id: u64) -> Saved fails { std.NotFound }
+
+    @http.get(path: "/search")
+    @http.query_params(q, tags)
+    @hemotype.param(q, description: "Free text", min_len: 3, max_len: 50, pattern: "^[a-z ]+$", hidden: true, tags_max_items: 4, tags_unique: true, tags_min_len: 2)
+    fn search(q: str, tags: Vec<str>) -> Vec<Saved>
+}
+
+test "api meta: service level" {
+    let m = Notes.Api.meta()
+    assert m.name == "Notes"
+    assert m.tags == ["notes", "core"]
+    assert m.description == "Keeps notes."
+    assert m.ops.len() == 4
+}
+
+test "api meta: models come from params and returns, deduplicated, nested ones included" {
+    let m = Notes.Api.meta()
+    let names: Vec<str> = [e.name.clone() for e in m.models]
+    assert names == ["Saved", "Owner", "Draft"]
+    assert m.models[0].schema_json == Saved.Model.schema()
+    assert m.models[2].schema_json == Draft.Model.schema()
+}
+
+test "api meta: errors from fails clauses with built-ins" {
+    let m = Notes.Api.meta()
+    assert m.errors.len() == 2
+    assert m.errors[0] == ErrorEntry { name: "Taken", status: 409, title: "Conflict", description: "The id is taken." }
+    assert m.errors[1] == ErrorEntry { name: "NotFound", status: 404, title: "Not Found", description: "" }
+}
+
+test "api meta: ops without attributes still get an OpMeta" {
+    let o = Notes.Api.meta().ops[0]
+    assert o.op == "list"
+    assert o.summary == "Lists notes."
+    assert o.tags.len() == 0
+    assert o.params.len() == 0
+    assert !o.deprecated
+    assert !o.hidden
+}
+
+test "api meta: op attributes and responses" {
+    let o = Notes.Api.meta().ops[1]
+    assert o.op == "add"
+    assert o.tags == ["write"]
+    assert o.operation_id == "add_note"
+    assert o.scopes == ["notes:write", "notes:read"]
+    assert o.response_description == "The new note"
+    assert o.responses == [ResponseMeta { status: 409, description: "Taken", model: "Taken", media_type: "" }]
+}
+
+test "api meta: param attributes become extra constraint keywords" {
+    let m = Notes.Api.meta()
+    let g = m.ops[2]
+    assert g.deprecated
+    assert g.hidden
+    assert g.summary == "Finds one note."
+    assert g.description == "Looks it up by id."
+    assert g.params == [ParamMeta {
+        name: "id", description: "Note id", deprecated: true, hidden: false,
+        schema_json: "{\"minimum\":1,\"maximum\":1000}", examples_json: ["7"],
+    }]
+    let s = m.ops[3]
+    assert s.params.len() == 2
+    assert s.params[0] == ParamMeta {
+        name: "q", description: "Free text", deprecated: false, hidden: true,
+        schema_json: "{\"minLength\":3,\"maxLength\":50,\"pattern\":\"^[a-z ]+$\"}", examples_json: [],
+    }
+    assert s.params[1].name == "tags"
+    assert s.params[1].schema_json == "{\"maxItems\":4,\"uniqueItems\":true,\"items\":{\"minLength\":2}}"
+}
+
+test "api meta: contract and meta ops line up by name" {
+    let c = Notes.Http.contract()
+    let m = Notes.Api.meta()
+    assert c.endpoints.len() == m.ops.len()
+    for i in 0u64..m.ops.len() {
+        assert c.endpoints[i].operation == m.ops[i].op
+    }
+}
+
+test "api meta: merge of two services" {
+    let a = Notes.Api.meta()
+    let b = Notes.Api.meta()
+    let both = ServiceMeta.merge(move a, move b)
+    assert both.models.len() == 3
+    assert both.errors.len() == 2
+    assert both.ops.len() == 8
+}
+
+@derive(Copy, http.Query, Show, std.Json, hemotype.Model)
+priv struct Page { limit: u64 }
+
+@derive(Copy, Show, hemotype.Problem)
+@hemotype.Problem(status: 429)
+priv struct Slow { secs: u64 }
+
+@derive(http.Api, hemotype.ApiMeta)
+priv service Extras {
+    @http.get(path: "/page")
+    @http.query_struct(page)
+    fn page(page: Page) -> Option<Draft>
+
+    @http.get(path: "/with")
+    @hemotype.response(description_404: "Nothing here", model_404: "Owner", description_429: "Slow down", status: 500, description: "Boom")
+    @hemotype.param(name: "n", le: 9, n_ge: 1, example: "3")
+    fn with(n: u64) -> http.With<Owner> fails { Slow, std.NotFound, std.Malformed, http.Answered }
+
+    @http.put(path: "/m/{k}")
+    @http.body(m)
+    fn put(k: str, m: std.Map<str, Draft>) -> ()
+}
+
+test "api meta: query_struct models are registered, non-model types are not" {
+    let m = Extras.Api.meta()
+    let names: Vec<str> = [e.name.clone() for e in m.models]
+    assert names == ["Page", "Draft", "Owner"]
+    assert m.tags.len() == 0
+    assert m.description == ""
+}
+
+test "api meta: built-in errors are titled, http.Answered is skipped, entries are unique" {
+    let m = Extras.Api.meta()
+    assert m.errors.len() == 3
+    let slow: Vec<ErrorEntry> = m.errors.filter { e => e.name == "Slow" }
+    assert slow.len() == 1
+    assert slow[0].status == 429
+    assert slow[0].title == "Too Many Requests"
+    let bad: Vec<ErrorEntry> = m.errors.filter { e => e.name == "Malformed" }
+    assert bad == [ErrorEntry { name: "Malformed", status: 400, title: "Bad Request", description: "" }]
+    let nf: Vec<ErrorEntry> = m.errors.filter { e => e.name == "NotFound" }
+    assert nf.len() == 1
+}
+
+test "api meta: responses keyed by status suffix and plain keys" {
+    let o = Extras.Api.meta().ops[1]
+    assert o.responses == [
+        ResponseMeta { status: 404, description: "Nothing here", model: "Owner", media_type: "" },
+        ResponseMeta { status: 429, description: "Slow down", model: "", media_type: "" },
+        ResponseMeta { status: 500, description: "Boom", model: "", media_type: "" },
+    ]
+}
+
+test "api meta: name form and prefixed form of param keys merge into one entry" {
+    let o = Extras.Api.meta().ops[1]
+    assert o.params == [ParamMeta {
+        name: "n", description: "", deprecated: false, hidden: false,
+        schema_json: "{\"minimum\":1,\"maximum\":9}", examples_json: ["3"],
+    }]
+}

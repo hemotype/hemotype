@@ -1,0 +1,82 @@
+namespace hemotype
+
+@derive(std.Json, Eq, Show, hemotype.Model)
+pub struct IgDraft {
+    @hemotype.Model(min_len: 3)
+    pub title: str,
+    @hemotype.Model(ge: 1, le: 5)
+    pub priority: u8,
+}
+
+@derive(std.Json, Eq, Show, hemotype.Model)
+pub struct IgNote { pub id: u64, pub title: str }
+
+/// Notes used by the integration tests.
+@derive(http.Api, hemotype.ApiMeta)
+@hemotype.Api(tags: "notes")
+pub service IgNotes {
+    /// Liveness of the service itself.
+    @http.get(path: "/ping", public: true)
+    fn ping() -> str
+
+    /// Adds a note.
+    @http.post(path: "/notes", status: 201)
+    @http.body(draft)
+    @hemotype.op(operation_id: "add_note", scopes: "write")
+    fn add(draft: IgDraft) -> IgNote
+
+    /// Reads a note.
+    @http.get(path: "/notes/{id}")
+    @hemotype.op(operation_id: "get_note", scopes: "read")
+    fn get(id: u64) -> IgNote fails { std.NotFound }
+
+    /// Token endpoint of the password flow.
+    @http.post(path: "/ig-token", public: true)
+    @http.raw_body(form)
+    fn token(form: Vec<u8>) -> str
+
+    /// Who am I.
+    @http.get(path: "/me")
+    fn me() -> str
+}
+
+layer IgNotes.Mem: IgNotes {
+    fn ping() -> str { "pong" }
+    fn add(draft: IgDraft) -> IgNote { IgNote { id: 1, title: draft.title.clone() } }
+    fn get(id: u64) -> IgNote fails { std.NotFound } {
+        if id != 7 { fail std.NotFound {} }
+        IgNote { id, title: "seven" }
+    }
+    fn me() -> str { "me" }
+    fn token(form: Vec<u8>) -> str {
+        if std.text.from_utf8_lossy(form.view_of()).contains("password=pw") { return "{\"access_token\":\"abc.def\",\"token_type\":\"bearer\"}" }
+        "{}"
+    }
+}
+
+pub const IG_SECRET: str = "0123456789abcdef0123456789abcdef-secret"
+
+pub fn ig_spec() -> Spec {
+    Spec.new("Ig API").api(IgNotes.Http.contract(), IgNotes.Api.meta())
+}
+
+pub fn ig_auth() -> hemotype.auth.AuthConfig {
+    hemotype.auth.AuthConfig.new()
+        .bearer_jwt("bearer", IG_SECRET, "")
+        .api_key("key", .Header, "X-API-Key", [hemotype.auth.ApiKey { key: "k-read", subject: "ann", scopes: ["read"] }, hemotype.auth.ApiKey { key: "k-all", subject: "bob", scopes: ["read", "write"] }])
+}
+
+pub fn ig_body(r: http.Response) -> str {
+    match r.body {
+        .Text(t) => t.clone(),
+        _ => "",
+    }
+}
+
+pub fn ig_token(scope: str) -> str needs { crypto.Crypto } {
+    let c = hemotype.auth.Claims.new()
+    c.sub = "ann"
+    c.exp = 4102444800
+    c.scope = scope.clone()
+    hemotype.auth.sign_hs256(c, IG_SECRET) ?? ""
+}

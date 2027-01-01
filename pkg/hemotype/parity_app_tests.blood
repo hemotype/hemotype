@@ -1,0 +1,171 @@
+namespace hemotype
+
+priv const PB_SECRET: str = "0123456789abcdef0123456789abcdef-pb-secret"
+
+/// Login service for the parity tests: an OAuth2 password-form token endpoint over a stored password hash.
+@derive(http.Api, hemotype.ApiMeta)
+priv service PbAuth {
+    /// Exchanges username and password for a bearer token.
+    @http.post(path: "/token", public: true)
+    @http.raw_body(form)
+    fn token(form: Vec<u8>) -> str fails { http.Answered }
+
+    /// Needs the read scope.
+    @http.get(path: "/me")
+    @hemotype.op(scopes: "read")
+    fn me() -> str
+
+    /// Needs the admin scope.
+    @http.get(path: "/admin")
+    @hemotype.op(scopes: "admin")
+    fn admin() -> str
+}
+
+priv layer PbAuth.Impl: PbAuth needs { crypto.Crypto, std.sys.Random } {
+    fn token(form: Vec<u8>) -> str fails { http.Answered } {
+        let f = hemotype.auth.PasswordForm.parse(std.text.from_utf8_lossy(form.view_of())) catch { _ => fail hemotype.problem(400, "invalid password form") }
+        let phc = hemotype.auth.hash_password("pw", 2) ?? ""
+        if f.username != "ann" || !hemotype.auth.verify_password(f.password, phc) {
+            fail hemotype.problem(401, "wrong username or password")
+        }
+        let c = hemotype.auth.Claims.new()
+        c.sub = f.username.clone()
+        c.exp = 4102444800
+        c.scope = "read"
+        let t = hemotype.auth.sign_hs256(c, PB_SECRET) ?? ""
+        hemotype.auth.token_response_json(t, 3600, ["read"])
+    }
+    fn me() -> str { "me" }
+    fn admin() -> str { "admin" }
+}
+
+priv fn pb_text(r: http.Response) -> str {
+    match r.body {
+        .Text(t) => t.clone(),
+        _ => "",
+    }
+}
+
+priv fn pb_spec() -> Spec {
+    Spec.new("Pb").api(PbAuth.Http.contract(), PbAuth.Api.meta())
+}
+
+priv fn pb_login_auth() -> hemotype.auth.AuthConfig {
+    hemotype.auth.AuthConfig.new().bearer_jwt("bearer", PB_SECRET, "").password_flow("/token", [("read", "Read"), ("admin", "Admin")])
+}
+
+priv fn pb_token_of(json: str) -> str {
+    let marker = "\"access_token\":\""
+    let from = json.find(marker) ?? 0
+    let rest = json[from + marker.len()..json.len()]
+    rest[0..(rest.find("\"") ?? 0)].clone()
+}
+
+/// Row "OAuth2 password-flow bearer scheme with an Authorize button in the docs", "OAuth2 password login form",
+/// "JWT access tokens with password hashing", "OAuth2 scopes per route ... shown in OpenAPI" and "401 with
+/// WWW-Authenticate when credentials are missing".
+test "parity security: password login, JWT, scopes, challenge and documented flow" {
+    let spec = pb_spec().security(pb_login_auth())
+    provide { crypto.Unaudited, std.sys.Random.Live, std.sys.Clock.Live, PbAuth.Impl, PbAuth.Http.App, SecureApp(move spec) } {
+        let form = "Content-Type: application/x-www-form-urlencoded"
+        assert http.call(.Post, "/token", form, "grant_type=password&username=ann&password=nope").status == 401
+        assert http.call(.Post, "/token", form, "username=ann").status == 400
+        let ok = http.call(.Post, "/token", form, "grant_type=password&username=ann&password=pw")
+        assert ok.status == 200
+        let token = pb_token_of(pb_text(ok))
+        assert token.len() > 20
+        let none = http.call(.Get, "/me")
+        assert none.status == 401
+        assert (none.header("WWW-Authenticate") ?? "").starts_with("Bearer")
+        assert http.call(.Get, "/me", "Authorization: Bearer ${token}").status == 200
+        assert http.call(.Get, "/admin", "Authorization: Bearer ${token}").status == 403
+        let doc = pb_text(http.call(.Get, "/openapi.json"))
+        assert doc.contains("\"tokenUrl\":\"/token\"")
+        assert doc.contains("\"admin\"")
+    }
+}
+
+priv fn pb_multi_auth() -> hemotype.auth.AuthConfig needs { crypto.Crypto, std.sys.Random } {
+    let phc = hemotype.auth.hash_password("s3cret", 2) ?? ""
+    hemotype.auth.AuthConfig.new()
+        .basic("basic", "pb", [hemotype.auth.BasicUser { user: "ada", phc_hash: phc, scopes: ["read"] }])
+        .api_key("qk", .Query, "api_key", [hemotype.auth.ApiKey { key: "q-1", subject: "svc", scopes: ["read"] }])
+        .api_key("ck", .Cookie, "key", [hemotype.auth.ApiKey { key: "c-1", subject: "web", scopes: ["read"] }])
+        .session("sess", "sid", "session-secret-key-session-secret")
+}
+
+/// Rows "HTTP Basic auth with browser prompt", "API key auth in header, query or cookie", "Cookie-based sessions"
+/// and "Sessions with signed cookies" (through the SecureApp pipeline).
+test "parity security: basic prompt, query and cookie keys, signed session through SecureApp" {
+    provide { crypto.Unaudited, std.sys.Random.Live, std.sys.Clock.Live, PbAuth.Impl, PbAuth.Http.App } {
+        let spec = pb_spec().security(pb_multi_auth())
+        provide { SecureApp(move spec) } {
+            let none = http.call(.Get, "/me")
+            assert none.status == 401
+            assert (none.header("WWW-Authenticate") ?? "") == "Basic realm=\"pb\""
+            // base64("ada:s3cret")
+            assert http.call(.Get, "/me", "Authorization: Basic YWRhOnMzY3JldA==").status == 200
+            assert http.call(.Get, "/me", "Authorization: Basic YWRhOndyb25n").status == 401
+            assert http.call(.Get, "/me?api_key=q-1").status == 200
+            assert http.call(.Get, "/me?api_key=bad").status == 401
+            assert http.call(.Get, "/me", "Cookie: key=c-1").status == 200
+            let signed = hemotype.auth.sign_until("user-42", "session-secret-key-session-secret", 4102444800) ?? ""
+            // a session carries identity, not scopes: authenticated but 403 on a scoped route
+            assert http.call(.Get, "/me", "Cookie: sid=${signed}").status == 403
+            let forged = hemotype.auth.sign_until("user-42", "other-secret-other-secret-other", 4102444800) ?? ""
+            assert http.call(.Get, "/me", "Cookie: sid=${forged}").status == 401
+            assert http.call(.Get, "/admin", "Cookie: key=c-1").status == 403
+        }
+    }
+}
+
+/// A counter shared by a route and a background job.
+@derive(http.Api)
+priv service PbCounter {
+    /// Counts one hit.
+    @http.post(path: "/hit")
+    fn hit() -> u64
+}
+
+priv shareable service PbTally {
+    fn bump() -> u64
+}
+
+priv layer PbTally.Memory: PbTally {
+    let n: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    fn bump() -> u64 { n.fetch_add(1, std.sync.Ordering.SeqCst) + 1 }
+}
+
+priv layer PbCounter.Impl: PbCounter needs { PbTally } {
+    fn hit() -> u64 { PbTally.bump() }
+}
+
+priv layer PbWork: Work needs { PbTally } {
+    fn run(name: str, payload: str) fails { JobFailed } {
+        let _ = name
+        let _ = payload
+        let _ = PbTally.bump()
+    }
+}
+
+/// Row "Dependencies as effects usable outside routes (workers, CLI, MCP, tests), wiring checked at compile time":
+/// one service layer serves a route, a job and plain test code.
+test "parity dependencies: one effect serves a route, a background job and a test" {
+    provide { PbTally.Memory, std.tasks.Tasks = std.tasks.PoolTasks, PbWork, Jobs.Inline(JobsConfig.new()), PbCounter.Impl, PbCounter.Http.App } {
+        assert http.call(.Post, "/hit").body == http.Body.Text("1")
+        let _ = Jobs.enqueue("bump", "")
+        assert Jobs.drain() == 1
+        assert PbTally.bump() == 3
+    }
+}
+
+/// Row "Typed Blood client generated by the compiler from the same declaration".
+test "parity testing: the typed client calls the same declaration in memory" {
+    provide { IgNotes.Mem, IgNotes.Http.App, http.Call.Loopback } {
+        let api = IgNotes.Http.Client { base: "http://local" }
+        assert api.ping()? == "pong"
+        let n = api.get(7)?
+        assert n.title == "seven"
+        assert (try api.get(8)) is .Err(_)
+    }
+}

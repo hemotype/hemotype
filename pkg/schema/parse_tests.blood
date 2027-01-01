@@ -1,0 +1,85 @@
+namespace hemotype.schema
+
+priv fn note_schema_text() -> str {
+    r##"{"type":"object","title":"Note","description":"A note","required":["id","text"],"additionalProperties":false,
+    "properties":{
+      "id":{"type":"integer","minimum":1,"maximum":9007199254740993,"exclusiveMinimum":0,"exclusiveMaximum":100,"multipleOf":1},
+      "text":{"type":"string","minLength":1,"maxLength":280,"pattern":"^[a-z]+$","format":"email"},
+      "tags":{"type":"array","items":{"type":"string"},"minItems":1,"maxItems":3,"uniqueItems":true},
+      "note":{"type":["string","null"],"default":"hi","examples":["a","b"],"example":"c"},
+      "kind":{"enum":["a","b",3]},
+      "fixed":{"const":{"k":1}},
+      "author":{"$ref":"#/components/schemas/Person"},
+      "u":{"anyOf":[{"type":"string"},{"type":"integer"}]},
+      "o":{"oneOf":[{"type":"boolean"}],"deprecated":true,"readOnly":true,"writeOnly":true,"x-order":7,"bogus":1},
+      "m":{"type":"object","additionalProperties":{"type":"integer"}}
+    }}"##
+}
+
+test "parser reads a deriver-style schema" {
+    let s = hemotype.schema.Schema.parse(note_schema_text())?
+    assert s.kind == .Object
+    assert s.title == "Note"
+    assert s.description == "A note"
+    assert s.extra == .Forbid
+    assert s.properties.len() == 10
+    assert s.properties[0].name == "id"
+    assert s.properties[0].required
+    assert s.properties[1].required
+    assert !s.properties[2].required
+    let id = s.properties[0].schema
+    assert id.kind == .Integer
+    assert id.minimum == "1"
+    assert id.maximum == "9007199254740993"
+    assert id.exclusive_minimum == "0"
+    assert id.exclusive_maximum == "100"
+    assert id.multiple_of == "1"
+    let text = s.properties[1].schema
+    assert text.min_len == .Some(1u64)
+    assert text.max_len == .Some(280u64)
+    assert text.pattern == "^[a-z]+$"
+    assert text.format == "email"
+    let tags = s.properties[2].schema
+    assert tags.kind == .Array
+    assert tags.items[0].kind == .String
+    assert tags.min_items == .Some(1u64)
+    assert tags.max_items == .Some(3u64)
+    assert tags.unique_items
+    let note = s.properties[3].schema
+    assert note.kind == .String
+    assert note.nullable
+    assert note.default_json == "\"hi\""
+    assert note.examples_json == ["\"a\"", "\"b\"", "\"c\""]
+    assert s.properties[4].schema.kind == .Any
+    assert s.properties[4].schema.enum_json == ["\"a\"", "\"b\"", "3"]
+    assert s.properties[5].schema.const_json == "{\"k\":1}"
+    assert s.properties[6].schema.ref_name == "Person"
+    assert s.properties[7].schema.any_of.len() == 2
+    let o = s.properties[8].schema
+    assert o.one_of.len() == 1
+    assert o.deprecated && o.read_only && o.write_only
+    assert o.extensions == [("x-order", "7")]
+    let m = s.properties[9].schema
+    assert m.extra == .Typed
+    assert m.additional[0].kind == .Integer
+}
+
+test "parser defaults to Kind.Any and ignores unknown keywords" {
+    let s = hemotype.schema.Schema.parse(r#"{"whatever":1}"#)?
+    assert s.kind == .Any
+    assert s == hemotype.schema.Schema.any()
+    let t = hemotype.schema.Schema.parse(r#"{"type":"null"}"#)?
+    assert t.kind == .Null
+    let b = hemotype.schema.Schema.parse(r#"{"type":"boolean","additionalProperties":true}"#)?
+    assert b.kind == .Bool
+    assert b.extra == .Allow
+}
+
+test "parser fails on malformed JSON and unsupported refs" {
+    let bad = try { let _ = hemotype.schema.Schema.parse("{nope")?; false } catch { std.json.Bad { .. } => true, hemotype.schema.SchemaUnsupported { .. } => false }
+    assert bad
+    let r: Option<hemotype.schema.Schema> = try hemotype.schema.Schema.parse(r#"{"$ref":"http://x/y"}"#)
+    assert r is .None
+    let kw = try { let _ = hemotype.schema.Schema.parse(r##"{"$ref":"#/definitions/X"}"##)?; "" } catch { hemotype.schema.SchemaUnsupported { keyword } => keyword.clone(), std.json.Bad { .. } => "bad" }
+    assert kw == "$$ref"
+}

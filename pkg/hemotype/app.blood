@@ -1,0 +1,372 @@
+namespace hemotype
+
+/// Route id of the OpenAPI document route.
+pub const ROUTE_OPENAPI: u32 = 900001
+/// Route id of the liveness route.
+pub const ROUTE_HEALTH: u32 = 900002
+/// Route id of the readiness route.
+pub const ROUTE_READY: u32 = 900003
+/// Route id of the interactive docs page.
+pub const ROUTE_DOCS: u32 = 900004
+/// Route id of the printable reference page.
+pub const ROUTE_REFERENCE: u32 = 900005
+/// Route id of the docs script.
+pub const ROUTE_DOCS_JS: u32 = 900006
+/// Route id of the docs try-it endpoint.
+pub const ROUTE_DOCS_TRY: u32 = 900007
+/// Route id of the docs authorize endpoint.
+pub const ROUTE_DOCS_AUTH: u32 = 900008
+/// Route id of the MCP endpoint.
+pub const ROUTE_MCP: u32 = 900009
+/// Route id of the protected resource metadata document.
+pub const ROUTE_MCP_META: u32 = 900010
+/// Route id of `GET` on the MCP path (answered 405).
+pub const ROUTE_MCP_GET: u32 = 900012
+/// Route id of `DELETE` on the MCP path (answered 405).
+pub const ROUTE_MCP_DELETE: u32 = 900013
+/// Route id of the [[Readiness]] route.
+pub const ROUTE_READINESS: u32 = 900011
+
+/// Everything [[App]] computes once at start: the documents, the registry and the build error, if any.
+pub struct AppState {
+    pub error: str,
+    pub doc: hemotype.schema.OpenApi,
+    pub published: hemotype.schema.OpenApi,
+    pub json: str,
+    pub reg: hemotype.schema.Registry,
+    pub docs_html: str,
+    pub reference_html: str,
+    pub auth_ops: Vec<AuthOp>,
+}
+
+/// What the guard needs to know about one operation: whether it is public and which scopes it asks for.
+pub struct AuthOp { pub method: str, pub path: str, pub public: bool, pub scopes: Vec<str> }
+
+priv fn app_empty_state(error: str) -> AppState {
+    let doc = hemotype.schema.OpenApi.new(hemotype.schema.Info.new("", ""))
+    AppState {
+        error: error.clone(),
+        doc: doc.clone(),
+        published: doc,
+        json: "",
+        reg: hemotype.schema.Registry.new(),
+        docs_html: "",
+        reference_html: "",
+        auth_ops: [],
+    }
+}
+
+/// Builds the document, its JSON text and the registry for [[App]]. A build failure is kept in `error`.
+pub fn app_build(spec: Spec) -> AppState { app_build_for(spec, false) }
+
+/// Like [[app_build]]; `secure` is true for [[SecureApp]] (a spec with `security(..)` is only valid there).
+pub fn app_build_for(spec: Spec, secure: bool) -> AppState { app_build_with(spec, secure, true) }
+
+priv fn app_has_digest(spec: Spec) -> bool {
+    if spec.auth is .Some(cfg) {
+        for s in cfg.schemes {
+            if s.kind is .Digest { return true }
+        }
+    }
+    false
+}
+
+/// Like `app_build_for`; `ledger` says whether the layer has a `NonceLedger` (a Digest scheme needs one).
+priv fn app_build_with(spec: Spec, secure: bool, ledger: bool) -> AppState {
+    if secure && !ledger && app_has_digest(spec) {
+        return app_empty_state("a Digest scheme needs a nonce ledger: provide hemotype.SecureAppLedger with hemotype.auth.NonceLedger.Memory(..) instead of hemotype.SecureApp")
+    }
+    if spec.auth is .Some(_) && !secure {
+        return app_empty_state("security is configured: provide hemotype.SecureApp")
+    }
+    let published = match try build_openapi(spec) {
+        .Ok(d) => d,
+        .Err(e) => return app_empty_state(e.detail),
+    }
+    let doc = match try build_validation_doc(spec) {
+        .Ok(d) => d,
+        .Err(e) => return app_empty_state(e.detail),
+    }
+    let reg = match try build_registry(spec) {
+        .Ok(r) => r,
+        .Err(e) => return app_empty_state(e.detail),
+    }
+    let cfg = docs_config(spec)
+    let page: str = if spec.docs_on { hemotype.docs.render_docs(published, cfg) } else { "" }
+    let reference: str = if spec.docs_on { hemotype.docs.render_reference(published, cfg) } else { "" }
+    AppState {
+        error: "",
+        doc,
+        published: published.clone(),
+        json: published.to_json(),
+        reg,
+        docs_html: page,
+        reference_html: reference,
+        auth_ops: sec_auth_ops(spec),
+    }
+}
+
+/// The startup log line (one JSON object) for a spec that cannot be served, or `None` when it is valid. The
+/// served answer is a generic 500; this is the only place the detail goes. [[run_with]] and [[run_live_with]]
+/// print it to stderr before serving.
+pub fn app_startup_error(spec: Spec) -> Option<str> {
+    let st = app_build_for(spec, spec.auth is .Some(_))
+    if st.error.len() == 0 { return .None }
+    let detail = std.text.replace(st.error, "\\", "\\\\")
+    detail = std.text.replace(detail, "\"", "\\\"")
+    .Some("{\"event\":\"error\",\"detail\":\"invalid application description: ${detail}\"}")
+}
+
+priv fn app_json(status: u16, body: str) -> http.Response {
+    http.Response.text(status, body.clone()).with_content_type("application/json")
+}
+
+/// Whether the process is ready for traffic. Seam for the lifecycle flags: today always true.
+priv fn app_is_ready() -> bool { true }
+
+priv fn app_method_of(text: str) -> http.Method {
+    let m = std.text.upper(text)
+    if m == "POST" { return .Post }
+    if m == "PUT" { return .Put }
+    if m == "DELETE" { return .Delete }
+    if m == "PATCH" { return .Patch }
+    if m == "HEAD" { return .Head }
+    if m == "OPTIONS" { return .Options }
+    .Get
+}
+
+/// `Name: value` lines (CRLF terminated) for the listed header names that the request carries.
+priv fn app_header_lines(req: http.Request, names: Vec<str>) -> str {
+    let headers = ""
+    for n in names {
+        if req.header(n) is .Some(v) {
+            headers.push(n)
+            headers.push(": ")
+            headers.push(v)
+            headers.push("\r\n")
+        }
+    }
+    headers
+}
+
+priv fn app_method_text(req: http.Request) -> str { oa_method(req.head.method) }
+
+priv fn app_text(raw: [u8]) -> str { std.text.from_utf8_lossy(raw) }
+
+/// Reduces the request to [[RequestParts]] carrying the headers the operation reads.
+priv fn app_parts(req: http.Request, op: hemotype.schema.Operation) -> RequestParts {
+    let headers = ""
+    let names: Vec<str> = ["Content-Type", "Cookie"]
+    for p in op.parameters {
+        if p.location == .Header { names.push(p.name.clone()) }
+    }
+    for n in names {
+        if req.header(n) is .Some(v) {
+            headers.push(n)
+            headers.push(": ")
+            headers.push(v)
+            headers.push("\r\n")
+        }
+    }
+    RequestParts {
+        method: app_method_text(req),
+        path: app_text(req.path()),
+        query: app_text(req.query()),
+        headers,
+        body: req.body_bytes().to_vec(),
+    }
+}
+
+/// Path parameter values in template order, read from the router's captures.
+priv fn app_path_params(req: http.Request, op: hemotype.schema.Operation) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let idx = 0u64
+    for p in op.parameters {
+        if p.location == .Path {
+            out.push((p.name.clone(), vr_pct(req.param(idx) ?? "", false)))
+            idx += 1
+        }
+    }
+    out
+}
+
+priv fn app_find_op(doc: hemotype.schema.OpenApi, method: str, pattern: str) -> Option<hemotype.schema.Operation> {
+    let want = oa_path(pattern)
+    if doc.find(method, want) is .Some(op) { return .Some(op) }
+    if method == "head" { return doc.find("get", want) }
+    .None
+}
+
+/// A request ready for the guard and validation: its matched operation (when there is one), what the guard
+/// needs to know about it, and the plain data of the request. REST requests, MCP tool calls and docs try-it
+/// calls all become one of these, so they share one pipeline.
+priv struct Prepared {
+    op: Option<hemotype.schema.Operation>,
+    public: bool,
+    scopes: Vec<str>,
+    params: Vec<(str, str)>,
+    parts: RequestParts,
+    view: hemotype.auth.RequestView,
+    force: bool,
+}
+
+/// What a request needs after the guard let it through, for calls made on behalf of MCP or the docs page.
+priv enum After {
+    Mcp { plan: hemotype.mcp.CallPlan },
+    Try { req: hemotype.docs.TryRequest },
+    Authorize { scheme: str },
+}
+
+/// Work that waits for a guard verdict about the MCP endpoint itself.
+priv enum Then {
+    McpBody { body: Vec<u8>, forward: str },
+}
+
+/// The first step of the pipeline: either an answer, or something the layer's guard must judge first.
+priv enum Front {
+    Done { resp: http.Response },
+    Rest { p: Prepared },
+    Gate { p: Prepared, then: Then },
+    Run { p: Prepared, after: After },
+}
+
+priv fn app_body_text(r: http.Response) -> str {
+    match r.body {
+        .Text(t) => t.clone(),
+        .Bytes(b) => std.text.from_utf8_lossy(b.view_of()),
+        _ => "",
+    }
+}
+
+priv fn app_invalid(spec: Spec, st: AppState, op: hemotype.schema.Operation, p: Prepared) -> Option<http.Response> {
+    let opts = ValidateOptions { forbid_unknown_query: spec.forbid_unknown_query, strict_json: spec.strict_json }
+    let errs = validate_parts(st.doc, st.reg, op, p.params, p.parts, opts)
+    if unsupported_media(op, p.parts, spec.strict_json) {
+        return .Some(http.problem(415, "the request body must be application/json"))
+    }
+    let fc = form_check(spec, st.reg, op, header_value(p.parts.headers, "Content-Type") ?? "", p.parts.body.view_of())
+    if fc.answer is .Some(r) { return .Some(r.clone()) }
+    for e in fc.errors { errs.push(e.clone()) }
+    if errs.len() > 0 {
+        return .Some(http.Response.text(422, hemotype.schema.problem_json(errs)).with_content_type("application/problem+json"))
+    }
+    .None
+}
+
+priv fn app_unmatched(req: http.Request) -> http.Response {
+    let status: u16 = if req.match_status == 405 { 405 } else { 404 }
+    let detail: str = if status == 405 { "method not allowed for this path" } else { "no route matches this path" }
+    let r = http.problem(status, detail)
+    if status == 405 { r = r.with_header("Allow", req.allow) }
+    r
+}
+
+priv fn app_routes(spec: Spec, mut b: http.RouterBuilder) needs { http.App } fails { http.RouteConflict } {
+    http.App.routes(mut b)?
+    if spec.openapi_path.len() > 0 { b.add(.Get, spec.openapi_path, ROUTE_OPENAPI)? }
+    if spec.health_path.len() > 0 { b.add(.Get, spec.health_path, ROUTE_HEALTH)? }
+    if spec.ready_path.len() > 0 { b.add(.Get, spec.ready_path, ROUTE_READY)? }
+    docs_routes(spec, mut b)?
+    mcp_routes(spec, mut b)?
+}
+
+/// The pipeline's first step. It never runs the inner app; it classifies the request.
+priv fn app_front(spec: Spec, st: AppState, req: http.Request) -> Front {
+    if st.error.len() > 0 {
+        return Front.Done { resp: http.problem(500, "the application is not configured correctly") }
+    }
+    let id = req.route_id
+    if id == ROUTE_OPENAPI { return Front.Done { resp: app_json(200, st.json) } }
+    if id == ROUTE_HEALTH { return Front.Done { resp: app_json(200, "{\"status\":\"ok\"}") } }
+    if id == ROUTE_READY {
+        if app_is_ready() { return Front.Done { resp: app_json(200, "{\"status\":\"ready\"}") } }
+        return Front.Done { resp: http.problem(503, "not ready") }
+    }
+    if id >= ROUTE_DOCS && id <= ROUTE_DOCS_AUTH { return docs_front(spec, st, req) }
+    if id == ROUTE_MCP || id == ROUTE_MCP_META || id == ROUTE_MCP_GET || id == ROUTE_MCP_DELETE { return mcp_front(spec, st, req) }
+    if http.unmatched_response(req) is .Some(_) { return Front.Done { resp: app_unmatched(req) } }
+    let pattern = mw_route(req)
+    let found = app_find_op(st.doc, app_method_text(req), pattern)
+    let op: hemotype.schema.Operation = found ?? hemotype.schema.Operation.new(app_method_text(req), pattern)
+    let au = if found is .Some(_) { sec_lookup(st, op) } else { sec_rule_for(spec, app_text(req.path())) }
+    let parts = app_parts(req, op)
+    let params = app_path_params(req, op)
+    Front.Rest { p: Prepared { op: found, public: au.0, scopes: au.1, params, parts, view: sec_view(spec, req), force: false } }
+}
+
+priv fn app_rest(spec: Spec, st: AppState, mut req: http.Request, p: Prepared, denied: Option<http.Response>) -> http.Response needs { http.App } {
+    if denied is .Some(r) { return r.clone() }
+    if p.op is .Some(op) {
+        if app_invalid(spec, st, op, p) is .Some(r) { return r }
+    }
+    http.App.handle(mut req)
+}
+
+/// Runs a call made on behalf of MCP or the docs page: guard verdict, validation, then the inner app.
+priv fn app_exec(spec: Spec, st: AppState, p: Prepared, denied: Option<http.Response>) -> http.Response needs { http.App } {
+    if denied is .Some(r) { return r.clone() }
+    if p.op is .Some(op) {
+        if app_invalid(spec, st, op, p) is .Some(r) { return r }
+    }
+    let target: str = if p.parts.query.len() > 0 { "${p.parts.path}?${p.parts.query}" } else { p.parts.path.clone() }
+    http.call(app_method_of(p.parts.method), target, p.parts.headers, std.text.from_utf8_lossy(p.parts.body.view_of()))
+}
+
+priv fn app_run(spec: Spec, st: AppState, p: Prepared, after: After, denied: Option<http.Response>) -> http.Response needs { http.App } {
+    let r = app_exec(spec, st, p, denied)
+    match after {
+        .Mcp { plan } => mcp_finish(plan, r),
+        .Try { req } => docs_result(spec, st, req, r),
+        .Authorize { scheme } => docs_authorized(spec, scheme, r),
+    }
+}
+
+/// A [[Prepared]] for a call to `method` (any case) and `target` (`/path?query`) with raw `headers` and `body`.
+priv fn app_prepare_call(spec: Spec, st: AppState, c: hemotype.docs.TryRequest) -> Prepared {
+    let method = c.method.clone()
+    let target = c.target.clone()
+    let headers = c.headers.clone()
+    let body = c.body.clone()
+    let q = std.text.find(target, "?") ?? target.len()
+    let path: str = target[0..q].clone()
+    let query: str = if q < target.len() { target[q + 1..target.len()].clone() } else { "" }
+    let lower = std.text.lower(method)
+    let found: Option<(hemotype.schema.Operation, Vec<(str, str)>)> = match_operation(st.doc, lower, path)
+    let parts = RequestParts { method: lower.clone(), path: path.clone(), query: query.clone(), headers: headers.clone(), body: std.bytes.of_str(body) }
+    let view = hemotype.auth.RequestView { method: std.text.upper(method), path: path.clone(), headers: headers.clone(), query: query.clone() }
+    if found is .Some(f) {
+        let au = sec_lookup(st, f.0)
+        return Prepared { op: .Some(f.0.clone()), public: au.0, scopes: au.1, params: f.1.clone(), parts, view, force: false }
+    }
+    let rule = sec_rule_for(spec, path)
+    Prepared { op: .None, public: rule.0, scopes: rule.1.clone(), params: [], parts, view, force: false }
+}
+
+/// Plain (unsecured) guard: lets everything through. `spec.security(..)` never gets here (see `app_build_for`).
+priv fn app_open(p: Prepared) -> Option<http.Response> { .None }
+
+/// The application layer: serves `/openapi.json`, `/health`, `/ready`, the docs pages and the MCP endpoint when
+/// configured, validates every request against its operation before the inner app runs, and answers
+/// problem+json for unknown routes. It does no authentication: an app with `Spec.security(..)` must use
+/// [[SecureApp]] (this layer answers 500 for it, so a missing guard never leaves an API open). Wire it right
+/// after the derived apps: `provide { Notes.Impl, Notes.Http.App, hemotype.App(move spec) }`.
+layer App(move spec: Spec): http.App needs { http.App } {
+    let st: AppState = app_build(spec)
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        app_routes(spec, mut b)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        match move app_front(spec, st, req) {
+            .Done { resp } => resp,
+            .Rest { p } => app_rest(spec, st, mut req, p, app_open(p)),
+            .Gate { p, then } => match move app_gate(spec, st, then, app_open(p)) {
+                .Run { p, after } => app_run(spec, st, p, after, app_open(p)),
+                .Done { resp } => resp,
+                _ => http.problem(500, "unexpected pipeline state"),
+            },
+            .Run { p, after } => app_run(spec, st, p, after, app_open(p)),
+        }
+    }
+}

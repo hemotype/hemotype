@@ -1,0 +1,136 @@
+namespace hemotype.cli
+
+priv fn run_note(text: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("hemotype: $text")
+}
+
+priv fn run_command(program: str, args: Vec<str>, capture: bool) -> std.sys.Command {
+    let c = std.sys.command(program)
+    c.args = args.clone()
+    if !capture {
+        c.stdout = .Inherit
+    }
+    c.stderr = .Inherit
+    c
+}
+
+/// The entry symbol for a command: `flag`, else the `entry` field of `./package.blood`.
+pub fn read_entry(flag: str) -> str needs { std.sys.Fs } fails { CliError } {
+    if !flag.is_empty() {
+        return flag.clone()
+    }
+    let text = if std.sys.Fs.exists("package.blood") ?? false { std.sys.Fs.read_text("package.blood") ?? "" } else { "" }
+    discover_entry(text, flag)?
+}
+
+/// Builds the app into [[APP_BINARY]]; the compiler's own messages go to the terminal.
+/// True when the build succeeded.
+pub fn build_app(entry: str, release: bool) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let argv = build_command(entry, release)
+    let args: Vec<str> = []
+    for k in 1..argv.len() {
+        args.push(argv[k].clone())
+    }
+    let result = try {
+        std.sys.Fs.make_dir_all(".hemotype")?
+        std.sys.Process.run_status(run_command(argv[0].clone(), args, false))?
+    }
+    match result {
+        .Ok(out) => out.status == std.sys.Exit.Code { code: 0u8 }
+        .Err(e) => {
+            run_note("cannot run the compiler: ${e.path}")
+            false
+        }
+    }
+}
+
+priv fn run_status_code(status: std.sys.Exit) -> u8 {
+    match status {
+        .Code { code } => code
+        .Signal { number } => 128u8 + number
+        .Unknown => 1u8
+    }
+}
+
+/// Runs the built app with `args` in the foreground and returns its exit code. With a non-empty
+/// `out_file`, the app's stdout is written to that file instead of the terminal.
+pub fn run_app(args: Vec<str>, out_file: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let capture = !out_file.is_empty()
+    let result = try { std.sys.Process.run_status(run_command(APP_BINARY, args, capture))? }
+    match result {
+        .Ok(out) => {
+            if capture && run_status_code(out.status) == 0u8 {
+                let wrote = try { std.sys.write_text(out_file, out.stdout)? }
+                if wrote is .Err(_) {
+                    run_note("cannot write $out_file")
+                    return 1u8
+                }
+                run_note("wrote $out_file")
+            }
+            run_status_code(out.status)
+        }
+        .Err(e) => {
+            run_note("cannot start ${APP_BINARY}: ${e.path}")
+            1u8
+        }
+    }
+}
+
+priv fn dev_wait_for_change(before: Vec<(str, u64)>) -> Vec<(str, u64)> needs { std.sys.Fs, std.sys.Clock } {
+    loop (snap: Vec<(str, u64)> = before) {
+        std.sys.Clock.sleep(std.time.Duration { ns: 500000000i64 })
+        let now = scan(".")
+        if changed(snap, now) {
+            break now
+        }
+        continue(snap)
+    }
+}
+
+priv fn dev_cycle(port: u16, before: Vec<(str, u64)>) -> Vec<(str, u64)> needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    let args: Vec<str> = ["HEMOTYPE_ENV=dev", APP_BINARY, "serve", "--port", "$port"]
+    let opts = std.sys.SpawnOptions.piped()
+    opts.stdin = .Inherit
+    opts.stdout = .Inherit
+    opts.stderr = .Inherit
+    let spawned = try { std.sys.spawn_io(run_command("env", args, false), opts)? }
+    let .Ok(child) = spawned else {
+        run_note("cannot start the app")
+        return dev_wait_for_change(before)
+    }
+    run_note("app running on http://127.0.0.1:$port (dev mode); watching for changes")
+    loop (snap: Vec<(str, u64)> = before) {
+        let done = try { std.sys.IoChild.wait_within(mut child, 500000000u64)? }
+        if done is .Ok(finished) {
+            if finished is .Some(_) {
+                let closed = try { std.sys.IoChild.close_exit(move child)? }
+                if closed is .Err(_) {
+                    run_note("cannot reap the app")
+                }
+                run_note("the app exited; fix the code to restart it")
+                break dev_wait_for_change(snap)
+            }
+        }
+        let now = scan(".")
+        if changed(snap, now) {
+            run_note("change detected; restarting")
+            std.sys.IoChild.abort(move child)
+            break now
+        }
+        continue(snap)
+    }
+}
+
+/// `hemotype dev`: build, serve, and rebuild on every change until interrupted.
+pub fn dev_loop(entry: str, port: u16) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    let snap = scan(".")
+    while true {
+        if build_app(entry, false) {
+            snap = dev_cycle(port, snap)
+        } else {
+            run_note("build failed; waiting for changes")
+            snap = dev_wait_for_change(snap)
+        }
+    }
+    0u8
+}

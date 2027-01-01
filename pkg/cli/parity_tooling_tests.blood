@@ -1,0 +1,41 @@
+namespace hemotype.cli
+
+priv const PC_MANIFEST: str = "Package {\n    name: \"hello\"\n    entry: \"hello.main\"\n}\n"
+
+/// "fastapi dev: development server with auto-reload on localhost": `dev` builds a dev binary and serves on one port.
+test "pc cli: dev builds a dev binary and serves on the port" {
+    let cmd = parse_cli(["dev", "--port", "9100"])
+    assert cmd == CliCommand.Dev { port: 9100u16, entry: "" }
+    assert build_command(discover_entry(PC_MANIFEST, "")?, false) == ["blood", "build", "hello.main", "-o", ".hemotype/app", "--dev"]
+    assert app_args(cmd) == ["serve", "--port", "9100"]
+}
+
+/// "fastapi run: production server on all interfaces without reload" and "Multiple worker processes (--workers)".
+test "pc cli: run builds a release binary and listens on all interfaces" {
+    let cmd = parse_cli(["run", "--workers", "4"])
+    assert cmd == CliCommand.Run { host: "0.0.0.0", port: 8000u16, workers: 4u32, entry: "" }
+    assert build_command("hello.main", true)[5] == "--release"
+    assert app_args(cmd) == ["serve", "--host", "0.0.0.0", "--port", "8000", "--workers", "4"]
+}
+
+test "pc cli: run accepts workers auto" {
+    let cmd = parse_cli(["run", "--workers", "auto"])
+    assert cmd == CliCommand.Run { host: "0.0.0.0", port: 8000u16, workers: 0u32, entry: "" }
+    assert app_args(cmd) == ["serve", "--host", "0.0.0.0", "--port", "8000", "--workers", "auto"]
+    assert parse_cli(["run", "--workers", "x"]) is .Invalid { .. }
+}
+
+/// "App entrypoint discovery: project config entry, --entrypoint flag or file path".
+test "pc cli: the entry comes from the flag or from package.blood" {
+    assert parse_cli(["routes", "--entry", "other.main"]) == CliCommand.Routes { entry: "other.main" }
+    assert discover_entry(PC_MANIFEST, "other.main")? == "other.main"
+    assert discover_entry(PC_MANIFEST, "")? == "hello.main"
+    assert (try discover_entry("Package { name: \"x\" }", "")) is .Err(_)
+}
+
+/// "OpenAPI exported without running the server (hemotype openapi)" and "TypeScript SDK generator, one file per operation".
+test "pc cli: openapi and gen ts hand subcommands to the built app, no server is started" {
+    assert app_args(parse_cli(["openapi", "--pretty"])) == ["openapi", "--pretty"]
+    assert app_args(parse_cli(["gen", "ts", "--out", "sdk"])) == ["ts", "sdk"]
+    assert app_args(parse_cli(["routes"])) == ["routes"]
+}

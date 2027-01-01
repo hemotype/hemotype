@@ -1,0 +1,52 @@
+namespace hemotype
+
+priv fn gap_idp_token(scope: str) -> str needs { crypto.Crypto } {
+    let c = hemotype.auth.Claims.new()
+    c.sub = "ann"
+    c.iss = "idp"
+    c.exp = 4102444800
+    c.scope = scope.clone()
+    hemotype.auth.sign_hs256(c, IG_SECRET) ?? ""
+}
+
+priv fn gap_auth_cfg() -> hemotype.auth.AuthConfig {
+    let users: Vec<hemotype.auth.DigestUser> = [hemotype.auth.DigestUser { user: "ann", ha1: hemotype.auth.digest_ha1("ann", "api", "pw"), scopes: ["read"] }]
+    let jwt = hemotype.auth.JwtVerifier { secret: IG_SECRET, issuer: "idp" }
+    hemotype.auth.AuthConfig.new()
+        .oauth2_code("code", hemotype.auth.OAuthUrls { authorization: "https://idp/authorize", token: "https://idp/token", refresh: "https://idp/refresh" }, [("read", "Read")], jwt)
+        .oauth2_client_credentials("machine", hemotype.auth.OAuthUrls { authorization: "", token: "https://idp/token", refresh: "" }, [("read", "Read")], jwt)
+        .openid_connect("oidc", "https://idp/.well-known/openid-configuration", jwt)
+        .digest("dg", "api", jwt, users)
+}
+
+test "gap auth schemes: securitySchemes for oauth2 flows, openIdConnect and digest" {
+    let doc = build_openapi(ig_spec().security(gap_auth_cfg()))?
+    assert doc.security_schemes.len() == 4
+    let json = doc.to_json()
+    assert json.contains("\"authorizationCode\":{\"authorizationUrl\":\"https://idp/authorize\",\"tokenUrl\":\"https://idp/token\",\"refreshUrl\":\"https://idp/refresh\"")
+    assert json.contains("\"clientCredentials\":{\"tokenUrl\":\"https://idp/token\"")
+    assert json.contains("\"openIdConnectUrl\":\"https://idp/.well-known/openid-configuration\"")
+    assert json.contains("\"scheme\":\"digest\"")
+}
+
+test "gap auth schemes: the guard challenges and accepts an OAuth2 token through SecureApp" {
+    let spec = ig_spec().security(gap_auth_cfg())
+    provide { crypto.Unaudited, std.sys.Clock.Live, hemotype.auth.NonceLedger.Memory(10), IgNotes.Mem, IgNotes.Http.App, SecureAppLedger(move spec) } {
+        let none = http.call(.Get, "/me")
+        assert none.status == 401
+        assert (none.header("WWW-Authenticate") ?? "") == "Bearer realm=\"api\""
+        assert http.call(.Get, "/me", "Authorization: Bearer ${gap_idp_token("read")}").status == 200
+        assert http.call(.Get, "/me", "Authorization: Bearer nonsense").status == 401
+    }
+}
+
+test "gap auth schemes: docs Authorize has a token field for OAuth2 and OpenID Connect, none for Digest" {
+    let spec = ig_spec().security(gap_auth_cfg()).try_it(true)
+    provide { crypto.Unaudited, std.sys.Clock.Live, hemotype.auth.NonceLedger.Memory(10), IgNotes.Mem, IgNotes.Http.App, SecureAppLedger(move spec) } {
+        let page = ig_body(http.call(.Get, "/docs"))
+        assert page.contains("name=\"scheme\" value=\"code\"")
+        assert page.contains("name=\"scheme\" value=\"oidc\"")
+        assert !page.contains("name=\"scheme\" value=\"dg\"")
+        assert page.contains("name=\"token\"")
+    }
+}

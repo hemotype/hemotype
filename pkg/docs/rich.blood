@@ -1,0 +1,101 @@
+namespace hemotype.docs
+
+priv fn tone_class(t: syntax.Tone) -> str {
+    match t {
+        .Plain => "",
+        .Space => "",
+        .Keyword => "tk-kw",
+        .StringLit => "tk-str",
+        .Comment => "tk-cm",
+        .Number => "tk-num",
+        .Type => "tk-ty",
+        .Function => "tk-fn",
+        .Property => "tk-prop",
+        .Parameter => "tk-var",
+        .Variable => "tk-var",
+        .Constant => "tk-num",
+        .Operator => "tk-op",
+        .Punctuation => "tk-op",
+        .Addition => "tk-add",
+        .Deletion => "tk-del",
+        .Info => "tk-cm",
+    }
+}
+
+priv fn push_span(mut out: str, text: str, cls: str) {
+    if cls == "" {
+        out.push(esc(text))
+    } else {
+        out.push("<span class=\"${cls}\">${esc(text)}</span>")
+    }
+}
+
+priv fn highlight_line(mut lexer: syntax.Lexer, line: str, mut out: str) {
+    let spans: Vec<syntax.Span> = []
+    syntax.lex_line(mut lexer, line, mut spans)
+    let at: u64 = 0
+    for sp in spans {
+        if sp.start > at { push_span(mut out, line[at..sp.start], "") }
+        if sp.end > sp.start { push_span(mut out, line[sp.start..sp.end], tone_class(sp.tone)) }
+        at = sp.end
+    }
+    if at < line.len() { push_span(mut out, line[at..line.len()], "") }
+}
+
+/// A `<pre>` block with `code` highlighted as `lang` (`shell`, `json`, `typescript`, ...). Every
+/// character of `code` is HTML-escaped.
+priv fn code_block(lang: str, code: str) -> str {
+    let out = "<pre class=\"code\" data-lang=\"${attr(lang)}\"><code>"
+    let lexer = syntax.start(lang)
+    let first = true
+    for line in std.text.split(code, "\n") {
+        if !first { out.push("\n") }
+        first = false
+        highlight_line(mut lexer, line, mut out)
+    }
+    out.push("</code></pre>")
+    out
+}
+
+priv fn plain_block(code: str) -> str {
+    "<pre class=\"code\"><code>${esc(code)}</code></pre>"
+}
+
+priv fn mermaid_figure(src: str) -> str {
+    let r = try mermaid.render_svg_bare(src, mermaid.Style.light())
+    match r {
+        .Ok(svg) => "<figure class=\"diagram\">${std.text.replace(svg, " xmlns=\"http://www.w3.org/2000/svg\"", "")}</figure>",
+        .Err(_) => plain_block(src),
+    }
+}
+
+priv fn md_options() -> md.Options {
+    let o = md.Options.gfm()
+    o.heading_ids = false
+    o
+}
+
+priv fn md_plain(src: str) -> str { md.to_html_with(src, md_options()) }
+
+/// Markdown to HTML. Raw HTML is escaped by `md`; ```` ```mermaid ```` fences become inline SVG.
+priv fn markdown(src: str) -> str {
+    if src == "" { return "" }
+    let out = ""
+    let rest = src.clone()
+    loop (guard: u64 = 0) {
+        if guard > 64 { break }
+        let open = std.text.find(rest, "```mermaid") ?? rest.len()
+        if open >= rest.len() { break }
+        let body_start = std.text.find_from(rest, "\n", open) ?? rest.len()
+        if body_start >= rest.len() { break }
+        let close = std.text.find_from(rest, "\n```", body_start) ?? rest.len()
+        if close >= rest.len() { break }
+        out.push(md_plain(rest[0..open]))
+        out.push(mermaid_figure(rest[body_start + 1..close]))
+        let after = std.text.find_from(rest, "\n", close + 1) ?? rest.len()
+        rest = if after >= rest.len() { "" } else { rest[after + 1..rest.len()].clone() }
+        continue(guard + 1)
+    }
+    out.push(md_plain(rest))
+    out
+}

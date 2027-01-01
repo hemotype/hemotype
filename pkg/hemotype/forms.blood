@@ -1,0 +1,516 @@
+namespace hemotype
+
+/// An uploaded file taken from a multipart form. `filename` is the raw client value (never use it as a
+/// path); `safe_name` is its basename without separators or control characters.
+@derive(Eq, Show)
+pub struct Upload {
+    pub field: str,
+    pub filename: str,
+    pub safe_name: str,
+    pub content_type: str,
+    pub size: u64,
+    pub data: Vec<u8>,
+}
+
+/// One operation that takes a form body (`operation` is its document operation id, `model` a model name).
+@derive(Eq, Show)
+pub struct FormOp {
+    pub operation: str,
+    pub model: str,
+}
+
+/// Form settings of a [[Spec]]: parser limits, multipart operations and file media types.
+pub struct FormConfig {
+    pub limits: hemotype.multipart.Limits,
+    pub ops: Vec<FormOp> = [],
+    pub file_types: Vec<(str, str)> = [],
+}
+
+/// The default form settings: `Limits.default()` and no registered operations.
+pub fn FormConfig.default() -> FormConfig {
+    FormConfig { limits: hemotype.multipart.Limits.default() }
+}
+
+/// What the App found out about a form body before the handler runs: either a final `answer`
+/// (413, 415, 400) or the validation `errors` (empty when the body is valid).
+pub struct FormCheck {
+    pub answer: Option<http.Response>,
+    pub errors: Vec<hemotype.schema.FieldError>,
+}
+
+/// The outcome of matching a form against a model: the JSON built from it, every error, and the index of
+/// the matching alternative when the schema is a union (0 otherwise).
+pub struct FormRun {
+    pub json: str,
+    pub errors: Vec<hemotype.schema.FieldError>,
+    pub index: u64,
+}
+
+/// A union pick: which model matched (`index` into the names given) and the JSON built for it.
+@derive(Eq, Show)
+pub struct FormPick {
+    pub index: u64,
+    pub json: str,
+}
+
+/// Sets the parser limits used by the App and by [[form_of]] callers that pass `spec.forms.limits`.
+pub fn Spec.form_limits(move s: Spec, limits: hemotype.multipart.Limits) -> Spec {
+    s.forms.limits = limits
+    s
+}
+
+/// Declares that the operation `operation_id` (its id in the document) takes a `multipart/form-data` body
+/// described by the model `model_name`. The model must be registered with [[Spec.models]].
+pub fn Spec.form(move s: Spec, operation_id: str, model_name: str) -> Spec {
+    s.forms.ops.push(FormOp { operation: operation_id.clone(), model: model_name.clone() })
+    s
+}
+
+/// Like [[Spec.form]] and registers the models too: `entries` is `Model.entries()` of the form type, whose
+/// first entry is the form model itself.
+pub fn Spec.form_with(move s: Spec, operation_id: str, entries: Vec<ModelEntry>) -> Spec {
+    if entries.len() == 0 { return s }
+    let model: str = entries[0].name.clone()
+    for e in entries { s.models.push(e.clone()) }
+    Spec.form(move s, operation_id, model)
+}
+
+/// Declares that `operation_id` takes one of several form models (tried in order, see [[form_pick]]).
+pub fn Spec.form_union(move s: Spec, operation_id: str, model_names: Vec<str>) -> Spec {
+    Spec.form(move s, operation_id, std.text.join(model_names, ","))
+}
+
+/// Documents the media type of a file field of a registered multipart operation (`contentMediaType`).
+pub fn Spec.form_file_type(move s: Spec, operation_id: str, field: str, media_type: str) -> Spec {
+    s.forms.file_types.push(("${operation_id}/${field}", media_type.clone()))
+    s
+}
+
+priv fn form_media(content_type: str) -> str {
+    let semi = std.text.find(content_type, ";") ?? content_type.len()
+    std.text.lower(std.text.trim(content_type[0..semi]))
+}
+
+priv fn form_err(key: str, rule: str, message: str) -> hemotype.schema.FieldError {
+    hemotype.schema.FieldError { loc: ["body", key.clone()], field: key.clone(), rule: rule.clone(), message: message.clone(), input_json: "" }
+}
+
+priv fn form_invalid(errs: Vec<hemotype.schema.FieldError>) -> http.Answered {
+    http.Answered { answer: http.Response.text(422, hemotype.schema.problem_json(errs)).with_content_type("application/problem+json") }
+}
+
+/// Parses a `multipart/form-data` or `application/x-www-form-urlencoded` body. A refused body fails with
+/// the problem answer: 413 when a limit is exceeded, 400 when it is malformed, 415 for another media type.
+pub fn form_of(content_type: str, body: [u8], limits: hemotype.multipart.Limits) -> hemotype.multipart.Form fails { http.Answered } {
+    let media = form_media(content_type)
+    if media == "multipart/form-data" {
+        return match try hemotype.multipart.parse_multipart(content_type, body, limits) {
+            .Ok(f) => f,
+            .Err(e) => fail problem(hemotype.multipart.FormError.status(e), hemotype.multipart.FormError.message(e)),
+        }
+    }
+    if media == "application/x-www-form-urlencoded" {
+        return match try hemotype.multipart.parse_urlencoded(std.text.from_utf8_lossy(body), limits) {
+            .Ok(f) => f,
+            .Err(e) => fail problem(hemotype.multipart.FormError.status(e), hemotype.multipart.FormError.message(e)),
+        }
+    }
+    fail problem(415, "the request body must be multipart/form-data or application/x-www-form-urlencoded")
+}
+
+/// The files uploaded under `field`, in body order (several files may share one field).
+pub fn uploads(form: hemotype.multipart.Form, field: str) -> Vec<Upload> {
+    let out: Vec<Upload> = []
+    for f in hemotype.multipart.Form.files_named(form, field) {
+        out.push(Upload {
+            field: f.field.clone(),
+            filename: f.filename.clone(),
+            safe_name: hemotype.multipart.FilePart.safe_filename(f),
+            content_type: f.content_type.clone(),
+            size: f.data.len(),
+            data: f.data.clone(),
+        })
+    }
+    out
+}
+
+priv fn form_hex(bytes: Vec<u8>) -> str {
+    let out = ""
+    for b in bytes { std.text.push_hex_u64_upper(mut out, b.to_u64(), 2) }
+    out
+}
+
+priv fn form_write_new(tmp: str, data: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(tmp), .CreateNew, 384u32)?
+    let written = try std.sys.Fs.write_all(fd, data)
+    std.sys.Fs.close(move fd)?
+    if written is .Err(e) { fail e }
+}
+
+/// Writes the upload to `dir` as `<random>-<safe_name>` and returns the path. The caller owns the file:
+/// remove it with [[Upload.discard]] when done. `dir` must exist. The bytes go to a temporary `.part` file created
+/// exclusively with mode `0600`, which is renamed into place, so a name that already exists is never overwritten
+/// (fails `IoError`) and a failed write leaves no file behind. When the random source fails the call fails too
+/// (there is no empty tag).
+pub fn Upload.spool(u: Upload, dir: str) -> str needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    let raw: Vec<u8> = std.sys.Random.bytes(8) catch { std.os.Errno { code } => fail std.sys.io_of(code, dir) }
+    let tag = form_hex(raw)
+    let sep: str = if std.text.ends_with(dir, "/") { "" } else { "/" }
+    let path = "${dir}${sep}${tag}-${u.safe_name}"
+    if std.sys.Fs.exists(path)? { fail std.sys.io_of(std.os.EEXIST, path) }
+    let tmp = "${path}.part"
+    try { form_write_new(tmp, u.data)? } catch {
+        std.sys.IoError { kind, path: at } => {
+            std.sys.Fs.remove(tmp) ?? ()
+            fail std.sys.IoError { kind, path: at.clone() }
+        }
+    }
+    try { std.sys.Fs.rename(tmp, path)? } catch {
+        std.sys.IoError { kind, path: at } => {
+            std.sys.Fs.remove(tmp) ?? ()
+            fail std.sys.IoError { kind, path: at.clone() }
+        }
+    }
+    path
+}
+
+/// Spools the upload only when it is larger than `threshold` bytes; smaller ones stay in memory (`None`).
+pub fn Upload.spool_over(u: Upload, threshold: u64, dir: str) -> Option<str> needs { std.sys.Fs, std.sys.Random } fails { std.sys.IoError } {
+    if u.size <= threshold { return .None }
+    .Some(Upload.spool(u, dir)?)
+}
+
+/// Deletes a file written by [[Upload.spool]] (a missing file is not an error).
+pub fn Upload.discard(path: str) needs { std.sys.Fs } {
+    std.sys.Fs.remove(path) ?? ()
+}
+
+priv fn form_unwrap(s: hemotype.schema.Schema, reg: hemotype.schema.Registry) -> (hemotype.schema.Schema, bool) {
+    let cur = s.clone()
+    let optional = s.nullable
+    for _round in 0..4 {
+        if cur.any_of.len() > 0 {
+            let live: Vec<hemotype.schema.Schema> = []
+            for a in cur.any_of {
+                if a.kind == .Null { optional = true } else { live.push(a.clone()) }
+            }
+            if live.len() == 1 { cur = live[0].clone() }
+        }
+        if cur.ref_name.len() > 0 {
+            if reg.get(cur.ref_name) is .Some(r) { cur = r }
+        }
+    }
+    (cur, optional)
+}
+
+priv fn form_binary(s: hemotype.schema.Schema) -> bool { s.kind == .String && s.format == "binary" }
+
+priv fn form_binary_list(s: hemotype.schema.Schema, reg: hemotype.schema.Registry) -> bool {
+    if s.kind != .Array || s.items.len() != 1 { return false }
+    form_binary(form_unwrap(s.items[0], reg).0)
+}
+
+priv fn form_present(form: hemotype.multipart.Form, prefix: str) -> bool {
+    for n in hemotype.multipart.Form.names(form) {
+        if std.text.starts_with(n, prefix) { return true }
+    }
+    false
+}
+
+priv fn form_bool_text(text: str) -> bool {
+    let t = std.text.lower(std.text.trim(text))
+    t == "on" || t == "true" || t == "1" || t == "yes"
+}
+
+priv fn form_strict_bool(text: str) -> bool {
+    let t = std.text.lower(std.text.trim(text))
+    t == "true" || t == "false" || t == "1" || t == "0"
+}
+
+priv fn form_scalar_json(s: hemotype.schema.Schema, text: str) -> str {
+    if s.kind == .Bool { return if form_bool_text(text) { "true" } else { "false" } }
+    if s.kind == .Integer || s.kind == .Number {
+        let t = std.text.trim(text)
+        if s.kind == .Integer {
+            let dot = std.text.find(t, ".") ?? t.len()
+            if dot < t.len() {
+                let tail = t[dot + 1..t.len()]
+                let zeros = true
+                for i in 0..tail.len() {
+                    if std.text.byte(tail, i) != '0' { zeros = false }
+                }
+                if zeros { return t[0..dot].clone() }
+            }
+        }
+        return t.clone()
+    }
+    hemotype.schema.quote(text)
+}
+
+priv fn form_array_json(s: hemotype.schema.Schema, reg: hemotype.schema.Registry, values: Vec<str>) -> str {
+    let item = hemotype.schema.Schema.any()
+    if s.items.len() == 1 { item = form_unwrap(s.items[0], reg).0 }
+    let parts: Vec<str> = []
+    for v in values { parts.push(form_scalar_json(item, v)) }
+    "[${std.text.join(parts, ",")}]"
+}
+
+priv fn form_files(prop: hemotype.schema.Prop, s: hemotype.schema.Schema, optional: bool, form: hemotype.multipart.Form, key: str, mut errs: Vec<hemotype.schema.FieldError>) -> Option<str> {
+    let files = hemotype.multipart.Form.files_named(form, key)
+    let is_list = s.kind == .Array
+    if files.len() == 0 {
+        if is_list {
+            if s.min_items is .Some(n) {
+                if n > 0 {
+                    errs.push(form_err(key, "min_items", "needs at least ${n} files"))
+                    return .None
+                }
+            }
+        }
+        if !optional { errs.push(hemotype.schema.missing("body", key)) }
+        return .None
+    }
+    if !is_list {
+        if files.len() > 1 {
+            errs.push(form_err(key, "max_items", "takes a single file"))
+            return .None
+        }
+        return .Some(hemotype.schema.quote(hemotype.multipart.FilePart.safe_filename(files[0])))
+    }
+    if s.min_items is .Some(n) {
+        if files.len() < n { errs.push(form_err(key, "min_items", "needs at least ${n} files")) }
+    }
+    if s.max_items is .Some(n) {
+        if files.len() > n { errs.push(form_err(key, "max_items", "takes at most ${n} files")) }
+    }
+    let names: Vec<str> = []
+    for f in files { names.push(hemotype.schema.quote(hemotype.multipart.FilePart.safe_filename(f))) }
+    .Some("[${std.text.join(names, ",")}]")
+}
+
+priv fn form_prop(prop: hemotype.schema.Prop, reg: hemotype.schema.Registry, form: hemotype.multipart.Form, prefix: str, checkbox: bool, mut errs: Vec<hemotype.schema.FieldError>) -> Option<str> {
+    let key = "${prefix}${prop.name}"
+    let un = form_unwrap(prop.schema, reg)
+    let s = un.0
+    let optional = un.1 || !prop.required
+    if s.kind == .Object {
+        if s.properties.len() == 0 { return .None }
+        if !form_present(form, "${key}.") {
+            if !optional { errs.push(hemotype.schema.missing("body", key)) }
+            return .None
+        }
+        return .Some(form_object(s, reg, form, "${key}.", checkbox, mut errs))
+    }
+    if form_binary(s) || form_binary_list(s, reg) {
+        return form_files(prop, s, optional, form, key, mut errs)
+    }
+    let values: Vec<str> = []
+    for v in hemotype.multipart.Form.values(form, key) {
+        if !(optional && s.kind != .String && std.text.trim(v) == "") { values.push(v.clone()) }
+    }
+    if values.len() == 0 {
+        if s.kind == .Bool && checkbox && !un.1 { return .Some("false") }
+        if !optional { errs.push(hemotype.schema.missing("body", key)) }
+        return .None
+    }
+    let found = hemotype.schema.validate_param(s, reg, "body", key, values)
+    for e in found { errs.push(e.clone()) }
+    if found.len() == 0 && !checkbox && s.kind == .Bool && !form_strict_bool(values[0]) {
+        errs.push(form_err(key, "type", "must be true, false, 1 or 0"))
+    }
+    if found.len() > 0 { return .None }
+    if s.kind == .Array { return .Some(form_array_json(s, reg, values)) }
+    .Some(form_scalar_json(s, values[0]))
+}
+
+priv fn form_object(obj: hemotype.schema.Schema, reg: hemotype.schema.Registry, form: hemotype.multipart.Form, prefix: str, checkbox: bool, mut errs: Vec<hemotype.schema.FieldError>) -> str {
+    let members: Vec<str> = []
+    for prop in obj.properties {
+        if form_prop(prop, reg, form, prefix, checkbox, mut errs) is .Some(j) {
+            members.push("${hemotype.schema.quote(prop.name)}:${j}")
+        }
+    }
+    if obj.extra == .Forbid {
+        for n in hemotype.multipart.Form.names(form) {
+            if !std.text.starts_with(n, prefix) { continue }
+            let rest = n[prefix.len()..n.len()]
+            let seg = rest[0..std.text.find(rest, ".") ?? rest.len()]
+            let known = false
+            for prop in obj.properties {
+                if prop.name == seg { known = true }
+            }
+            if !known { errs.push(form_err(n, "extra", "is not a known field")) }
+        }
+    }
+    "{${std.text.join(members, ",")}}"
+}
+
+/// Matches `form` against `schema` (a model, an optional model or a union of models): the JSON object built
+/// from the fields (text coerced per property type, files as their safe names, repeated keys as arrays,
+/// dotted keys `address.city` as nested objects) and ALL errors. With `checkbox` an absent boolean is
+/// `false` and `on`/`yes` mean true. A union tries the alternatives in order: the first without errors wins,
+/// otherwise the errors of the closest one (fewest) are reported.
+pub fn form_run(schema: hemotype.schema.Schema, reg: hemotype.schema.Registry, form: hemotype.multipart.Form, checkbox: bool) -> FormRun {
+    let s = form_unwrap(schema, reg).0
+    let alts: Vec<hemotype.schema.Schema> = if s.one_of.len() > 0 { s.one_of.clone() } else { s.any_of.clone() }
+    if alts.len() == 0 {
+        let errs: Vec<hemotype.schema.FieldError> = []
+        let json = form_object(s, reg, form, "", checkbox, mut errs)
+        return FormRun { json, errors: errs, index: 0 }
+    }
+    let best: Vec<hemotype.schema.FieldError> = []
+    let best_at = 0u64
+    for i in 0..alts.len() {
+        let errs: Vec<hemotype.schema.FieldError> = []
+        let alt = form_unwrap(alts[i], reg).0
+        let json = form_object(alt, reg, form, "", checkbox, mut errs)
+        if errs.len() == 0 { return FormRun { json, errors: [], index: i } }
+        if i == 0 || errs.len() < best.len() {
+            best = errs.clone()
+            best_at = i
+        }
+    }
+    FormRun { json: "", errors: best, index: best_at }
+}
+
+priv fn form_registry(entries: Vec<ModelEntry>) -> hemotype.schema.Registry fails { http.Answered } {
+    let reg = hemotype.schema.Registry.new()
+    for e in entries {
+        let parsed: Option<hemotype.schema.Schema> = try hemotype.schema.Schema.parse(e.schema_json)
+        let s = parsed ?? fail problem(500, "the form model '${e.name}' has a schema text that cannot be parsed")
+        match try reg.add(e.name, s) {
+            .Ok(_) => (),
+            .Err(_) => fail problem(500, "two different form models are called '${e.name}'"),
+        }
+    }
+    reg
+}
+
+priv fn form_decode<T: std.Json>(r: FormRun) -> T fails { http.Answered } {
+    if r.errors.len() > 0 { fail form_invalid(r.errors) }
+    match try std.json.decode<T>(r.json) {
+        .Ok(v) => v,
+        .Err(_) => fail problem(422, "the form fields do not fit the model"),
+    }
+}
+
+/// Builds `T` from the fields of `form` using the model `name` of `entries` (`T.Model.entries()`): text is
+/// coerced per property type (integers, booleans with checkbox semantics, arrays from repeated keys), file
+/// fields give their safe file names (fetch the bytes with [[uploads]]), then `std.json.decode<T>`. Invalid
+/// forms fail with a 422 problem listing every error.
+pub fn form_model_with<T: std.Json>(form: hemotype.multipart.Form, entries: Vec<ModelEntry>, name: str) -> T fails { http.Answered } {
+    let reg = form_registry(entries)?
+    let s = reg.get(name) ?? fail problem(500, "the form model '${name}' is not registered")
+    form_decode<T>(form_run(s, reg, form, true))?
+}
+
+/// [[form_model_with]] for a model without nested models, given as schema text (`T.Model.schema()`).
+pub fn form_model<T: std.Json>(form: hemotype.multipart.Form, schema_json: str) -> T fails { http.Answered } {
+    let entries: Vec<ModelEntry> = [ModelEntry { name: "Form", schema_json: schema_json.clone() }]
+    form_model_with<T>(form, entries, "Form")?
+}
+
+/// Like [[form_model_with]] for an optional group: `None` when the form carries none of the model's fields.
+pub fn form_model_opt<T: std.Json>(form: hemotype.multipart.Form, entries: Vec<ModelEntry>, name: str) -> Option<T> fails { http.Answered } {
+    let reg = form_registry(entries)?
+    let s = reg.get(name) ?? fail problem(500, "the form model '${name}' is not registered")
+    let any = false
+    for prop in s.properties {
+        if form_present(form, "${prop.name}.") || hemotype.multipart.Form.has(form, prop.name) { any = true }
+    }
+    if !any { return .None }
+    .Some(form_decode<T>(form_run(s, reg, form, true))?)
+}
+
+/// Tries the models `names` of `entries` in order and returns the index of the first one the form satisfies
+/// with the JSON built for it (decode it with `std.json.decode`). When none fits, the 422 problem lists the
+/// errors of the closest model (fewest errors).
+pub fn form_pick(form: hemotype.multipart.Form, entries: Vec<ModelEntry>, names: Vec<str>) -> FormPick fails { http.Answered } {
+    let reg = form_registry(entries)?
+    let alts: Vec<hemotype.schema.Schema> = []
+    for n in names {
+        alts.push(reg.get(n) ?? fail problem(500, "the form model '${n}' is not registered"))
+    }
+    let union = hemotype.schema.Schema.any().one_of(alts)
+    let r = form_run(union, reg, form, true)
+    if r.errors.len() > 0 { fail form_invalid(r.errors) }
+    FormPick { index: r.index, json: r.json.clone() }
+}
+
+priv fn form_find_op(spec: Spec, operation_id: str, alt_id: str) -> Option<FormOp> {
+    for o in spec.forms.ops {
+        if o.operation == operation_id || (alt_id.len() > 0 && o.operation == alt_id) { return .Some(o.clone()) }
+    }
+    .None
+}
+
+/// The `multipart/form-data` request body of a registered operation, or `None`. The schema is the model inlined (a `$ref` when it is not registered; a `oneOf` of refs for a union) with
+/// file fields documented as `{"type":"string","format":"binary"}` (arrays for several files) and the media
+/// types given with [[Spec.form_file_type]] as `contentMediaType`.
+pub fn form_body(spec: Spec, reg: hemotype.schema.Registry, operation_id: str) -> Option<hemotype.schema.RequestBody> {
+    form_body_as(spec, reg, operation_id, "")
+}
+
+/// Like [[form_body]], and a registration made with `alt_id` (the `@hemotype.op(operation_id: ..)` override) matches too.
+pub fn form_body_as(spec: Spec, reg: hemotype.schema.Registry, operation_id: str, alt_id: str) -> Option<hemotype.schema.RequestBody> {
+    let fo = form_find_op(spec, operation_id, alt_id) ?? return .None
+    let names: Vec<str> = []
+    for n in std.text.split(fo.model, ",") { names.push(n.clone()) }
+    if names.len() > 1 {
+        let refs: Vec<hemotype.schema.Schema> = []
+        for n in names { refs.push(hemotype.schema.Schema.reference(n)) }
+        let union = hemotype.schema.Schema.any().one_of(refs)
+        let ubody = hemotype.schema.RequestBody.new()
+        ubody.required = true
+        ubody.content.push(hemotype.schema.Media.new("multipart/form-data", union))
+        return .Some(ubody)
+    }
+    let schema = hemotype.schema.Schema.reference(fo.model)
+    if true {
+        if reg.get(fo.model) is .Some(model) {
+            schema = model
+            for prop in mut schema.properties {
+                let wanted = "${operation_id}/${prop.name}"
+                for t in spec.forms.file_types {
+                    if t.0 == wanted {
+                        if prop.schema.kind == .Array && prop.schema.items.len() == 1 {
+                            prop.schema.items[0].extensions.push(("contentMediaType", hemotype.schema.quote(t.1)))
+                        } else {
+                            prop.schema.extensions.push(("contentMediaType", hemotype.schema.quote(t.1)))
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let body = hemotype.schema.RequestBody.new()
+    body.required = true
+    body.content.push(hemotype.schema.Media.new("multipart/form-data", schema))
+    .Some(body)
+}
+
+/// Checks the form body of an operation before its handler runs. Operations whose documented body is
+/// `application/x-www-form-urlencoded` or `multipart/form-data` get the body parsed with the form limits
+/// (413 over a limit, 400 malformed, 415 for another media type) and validated against the model (all
+/// errors). Other operations pass. A body-less request to a form operation fails the required fields.
+pub fn form_check(spec: Spec, reg: hemotype.schema.Registry, op: hemotype.schema.Operation, content_type: str, body: [u8]) -> FormCheck {
+    let none = FormCheck { answer: .None, errors: [] }
+    if op.request_body.len() == 0 || op.request_body[0].content.len() == 0 { return none }
+    let media = op.request_body[0].content[0]
+    let multipart = media.media_type == "multipart/form-data"
+    if !multipart && media.media_type != "application/x-www-form-urlencoded" { return none }
+    let ct = form_media(content_type)
+    if body.len() > 0 {
+        let ok = ct == "application/x-www-form-urlencoded" || (multipart && ct == "multipart/form-data")
+        if !ok {
+            let want: str = if multipart { "multipart/form-data or application/x-www-form-urlencoded" } else { "application/x-www-form-urlencoded" }
+            return FormCheck { answer: .Some(http.problem(415, "the request body must be ${want}")), errors: [] }
+        }
+    }
+    let form = match try form_of(if body.len() == 0 { "application/x-www-form-urlencoded" } else { content_type }, body, spec.forms.limits) {
+        .Ok(f) => f,
+        .Err(e) => return FormCheck { answer: .Some(e.answer.clone()), errors: [] },
+    }
+    let r = form_run(media.schema, reg, form, multipart)
+    FormCheck { answer: .None, errors: r.errors.clone() }
+}

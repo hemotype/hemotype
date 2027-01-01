@@ -1,0 +1,61 @@
+{
+  "schema": 1,
+  "server": "FastAPI",
+  "config": "uvicorn --workers 1",
+  "workers": 1,
+  "date": "2026-12-31",
+  "machine": {
+    "cpu": "Apple M4 Pro",
+    "cores": 14,
+    "memory_gb": 48,
+    "os": "Darwin 27.2.0 arm64",
+    "load_1m": 5.09
+  },
+  "versions": {
+    "blood": "",
+    "oha": "1.17.0",
+    "python": "3.14.9",
+    "fastapi": "0.170.9",
+    "uvicorn": "0.58.0"
+  },
+  "rounds": 3,
+  "duration_s": 10,
+  "connections": 64,
+  "peak_rss_kb": 103152,
+  "startup_ms": 563.3,
+  "artifact_bytes": 53305344,
+  "results": [
+    {
+      "endpoint": "GET /health",
+      "mode": "keep-alive",
+      "rps": 20069.886809255608,
+      "p50_ms": 3.103,
+      "p99_ms": 6.137,
+      "ok": true
+    },
+    {
+      "endpoint": "GET /health",
+      "mode": "new-connection",
+      "rps": 12130.986229182314,
+      "p50_ms": 4.997,
+      "p99_ms": 5.996,
+      "ok": true
+    },
+    {
+      "endpoint": "POST /hello",
+      "mode": "keep-alive",
+      "rps": 14673.7097604256,
+      "p50_ms": 4.25,
+      "p99_ms": 8.462,
+      "ok": true
+    },
+    {
+      "endpoint": "POST /hello",
+      "mode": "new-connection",
+      "rps": 10242.865232383749,
+      "p50_ms": 5.973,
+      "p99_ms": 7.634,
+      "ok": true
+    }
+  ]
+}

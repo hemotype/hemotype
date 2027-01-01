@@ -1,0 +1,38 @@
+namespace hemotype
+
+/// Settings for [[Blocking]].
+@derive(Copy)
+pub struct BlockingConfig {
+    pub threshold_ms: u64 = 100,
+}
+
+/// Default threshold: 100 ms.
+pub fn BlockingConfig.default() -> BlockingConfig { BlockingConfig {} }
+
+/// Handlers slower than `ms` milliseconds are reported.
+pub fn BlockingConfig.with_threshold_ms(move c: BlockingConfig, ms: u64) -> BlockingConfig {
+    c.threshold_ms = ms
+    c
+}
+
+/// Blocking detector: one reactor serves many requests, so a handler that holds it for long delays
+/// the others. Writes a warning line to the [[LogSink]] for each handler over the threshold.
+layer Blocking(move cfg: BlockingConfig): http.App needs { http.App, LogSink } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        http.App.routes(mut b)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let started = std.perf.now_ns()
+        let route = mw_route(req)
+        let resp = http.App.handle(mut req)
+        let ms = (std.perf.now_ns() - started) / 1_000_000
+        if ms >= cfg.threshold_ms {
+            let line = "{\"level\":\"warn\",\"msg\":\"slow handler\",\"route\":"
+            line.push(mw_json_str(route))
+            line.push(",\"ms\":$ms}")
+            LogSink.write(line)
+        }
+        resp
+    }
+}

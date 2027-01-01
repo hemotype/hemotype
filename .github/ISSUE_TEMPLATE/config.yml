@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Report a security vulnerability
+    url: https://github.com/hemotype/hemotype/security/policy
+    about: Do not open a public issue for a vulnerability. Read the policy and use private vulnerability reporting.
+  - name: Read the documentation
+    url: https://github.com/hemotype/hemotype/blob/main/docs/README.md
+    about: The manual has an install guide, a tutorial, recipes, a FAQ and troubleshooting.

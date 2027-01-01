@@ -1,0 +1,157 @@
+namespace hemotype
+
+@derive(std.Json)
+struct TplItem { name: str, price: u64 }
+
+@derive(std.Json)
+struct TplCtx { title: str, user: TplUser, items: Vec<TplItem>, admin: bool }
+
+@derive(std.Json)
+struct TplUser { name: str, bio: str }
+
+priv fn tpl_ctx() -> TplCtx {
+    TplCtx {
+        title: "<script>alert(1)</script>",
+        user: TplUser { name: "Ada & Bo", bio: "" },
+        items: [TplItem { name: "pen", price: 3 }, TplItem { name: "ink", price: 0 }],
+        admin: true,
+    }
+}
+
+priv fn tpl_one(src: str) -> Templates fails { TemplateError } {
+    let v: Vec<(str, str)> = [("t.html", src.clone())]
+    Templates.from_strings(v)?
+}
+
+test "template escapes values and honours raw" {
+    let t = tpl_one("<h1>{{ title }}</h1>|{{ title | raw }}|{{ user.name }}")?
+    let out = t.render("t.html", std.json.encode(tpl_ctx()))?
+    assert out == "<h1>&lt;script&gt;alert(1)&lt;/script&gt;</h1>|<script>alert(1)</script>|Ada &amp; Bo"
+    assert !out.starts_with("<h1><script>")
+}
+
+test "template escapes quotes for attribute use" {
+    let t = tpl_one("<a title=\"{{ user.bio }}{{ q }}\">")?
+    let out = t.render("t.html", "{\"q\":\"x\\\" onclick=\\\"y\"}")?
+    assert !out.contains("onclick=\"y")
+    assert out.contains("&quot;")
+}
+
+test "template if else, not, and truthiness" {
+    let t = tpl_one("{% if admin %}A{% else %}U{% endif %}{% if user.bio %}B{% else %}nobio{% endif %}{% if not items %}none{% endif %}{% if items.1.price %}p{% else %}free{% endif %}{% if ghost.field %}g{% endif %}")?
+    assert t.render("t.html", std.json.encode(tpl_ctx()))? == "Anobiofree"
+    assert t.render("t.html", "{\"admin\":false,\"items\":[]}")? == "Unobiononefree"
+}
+
+test "template for loop with loop.index and nested fields" {
+    let t = tpl_one("{% for it in items %}{{ loop.index }}:{{ it.name }}={{ it.price }}{% if loop.last %}.{% else %},{% endif %}{% endfor %}")?
+    assert t.render("t.html", std.json.encode(tpl_ctx()))? == "1:pen=3,2:ink=0."
+    assert t.render("t.html", "{\"items\":[]}")? == ""
+    assert t.render("t.html", "{}")? == ""
+}
+
+test "template nested loops keep their own loop variable" {
+    let t = tpl_one("{% for a in rows %}[{% for b in a %}{{ loop.index }}{{ b }}{% endfor %}]{% endfor %}")?
+    assert t.render("t.html", "{\"rows\":[[\"x\",\"y\"],[\"z\"]]}")? == "[1x2y][1z]"
+}
+
+test "template include shares the context" {
+    let v: Vec<(str, str)> = [("page.html", "<main>{% include \"part.html\" %}</main>"), ("part.html", "hi {{ user.name }}")]
+    let t = Templates.from_strings(v)?
+    assert t.render("page.html", std.json.encode(tpl_ctx()))? == "<main>hi Ada &amp; Bo</main>"
+}
+
+test "template syntax errors carry file and line" {
+    let bad: Vec<(str, str)> = [("bad.html", "ok\nline2\n{% if x %}\nnever closed")]
+    match try Templates.from_strings(bad) {
+        .Ok(_) => assert false,
+        .Err(e) => { assert e.file == "bad.html" && e.line == 3 && e.message.contains("endif") },
+    }
+    let unk: Vec<(str, str)> = [("u.html", "a\n{{ x | shout }}")]
+    match try Templates.from_strings(unk) {
+        .Ok(_) => assert false,
+        .Err(e) => { assert e.line == 2 && e.message.contains("shout") },
+    }
+    let open: Vec<(str, str)> = [("o.html", "x\n\n{{ y")]
+    match try Templates.from_strings(open) {
+        .Ok(_) => assert false,
+        .Err(e) => { assert e.line == 3 },
+    }
+    let stray: Vec<(str, str)> = [("s.html", "a\n{% endfor %}")]
+    match try Templates.from_strings(stray) {
+        .Ok(_) => assert false,
+        .Err(e) => { assert e.line == 2 },
+    }
+    let inc: Vec<(str, str)> = [("i.html", "{% include \"nope.html\" %}")]
+    assert (try Templates.from_strings(inc)) is .Err(_)
+}
+
+test "missing template and invalid context fail at render" {
+    let t = tpl_one("x")?
+    assert (try t.render("zzz.html", "{}")) is .Err(_)
+    assert (try t.render("t.html", "not json")) is .Err(_)
+}
+
+test "page answers html and hides render errors" {
+    let t = tpl_one("<p>{{ user.name }}</p>")?
+    let r = hemotype.page(t, "t.html", std.json.encode(tpl_ctx()))
+    assert r.status == 200
+    assert r.content_type == "text/html; charset=utf-8"
+    assert mw_body(r) == "<p>Ada &amp; Bo</p>"
+    let e = hemotype.page(t, "missing.html", "{}")
+    assert e.status == 500
+    assert !mw_body(e).contains("missing.html")
+}
+
+test "Templates.load reads html files from a folder tree" {
+    provide { std.sys.SystemFs } {
+        let td = std.r#test.TempDir.new_in("/tmp", "apc-tpl-")?
+        defer td.close_quiet()
+        std.sys.Fs.make_dir_all("${td.path()}/admin")?
+        std.sys.Fs.write("${td.path()}/base.html", std.bytes.of_str("<b>{{ title }}</b>{% include \"admin/x.html\" %}"))?
+        std.sys.Fs.write("${td.path()}/admin/x.html", std.bytes.of_str("[{{ n }}]"))?
+        std.sys.Fs.write("${td.path()}/notes.txt", std.bytes.of_str("{{ ignored"))?
+        let t = Templates.load(td.path())?
+        assert t.names().len() == 2
+        assert t.render("base.html", "{\"title\":\"T\",\"n\":5}")? == "<b>T</b>[5]"
+        std.sys.Fs.write("${td.path()}/broken.html", std.bytes.of_str("one\n{% for x %}"))?
+        match try Templates.load(td.path()) {
+            .Ok(_) => assert false,
+            .Err(e) => { assert e.file == "broken.html" && e.line == 2 },
+        }
+    }
+}
+
+test "include cycles fail at load time" {
+    let v: Vec<(str, str)> = [("a.html", "<{% include \"b.html\" %}>"), ("b.html", "{% include \"a.html\" %}")]
+    let e = try { let _ = Templates.from_strings(v)?; false } catch { TemplateError { .. } => true }
+    assert e
+    let selfy: Vec<(str, str)> = [("s.html", "{% include \"s.html\" %}")]
+    let e2 = try { let _ = Templates.from_strings(selfy)?; false } catch { TemplateError { .. } => true }
+    assert e2
+    let ok: Vec<(str, str)> = [("a.html", "{% include \"c.html\" %}{% include \"c.html\" %}"), ("c.html", "x")]
+    assert Templates.from_strings(ok)?.render("a.html", "{}")? == "xx"
+}
+
+test "wide include fan-out hits the render cap" {
+    let ten = "{% include \"n1.html\" %}{% include \"n1.html\" %}{% include \"n1.html\" %}{% include \"n1.html\" %}{% include \"n1.html\" %}{% include \"n1.html\" %}{% include \"n1.html\" %}{% include \"n1.html\" %}{% include \"n1.html\" %}{% include \"n1.html\" %}"
+    let src: Vec<(str, str)> = []
+    for k in 0..10u64 {
+        let body = ten.clone()
+        if k > 0 { body = std.text.replace(ten, "n1.html", "n${k + 1}.html") }
+        if k == 9 { body = "x" }
+        let name = if k == 0 { "n0.html" } else { "n${k}.html" }
+        src.push((name, body))
+    }
+    let t = Templates.from_strings(src)?
+    let e = try { let _ = t.render("n0.html", "{}")?; false } catch { TemplateError { .. } => true }
+    assert e
+}
+
+test "template context nested 100000 levels is refused" {
+    let ctx = ""
+    for _i in 0..100000u64 { ctx.push("[") }
+    let t = tpl_one("x")?
+    let e = try { let _ = t.render("t.html", ctx)?; false } catch { TemplateError { .. } => true }
+    assert e
+}

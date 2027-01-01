@@ -1,0 +1,86 @@
+namespace hemotype.cli
+
+test "scaffold_files: names and package substitution" {
+    let files = scaffold_files("demo", .Workspace)
+    let names: Vec<str> = [f.0.clone() for f in files]
+    assert names == ["package.blood", "demo.blood", "demo_tests.blood", "README.md", ".gitignore"]
+    for f in files {
+        assert !f.1.contains("@NAME@")
+    }
+    assert files[0].1.contains("name: \"demo\"")
+    assert files[0].1.contains("entry: \"demo.main\"")
+    assert files[1].1.starts_with("namespace demo\n")
+    assert files[2].1.starts_with("namespace demo\n")
+    assert files[1].1.contains("hemotype.run_with(spec(), 8000)")
+    assert files[1].1.contains("http.Api, hemotype.ApiMeta")
+    assert files[1].1.contains("min_len")
+    assert files[2].1.contains("http.call")
+    assert files[3].1.contains("hemotype dev")
+    assert files[3].1.contains("hemotype run")
+    assert files[3].1.contains("blood test")
+}
+
+test "package_text: workspace member has deps by name and no grants" {
+    let t = package_text("demo", .Workspace)
+    assert t.contains("Dep { name: \"http\", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }")
+    assert t.contains("Dep { name: \"hemotype\", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }")
+    assert !t.contains("source: .Git")
+    assert !t.contains("Grant {")
+}
+
+test "package_text: git source" {
+    let t = package_text("demo", .Git { url: "https://h/hemotype.git", tag: "v0.1.0" })
+    assert t.contains("source: .Git { url: \"https://h/hemotype.git\", tag: \"v0.1.0\", path: \"pkg/hemotype\" }")
+    assert t.contains("Grant { via: [\"http\", \"schedule\"], source: .Blood, caps: [.Clock] }")
+    assert t.contains("Grant { via: [\"http\", \"tls.io\"], source: .Blood, caps: [.Fs, .Net] }")
+    assert t.contains("Grant { via: [\"hemotype\", \"otel.http\", \"log\"], source: .Blood, caps: [.Clock, .Env, .Fs, .Stdio] }")
+    assert t.contains("Grant { via: [\"hemotype\", \"hemotype.auth\"], source: .Git { url: \"https://h/hemotype.git\", path: \"pkg/auth\" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }")
+    assert t.contains("caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]")
+}
+
+test "package_text: path source" {
+    let t = package_text("demo", .Path { dir: "../hemotype/pkg/hemotype" })
+    assert t.contains("source: .Path { path: \"../hemotype/pkg/hemotype\" }")
+    assert t.contains("Grant {")
+}
+
+test "auto source needs a workspace" {
+    assert resolve_source(.Auto, true) == Source.Workspace
+    assert resolve_source(.Auto, false) == default_source()
+    assert resolve_source(.Path { dir: "x" }, false) == Source.Path { dir: "x" }
+}
+
+test "workspace manifest detection" {
+    assert lists_examples("Workspace { members: [\"pkg/*\", \"examples/*\"] }")
+    assert !lists_examples("Workspace { members: [\"pkg/*\"] }")
+}
+
+test "write_scaffold writes files and refuses to overwrite" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("hemotype-cli")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = std.path.join(dir.path(), "demo")
+        let files = scaffold_files("demo", .Workspace)
+        let written = write_scaffold(root, files)?
+        assert written.len() == 5
+        let manifest = std.sys.Fs.read_text(std.path.join(root, "package.blood"))?
+        assert manifest.contains("entry: \"demo.main\"")
+        let again = try write_scaffold(root, files)
+        assert again is .Err(_)
+        let msg = again.err() ?? CliError { message: "" }
+        assert msg.message.contains("refusing to overwrite")
+    }
+}
+
+test "write_scaffold leaves existing files untouched when one exists" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("hemotype-cli")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        std.sys.write_text(std.path.join(root, "README.md"), "mine")?
+        let r = try write_scaffold(root, scaffold_files("demo", .Workspace))
+        assert r is .Err(_)
+        assert std.sys.Fs.read_text(std.path.join(root, "README.md"))? == "mine"
+        assert !(std.sys.Fs.exists(std.path.join(root, "package.blood"))?)
+    }
+}

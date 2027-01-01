@@ -1,0 +1,538 @@
+namespace hemotype.schema
+
+priv const MAX_REF_DEPTH: u64 = 64
+priv const MAX_JSON_DEPTH: u64 = 64
+priv const MAX_ERRORS: u64 = 100
+
+/// A compiled `pattern`, kept for the rest of one validation call.
+priv struct PatEntry {
+    pattern: str,
+    matcher: Option<regex.Matcher>,
+    why: str,
+}
+
+priv fn scalar_input(v: std.json.Value) -> str {
+    let k = v.kind()
+    if k == std.json.Kind.Array || k == std.json.Kind.Object { "" } else { v.encode() }
+}
+
+priv fn child_loc(loc: Vec<str>, part: str) -> Vec<str> {
+    let out = loc.clone()
+    out.push(part.clone())
+    out
+}
+
+priv fn push_error(mut errs: Vec<FieldError>, loc: Vec<str>, rule: str, message: str, input: str) {
+    if errs.len() > MAX_ERRORS {
+        return
+    }
+    if errs.len() == MAX_ERRORS {
+        errs.push(error_at(loc.clone(), "truncated", "further errors were not collected", ""))
+        return
+    }
+    errs.push(error_at(loc.clone(), rule, message, input))
+}
+
+/// The number of Unicode scalar values in `s` (bytes that are not UTF-8 continuation bytes).
+priv fn char_count(s: str) -> u64 {
+    let n = 0u64
+    for i in 0..s.len() {
+        let b = std.text.byte(s, i)
+        if b < 128u8 || b >= 192u8 {
+            n = n + 1
+        }
+    }
+    n
+}
+
+priv fn type_message(k: Kind) -> str {
+    match k {
+        .Any => "has an unexpected type",
+        .Null => "must be null",
+        .Bool => "must be a boolean",
+        .Integer => "must be an integer",
+        .Number => "must be a number",
+        .String => "must be a string",
+        .Array => "must be an array",
+        .Object => "must be an object",
+    }
+}
+
+priv fn type_ok(s: Schema, v: std.json.Value) -> bool {
+    match s.kind {
+        .Any => true,
+        .Null => v.is_null(),
+        .Bool => v.is_bool(),
+        .Integer => v.is_number() && num_is_integral(v.encode()),
+        .Number => v.is_number(),
+        .String => v.is_str(),
+        .Array => v.is_array(),
+        .Object => v.is_object(),
+    }
+}
+
+priv fn json_eq(a: std.json.Value, b: std.json.Value) -> bool {
+    if a.is_number() && b.is_number() {
+        return num_cmp(a.encode(), b.encode()) == 0
+    }
+    if a.is_array() && b.is_array() {
+        if a.len() != b.len() {
+            return false
+        }
+        for i in 0..a.len() {
+            let x = a.at_view(i) ?? std.json.Value.Null
+            let y = b.at_view(i) ?? std.json.Value.Null
+            if !json_eq(x, y) {
+                return false
+            }
+        }
+        return true
+    }
+    if a.is_object() && b.is_object() {
+        if a.len() != b.len() {
+            return false
+        }
+        let std.json.Value.Object { keys, values } = a else { return false }
+        for i in 0..keys.len() {
+            if b.get_view(keys[i]) is .Some(other) {
+                if !json_eq(values[i], other) {
+                    return false
+                }
+            } else {
+                return false
+            }
+        }
+        return true
+    }
+    a == b
+}
+
+priv fn raw_matches(raw: str, v: std.json.Value) -> bool {
+    match try std.json.Value.parse(raw) {
+        .Ok(parsed) => json_eq(parsed, v),
+        .Err(_) => false,
+    }
+}
+
+priv fn in_enum(options: Vec<str>, v: std.json.Value) -> bool {
+    for raw in options {
+        if raw_matches(raw, v) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn plural(n: u64, one: str, many: str) -> str {
+    if n == 1 { one.clone() } else { many.clone() }
+}
+
+priv fn format_message(format: str) -> str {
+    if format == "email" { "is not a valid email address" }
+    else if format == "uuid" { "is not a valid UUID" }
+    else if format == "uri" || format == "url" { "is not a valid URI" }
+    else if format == "ipv4" { "is not a valid IPv4 address" }
+    else if format == "byte" { "is not valid base64" }
+    else { "is not a valid $format" }
+}
+
+priv fn pattern_slot(pattern: str, mut pats: Vec<PatEntry>) -> u64 {
+    for i in 0..pats.len() {
+        if pats[i].pattern == pattern {
+            return i
+        }
+    }
+    match try regex.Matcher.compile(pattern, regex.CompileOptions {}) {
+        .Ok(m) => pats.push(PatEntry { pattern: pattern.clone(), matcher: .Some(m), why: "" }),
+        .Err(r) => pats.push(PatEntry { pattern: pattern.clone(), matcher: .None, why: r.why.clone() }),
+    }
+    pats.len() - 1
+}
+
+/// `.Ok(matched)` or `.Err(why)` when the schema's own pattern does not compile.
+priv fn pattern_match(pattern: str, text: str, mut pats: Vec<PatEntry>) -> Result<bool, str> {
+    let slot = pattern_slot(pattern, mut pats)
+    if pats[slot].matcher is .Some(m) {
+        .Ok(regex.is_match(m, text))
+    } else {
+        .Err(pats[slot].why.clone())
+    }
+}
+
+priv fn check_string(s: Schema, text: str, loc: Vec<str>, input: str, mut errs: Vec<FieldError>, mut pats: Vec<PatEntry>) {
+    let n = char_count(text)
+    if s.min_len is .Some(min) {
+        if n < min {
+            let word = plural(min, "character", "characters")
+            push_error(mut errs, loc, "min_len", "must have at least $min $word", input)
+        }
+    }
+    if s.max_len is .Some(max) {
+        if n > max {
+            let word = plural(max, "character", "characters")
+            push_error(mut errs, loc, "max_len", "must have at most $max $word", input)
+        }
+    }
+    if s.pattern.len() > 0 {
+        match pattern_match(s.pattern, text, mut pats) {
+            .Ok(matched) => {
+                if !matched {
+                    push_error(mut errs, loc, "pattern", "does not match the required pattern", input)
+                }
+            },
+            .Err(why) => push_error(mut errs, loc, "pattern", "the schema's pattern is invalid: $why", input),
+        }
+    }
+    if s.format.len() > 0 && !check_format(s.format, text) {
+        push_error(mut errs, loc, "format", format_message(s.format), input)
+    }
+}
+
+priv fn check_number(s: Schema, text: str, loc: Vec<str>, mut errs: Vec<FieldError>) {
+    if s.minimum.len() > 0 && num_cmp(text, s.minimum) < 0 {
+        push_error(mut errs, loc, "ge", "must be greater than or equal to ${s.minimum}", text)
+    }
+    if s.exclusive_minimum.len() > 0 && num_cmp(text, s.exclusive_minimum) <= 0 {
+        push_error(mut errs, loc, "gt", "must be greater than ${s.exclusive_minimum}", text)
+    }
+    if s.maximum.len() > 0 && num_cmp(text, s.maximum) > 0 {
+        push_error(mut errs, loc, "le", "must be less than or equal to ${s.maximum}", text)
+    }
+    if s.exclusive_maximum.len() > 0 && num_cmp(text, s.exclusive_maximum) >= 0 {
+        push_error(mut errs, loc, "lt", "must be less than ${s.exclusive_maximum}", text)
+    }
+    if s.multiple_of.len() > 0 && !num_multiple_of(text, s.multiple_of) {
+        push_error(mut errs, loc, "multiple_of", "must be a multiple of ${s.multiple_of}", text)
+    }
+}
+
+priv fn check_item_count(s: Schema, n: u64, loc: Vec<str>, mut errs: Vec<FieldError>) {
+    if s.min_items is .Some(min) {
+        if n < min {
+            let word = plural(min, "item", "items")
+            push_error(mut errs, loc, "min_items", "must have at least $min $word", "")
+        }
+    }
+    if s.max_items is .Some(max) {
+        if n > max {
+            let word = plural(max, "item", "items")
+            push_error(mut errs, loc, "max_items", "must have at most $max $word", "")
+        }
+    }
+}
+
+/// Equality key of a scalar item (numbers by value); `.None` for arrays and objects.
+priv fn unique_key(item: std.json.Value) -> Option<str> {
+    if item.is_array() || item.is_object() {
+        return .None
+    }
+    let text = item.encode()
+    if item.is_number() {
+        if is_plain_int(text) {
+            let sign = if is_negative(text) && !int_is_zero(text) { "-" } else { "" }
+            return .Some("n$sign${int_magnitude(text)}")
+        }
+        let x = as_f64(text)
+        if std.f64.is_finite(x) && x == std.f64.floor(x) && std.f64.abs(x) < 1.0e15f64 {
+            return .Some("n${x.to_i64()}")
+        }
+        return .Some("n$text")
+    }
+    .Some("v$text")
+}
+
+/// Whether two of `items` are equal: scalars through a sort, composites pairwise.
+priv fn items_have_duplicate(items: Vec<std.json.Value>) -> bool {
+    let keys: Vec<str> = []
+    let composite: Vec<u64> = []
+    for i in 0..items.len() {
+        if unique_key(items[i]) is .Some(k) {
+            keys.push(k)
+        } else {
+            composite.push(i)
+        }
+    }
+    keys.sort()
+    for i in 1..keys.len() {
+        if keys[i] == keys[i - 1] {
+            return true
+        }
+    }
+    for a in 0..composite.len() {
+        for b in a + 1..composite.len() {
+            if json_eq(items[composite[a]], items[composite[b]]) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+priv fn array_has_duplicate(v: std.json.Value) -> bool {
+    let items: Vec<std.json.Value> = []
+    for i in 0..v.len() {
+        items.push(v.at(i) ?? std.json.Value.Null)
+    }
+    items_have_duplicate(items)
+}
+
+priv fn check_array(s: Schema, reg: Registry, v: std.json.Value, loc: Vec<str>, mut errs: Vec<FieldError>, mut pats: Vec<PatEntry>) {
+    let n = v.len()
+    check_item_count(s, n, loc, mut errs)
+    if s.unique_items && array_has_duplicate(v) {
+        push_error(mut errs, loc, "unique", "must contain unique items", "")
+    }
+    if s.items.len() > 0 {
+        for i in 0..n {
+            if errs.len() > MAX_ERRORS {
+                break
+            }
+            if v.at_view(i) is .Some(item) {
+                walk(s.items[0], reg, item, child_loc(loc, "$i"), mut errs, mut pats, 0)
+            }
+        }
+    }
+}
+
+priv fn find_prop(s: Schema, name: str) -> Option<Schema> {
+    for p in s.properties {
+        if p.name == name {
+            return .Some(p.schema.clone())
+        }
+    }
+    .None
+}
+
+priv fn check_object(s: Schema, reg: Registry, v: std.json.Value, loc: Vec<str>, mut errs: Vec<FieldError>, mut pats: Vec<PatEntry>) {
+    let std.json.Value.Object { keys, values } = v else { return }
+    for i in 0..keys.len() {
+        let key = keys[i].clone()
+        let at = child_loc(loc, key)
+        if find_prop(s, keys[i]) is .Some(ps) {
+            walk(ps, reg, values[i], at, mut errs, mut pats, 0)
+        } else if s.extra == .Forbid {
+            push_error(mut errs, at, "extra", "is not allowed", scalar_input(values[i]))
+        } else if s.extra == .Typed && s.additional.len() > 0 {
+            walk(s.additional[0], reg, values[i], at, mut errs, mut pats, 0)
+        }
+    }
+    for p in s.properties {
+        if p.required {
+            let present = false
+            for i in 0..keys.len() {
+                if keys[i] == p.name {
+                    present = true
+                }
+            }
+            if !present {
+                push_error(mut errs, child_loc(loc, p.name), "required", "is required", "")
+            }
+        }
+    }
+}
+
+priv fn count_matches(branches: Vec<Schema>, reg: Registry, v: std.json.Value, loc: Vec<str>, mut pats: Vec<PatEntry>, refs: u64) -> u64 {
+    let n = 0u64
+    for b in branches {
+        let tmp: Vec<FieldError> = []
+        walk(b, reg, v, loc, mut tmp, mut pats, refs)
+        if tmp.len() == 0 {
+            n = n + 1
+        }
+    }
+    n
+}
+
+priv fn has_empty_enum(s: Schema) -> bool {
+    for e in s.extensions {
+        if e.0 == "x-enum-empty" {
+            return true
+        }
+    }
+    false
+}
+
+priv fn walk(s: Schema, reg: Registry, v: std.json.Value, loc: Vec<str>, mut errs: Vec<FieldError>, mut pats: Vec<PatEntry>, refs: u64) {
+    if v.is_null() && s.nullable {
+        return
+    }
+    if s.ref_name.len() > 0 {
+        if refs >= MAX_REF_DEPTH {
+            push_error(mut errs, loc, "type", "has a reference chain that never reaches a schema (${s.ref_name})", "")
+        } else if reg.get(s.ref_name) is .Some(target) {
+            walk(target, reg, v, loc, mut errs, mut pats, refs + 1)
+        } else {
+            push_error(mut errs, loc, "type", "refers to the unknown schema ${s.ref_name}", "")
+        }
+        return
+    }
+    if !type_ok(s, v) {
+        push_error(mut errs, loc, "type", type_message(s.kind), scalar_input(v))
+        return
+    }
+    if (s.enum_json.len() > 0 && !in_enum(s.enum_json, v)) || (s.enum_json.len() == 0 && has_empty_enum(s)) {
+        push_error(mut errs, loc, "enum", "must be one of the allowed values", scalar_input(v))
+    }
+    if s.const_json.len() > 0 && !raw_matches(s.const_json, v) {
+        push_error(mut errs, loc, "enum", "must equal the required constant", scalar_input(v))
+    }
+    if v.is_str() {
+        check_string(s, v.as_str() ?? "", loc, scalar_input(v), mut errs, mut pats)
+    } else if v.is_number() {
+        check_number(s, v.encode(), loc, mut errs)
+    } else if v.is_array() {
+        check_array(s, reg, v, loc, mut errs, mut pats)
+    } else if v.is_object() {
+        check_object(s, reg, v, loc, mut errs, mut pats)
+    }
+    if s.any_of.len() > 0 && count_matches(s.any_of, reg, v, loc, mut pats, refs) == 0 {
+        push_error(mut errs, loc, "union", "does not match any of the allowed shapes", scalar_input(v))
+    }
+    if s.one_of.len() > 0 {
+        let n = count_matches(s.one_of, reg, v, loc, mut pats, refs)
+        if n == 0 {
+            push_error(mut errs, loc, "union", "does not match any of the allowed shapes", scalar_input(v))
+        } else if n > 1 {
+            push_error(mut errs, loc, "union", "matches more than one of the allowed shapes", scalar_input(v))
+        }
+    }
+}
+
+/// Validate a JSON `body` against `s`, collecting every error in document order.
+///
+/// `root` names the first element of each `loc` (for example `"body"`). Malformed JSON gives one
+/// error with rule `json`. `$ref` nodes resolve through `reg`. Objects report members in document
+/// order (unlisted ones as `extra` when forbidden), then missing required properties in schema
+/// order. A value that fails `type` is not examined further. `input_json` is filled for scalar
+/// values only. Integers accept whole numbers such as `3` and `3.0`.
+pub fn validate_json(s: Schema, reg: Registry, root: str, body: [u8]) -> Vec<FieldError> {
+    let errs: Vec<FieldError> = []
+    let loc: Vec<str> = [root.clone()]
+    if !json_depth_ok(body, MAX_JSON_DEPTH) {
+        push_error(mut errs, loc, "json", "nesting too deep", "")
+        return errs
+    }
+    let pats: Vec<PatEntry> = []
+    match try std.json.Value.parse_bytes(body) {
+        .Ok(v) => walk(s, reg, v, loc, mut errs, mut pats, 0),
+        .Err(_) => push_error(mut errs, loc, "json", "is not valid JSON", ""),
+    }
+    errs
+}
+
+/// Follow `$ref` links to the schema that declares a kind; `.None` when a name is unknown.
+priv fn resolve(s: Schema, reg: Registry) -> Option<Schema> {
+    let cur = s.clone()
+    for _d in 0..MAX_REF_DEPTH {
+        if cur.ref_name.len() == 0 {
+            return .Some(cur)
+        }
+        let next = reg.get(cur.ref_name)
+        if next is .Some(t) {
+            cur = t
+        } else {
+            return .None
+        }
+    }
+    .None
+}
+
+priv fn lower_text(s: str) -> str {
+    std.text.ascii_lower_str(s)
+}
+
+/// Text to a JSON value of the schema's kind; `.None` when the text does not fit.
+priv fn coerce(s: Schema, text: str) -> Option<std.json.Value> {
+    match s.kind {
+        .Any => .Some(std.json.Value.Str { value: text.clone() }),
+        .String => .Some(std.json.Value.Str { value: text.clone() }),
+        .Integer => {
+            if is_plain_int(text) { .Some(std.json.Value.Number { value: std.json.Number { text: text.clone() } }) } else { .None }
+        },
+        .Number => {
+            if is_json_number(text) { .Some(std.json.Value.Number { value: std.json.Number { text: text.clone() } }) } else { .None }
+        },
+        .Bool => {
+            let t = lower_text(text)
+            if t == "true" || t == "1" || t == "yes" || t == "on" {
+                .Some(std.json.Value.Bool { value: true })
+            } else if t == "false" || t == "0" || t == "no" || t == "off" {
+                .Some(std.json.Value.Bool { value: false })
+            } else {
+                .None
+            }
+        },
+        .Null => .None,
+        .Array => .None,
+        .Object => .None,
+    }
+}
+
+priv fn coerce_message(k: Kind) -> str {
+    match k {
+        .Null | .Array | .Object => "cannot be given as a single text value",
+        _ => type_message(k),
+    }
+}
+
+priv fn param_value(s: Schema, reg: Registry, text: str, loc: Vec<str>, mut errs: Vec<FieldError>) -> Option<std.json.Value> {
+    let resolved = resolve(s, reg)
+    if resolved is .None {
+        push_error(mut errs, loc, "type", "refers to an unknown schema", "")
+        return .None
+    }
+    let r = resolved ?? Schema.any()
+    let c = coerce(r, text)
+    if c is .None {
+        push_error(mut errs, loc, "type", coerce_message(r.kind), json_str(text))
+    }
+    c
+}
+
+priv fn param_array(s: Schema, reg: Registry, values: Vec<str>, loc: Vec<str>, mut errs: Vec<FieldError>, mut pats: Vec<PatEntry>) {
+    check_item_count(s, values.len(), loc, mut errs)
+    let item = if s.items.len() > 0 { s.items[0].clone() } else { Schema.any() }
+    let coerced: Vec<std.json.Value> = []
+    let all_ok = true
+    for i in 0..values.len() {
+        let at = child_loc(loc, "$i")
+        let before = errs.len()
+        if param_value(item, reg, values[i], at, mut errs) is .Some(v) {
+            walk(item, reg, v, at, mut errs, mut pats, 0)
+            coerced.push(v)
+        }
+        if errs.len() != before {
+            all_ok = false
+        }
+    }
+    if s.unique_items && all_ok {
+        if items_have_duplicate(coerced) {
+            push_error(mut errs, loc, "unique", "must contain unique items", "")
+        }
+    }
+}
+
+/// Validate the raw text `values` of one query/path/header/cookie parameter against `s`.
+///
+/// Text is coerced to the schema's kind (integer, number, boolean with `true/false/1/0/yes/no/on/off`
+/// in any case, string, or an array with one entry per repeated key) and then checked like a JSON
+/// value. `loc` is `[location, name]`, plus the index for array items. With no `values` the result is
+/// empty: the caller decides whether that is an error (see `missing`). A non-array schema reads the
+/// first value. Enums over non-string kinds are matched after coercion; an untyped (`Any`) schema
+/// reads values as strings.
+pub fn validate_param(s: Schema, reg: Registry, location: str, name: str, values: Vec<str>) -> Vec<FieldError> {
+    let errs: Vec<FieldError> = []
+    let pats: Vec<PatEntry> = []
+    if values.len() == 0 {
+        return errs
+    }
+    let loc: Vec<str> = [location.clone(), name.clone()]
+    let resolved = resolve(s, reg)
+    let is_array = if resolved is .Some(r) { r.kind == .Array } else { false }
+    if is_array {
+        param_array(resolved ?? Schema.any(), reg, values, loc, mut errs, mut pats)
+    } else if param_value(s, reg, values[0], loc, mut errs) is .Some(v) {
+        walk(s, reg, v, loc, mut errs, mut pats, 0)
+    }
+    errs
+}

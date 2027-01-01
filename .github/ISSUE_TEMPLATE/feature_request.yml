@@ -1,0 +1,31 @@
+name: Feature request
+description: Suggest something Hemotype should do.
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Check the [roadmap](https://github.com/hemotype/hemotype/blob/main/ROADMAP.md) and the
+        [feature matrix](https://github.com/hemotype/hemotype/blob/main/docs/feature-matrix.md) first.
+        Nothing on the roadmap is scheduled; your use case helps decide what comes first.
+  - type: textarea
+    id: problem
+    attributes:
+      label: What are you trying to do?
+      description: Describe the problem or use case, not only the solution.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What would you like Hemotype to do?
+      description: A sketch of the API or behavior is welcome.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: What do you do today?
+      description: A workaround, or how another framework handles it (link its documentation; do not paste its code).
+    validations:
+      required: false

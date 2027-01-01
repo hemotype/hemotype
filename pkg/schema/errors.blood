@@ -1,0 +1,91 @@
+namespace hemotype.schema
+
+priv fn all_digits(s: str) -> bool {
+    if s.len() == 0 {
+        return false
+    }
+    for i in 0..s.len() {
+        let b = std.text.byte(s, i)
+        if b < 48u8 || b > 57u8 {
+            return false
+        }
+    }
+    true
+}
+
+/// Dotted path of `loc` without its root element: `["body","tags","1","name"]` -> `tags[1].name`.
+pub fn field_path(loc: Vec<str>) -> str {
+    let out = ""
+    for i in 1..loc.len() {
+        let part = loc[i]
+        if all_digits(part) {
+            out.push("[")
+            out.push(part)
+            out.push("]")
+        } else {
+            if out.len() > 0 {
+                out.push(".")
+            }
+            out.push(part)
+        }
+    }
+    out
+}
+
+/// The error for a required parameter that was not supplied at all (`location` is `query`, `path`, ...).
+pub fn missing(location: str, name: str) -> FieldError {
+    let loc: Vec<str> = [location.clone(), name.clone()]
+    error_at(loc, "required", "is required", "")
+}
+
+priv fn error_at(move loc: Vec<str>, rule: str, message: str, input: str) -> FieldError {
+    let field = field_path(loc)
+    FieldError { loc: move loc, field: field, rule: rule.clone(), message: message.clone(), input_json: input.clone() }
+}
+
+priv fn json_str(s: str) -> str {
+    std.json.encode(s.clone())
+}
+
+/// The error as a JSON object: `{"loc":[..],"field":..,"rule":..,"message":..}` plus `"input"` when known.
+pub fn FieldError.to_json(e: FieldError) -> str {
+    let out = "{\"loc\":["
+    for i in 0..e.loc.len() {
+        if i > 0 {
+            out.push(",")
+        }
+        let part = e.loc[i]
+        if all_digits(part) && (part.len() == 1 || std.text.byte(part, 0) != 48u8) {
+            out.push(part)
+        } else {
+            out.push(json_str(part))
+        }
+    }
+    out.push("],\"field\":")
+    out.push(json_str(e.field))
+    out.push(",\"rule\":")
+    out.push(json_str(e.rule))
+    out.push(",\"message\":")
+    out.push(json_str(e.message))
+    if e.input_json.len() > 0 {
+        out.push(",\"input\":")
+        out.push(e.input_json)
+    }
+    out.push("}")
+    out
+}
+
+/// The 422 response body for a failed validation, with every error in `errors`.
+pub fn problem_json(errors: Vec<FieldError>) -> str {
+    let out = "{\"type\":\"urn:hemotype:validation\",\"title\":\"Unprocessable Content\",\"status\":422,\"detail\":\""
+    out.push(std.json.encode(errors.len()))
+    out.push(" validation error(s)\",\"errors\":[")
+    for i in 0..errors.len() {
+        if i > 0 {
+            out.push(",")
+        }
+        out.push(errors[i].to_json())
+    }
+    out.push("]}")
+    out
+}

@@ -1,0 +1,272 @@
+namespace files
+
+priv const FT_HTML: str = "Accept: text/html"
+
+priv fn ft_fixture(base: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("${base}/static")?
+    std.sys.Fs.make_dir_all("${base}/web/assets")?
+    std.sys.Fs.make_dir_all("${base}/templates")?
+    std.sys.Fs.make_dir_all("${base}/uploads")?
+    std.sys.Fs.write("${base}/static/style.css", std.bytes.of_str("body { margin: 0 }"))?
+    std.sys.Fs.write("${base}/static/.secret", std.bytes.of_str("hidden"))?
+    std.sys.Fs.write("${base}/web/index.html", std.bytes.of_str("<h1>shell</h1>"))?
+    std.sys.Fs.write("${base}/web/assets/app.js", std.bytes.of_str("console.log(1)"))?
+    let page = "<h1>{{ title }}</h1>{% if files %}<ul>{% for f in files %}<li>{{ f.name }}|{{ f.title }}|{{ f.size }}</li>{% endfor %}</ul>{% else %}<p>empty</p>{% endif %}"
+    std.sys.Fs.write("${base}/templates/gallery.html", std.bytes.of_str(page))?
+}
+
+priv fn ft_config(base: str) -> FilesConfig {
+    FilesConfig.new("${base}/uploads", "${base}/templates")
+}
+
+priv fn ft_static(base: str) -> hemotype.StaticConfig {
+    hemotype.StaticConfig { dir: "${base}/static", url_prefix: "/static" }
+}
+
+priv fn ft_front(base: str) -> hemotype.FrontendConfig {
+    hemotype.FrontendConfig { dir: "${base}/web", url_prefix: "/app" }
+}
+
+priv fn ft_text(r: http.Response) -> str {
+    match r.body {
+        .Text(t) => t.clone(),
+        .Bytes(b) => std.text.from_utf8_lossy(b),
+        _ => "",
+    }
+}
+
+priv fn ft_field(name: str, value: str) -> hemotype.multipart.Field {
+    hemotype.multipart.Field { name: name.clone(), value: value.clone() }
+}
+
+priv fn ft_file(field: str, filename: str, data: str) -> hemotype.multipart.FilePart {
+    hemotype.multipart.FilePart { field: field.clone(), filename: filename.clone(), content_type: "text/plain", headers: [], data: std.bytes.of_str(data) }
+}
+
+priv fn ft_body(fields: Vec<hemotype.multipart.Field>, files: Vec<hemotype.multipart.FilePart>) -> str {
+    std.text.from_utf8_lossy(hemotype.multipart.encode_multipart("XBOUNDARY", fields, files))
+}
+
+priv const FT_MULTIPART: str = "Content-Type: multipart/form-data; boundary=XBOUNDARY"
+
+priv fn ft_upload_one(title: str, filename: str, data: str) -> http.Response needs { http.App } {
+    let body = ft_body([ft_field("title", title)], [ft_file("file", filename, data)])
+    http.call(.Post, "/files", FT_MULTIPART, body)
+}
+
+test "uploads a file and downloads the same bytes" {
+    provide { std.sys.SystemFs, std.sys.Random.Live } {
+        let td = std.r#test.TempDir.new_in("/tmp", "apc-files-")?
+        defer td.close_quiet()
+        ft_fixture(td.path())?
+        provide { Files.Impl(move ft_config(td.path())), Files.Http.App, hemotype.App(move spec()) } {
+            let up = ft_upload_one("Greeting", "hello.txt", "hello, files")
+            assert up.status == 201
+            let stored: StoredFile = std.json.decode<StoredFile>(ft_text(up))?
+            assert stored.id == 1
+            assert stored.title == "Greeting"
+            assert stored.name == "hello.txt"
+            assert stored.size == 12
+            assert stored.url == "/files/1"
+
+            let listed = std.json.decode<Vec<StoredFile>>(ft_text(http.call(.Get, "/files")))?
+            assert listed == [stored.clone()]
+
+            let dl = http.call(.Get, "/files/1")
+            assert dl.status == 200
+            assert ft_text(dl) == "hello, files"
+            assert (dl.header("Content-Disposition") ?? "").contains("attachment; filename=\"hello.txt\"")
+            let etag = dl.header("ETag") ?? ""
+            assert etag != ""
+            assert http.call(.Get, "/files/1", "If-None-Match: ${etag}").status == 304
+            let part = http.call(.Get, "/files/1", "Range: bytes=0-4")
+            assert part.status == 206
+            assert ft_text(part) == "hello"
+        }
+    }
+}
+
+test "answers 404 for an unknown file and 422 for a bad id" {
+    provide { std.sys.SystemFs, std.sys.Random.Live } {
+        let td = std.r#test.TempDir.new_in("/tmp", "apc-files-")?
+        defer td.close_quiet()
+        ft_fixture(td.path())?
+        provide { Files.Impl(move ft_config(td.path())), Files.Http.App, hemotype.App(move spec()) } {
+            let miss = http.call(.Get, "/files/7")
+            assert miss.status == 404
+            assert miss.content_type.starts_with("application/problem+json")
+            assert http.call(.Get, "/files/0").status == 422
+        }
+    }
+}
+
+test "validates the multipart form" {
+    provide { std.sys.SystemFs, std.sys.Random.Live } {
+        let td = std.r#test.TempDir.new_in("/tmp", "apc-files-")?
+        defer td.close_quiet()
+        ft_fixture(td.path())?
+        provide { Files.Impl(move ft_config(td.path())), Files.Http.App, hemotype.App(move spec()) } {
+            let no_title = http.call(.Post, "/files", FT_MULTIPART, ft_body([], [ft_file("file", "a.txt", "x")]))
+            assert no_title.status == 422
+            assert no_title.content_type.starts_with("application/problem+json")
+            assert ft_upload_one("", "a.txt", "x").status == 422
+            let no_file = http.call(.Post, "/files", FT_MULTIPART, ft_body([ft_field("title", "t")], []))
+            assert no_file.status == 422
+            let json = http.call(.Post, "/files", "Content-Type: application/json", "{}")
+            assert json.status == 415 || json.status == 422
+            assert std.json.decode<Vec<StoredFile>>(ft_text(http.call(.Get, "/files")))?.len() == 0
+        }
+    }
+}
+
+test "stores several files with one request and bounds their number" {
+    provide { std.sys.SystemFs, std.sys.Random.Live } {
+        let td = std.r#test.TempDir.new_in("/tmp", "apc-files-")?
+        defer td.close_quiet()
+        ft_fixture(td.path())?
+        provide { Files.Impl(move ft_config(td.path())), Files.Http.App, hemotype.App(move spec()) } {
+            let two = ft_body([], [ft_file("files", "a.txt", "aa"), ft_file("files", "b.txt", "bbb")])
+            let ok = http.call(.Post, "/files/batch", FT_MULTIPART, two)
+            assert ok.status == 201
+            let got = std.json.decode<Vec<StoredFile>>(ft_text(ok))?
+            assert got.len() == 2
+            assert got[1].name == "b.txt"
+            assert got[1].size == 3
+            assert http.call(.Post, "/files/batch", FT_MULTIPART, ft_body([], [])).status == 422
+            let six = ft_body([], [
+                ft_file("files", "1", "x"), ft_file("files", "2", "x"), ft_file("files", "3", "x"),
+                ft_file("files", "4", "x"), ft_file("files", "5", "x"), ft_file("files", "6", "x"),
+            ])
+            assert http.call(.Post, "/files/batch", FT_MULTIPART, six).status == 422
+        }
+    }
+}
+
+test "never lets a client file name leave the uploads folder" {
+    provide { std.sys.SystemFs, std.sys.Random.Live } {
+        let td = std.r#test.TempDir.new_in("/tmp", "apc-files-")?
+        defer td.close_quiet()
+        ft_fixture(td.path())?
+        provide { Files.Impl(move ft_config(td.path())), Files.Http.App, hemotype.App(move spec()) } {
+            let up = ft_upload_one("Sneaky", "../../evil.txt", "payload")
+            assert up.status == 201
+            let stored = std.json.decode<StoredFile>(ft_text(up))?
+            assert stored.name == "evil.txt"
+            assert ft_text(http.call(.Get, "/files/1")) == "payload"
+            assert !std.sys.Fs.exists("${td.path()}/evil.txt")?
+            assert !std.sys.Fs.exists("/tmp/evil.txt")?
+        }
+    }
+}
+
+test "serves the static folder and refuses traversal and dotfiles" {
+    provide { std.sys.SystemFs, std.sys.Random.Live } {
+        let td = std.r#test.TempDir.new_in("/tmp", "apc-files-")?
+        defer td.close_quiet()
+        ft_fixture(td.path())?
+        provide { Files.Impl(move ft_config(td.path())), Files.Http.App, hemotype.App(move spec()), hemotype.Static(move ft_static(td.path())) } {
+            let css = http.call(.Get, "/static/style.css")
+            assert css.status == 200
+            assert css.content_type.starts_with("text/css")
+            assert ft_text(css) == "body { margin: 0 }"
+            assert http.call(.Get, "/static/.secret").status == 404
+            assert http.call(.Get, "/static/%2e%2e/web/index.html").status == 404
+            assert http.call(.Get, "/static/missing.css").status == 404
+            assert http.call(.Get, "/files").status == 200
+        }
+    }
+}
+
+test "serves the single-page app with a fallback for client routes" {
+    provide { std.sys.SystemFs, std.sys.Random.Live } {
+        let td = std.r#test.TempDir.new_in("/tmp", "apc-files-")?
+        defer td.close_quiet()
+        ft_fixture(td.path())?
+        provide { Files.Impl(move ft_config(td.path())), Files.Http.App, hemotype.App(move spec()), hemotype.Frontend(move ft_front(td.path())) } {
+            let shell = http.call(.Get, "/app/", FT_HTML)
+            assert shell.status == 200
+            assert ft_text(shell) == "<h1>shell</h1>"
+            assert ft_text(http.call(.Get, "/app/settings/profile", FT_HTML)) == "<h1>shell</h1>"
+            assert ft_text(http.call(.Get, "/app/assets/app.js")) == "console.log(1)"
+            assert http.call(.Get, "/app/missing.js").status == 404
+            let api = http.call(.Get, "/files", FT_HTML)
+            assert api.status == 200
+            assert api.content_type.starts_with("application/json")
+        }
+    }
+}
+
+test "renders the gallery page from a template and escapes text" {
+    provide { std.sys.SystemFs, std.sys.Random.Live } {
+        let td = std.r#test.TempDir.new_in("/tmp", "apc-files-")?
+        defer td.close_quiet()
+        ft_fixture(td.path())?
+        provide { Files.Impl(move ft_config(td.path())), Files.Http.App, hemotype.App(move spec()) } {
+            let empty = http.call(.Get, "/gallery")
+            assert empty.status == 200
+            assert empty.content_type.starts_with("text/html")
+            assert ft_text(empty).contains("<p>empty</p>")
+            assert ft_upload_one("<b>bold</b>", "n.txt", "12345").status == 201
+            let full = ft_text(http.call(.Get, "/gallery"))
+            assert full.contains("<li>n.txt|&lt;b&gt;bold&lt;/b&gt;|5</li>")
+            assert !full.contains("<b>bold</b>")
+        }
+    }
+}
+
+test "documents multipart bodies and serves /docs without extra code" {
+    provide { std.sys.SystemFs, std.sys.Random.Live } {
+        let td = std.r#test.TempDir.new_in("/tmp", "apc-files-")?
+        defer td.close_quiet()
+        ft_fixture(td.path())?
+        provide { Files.Impl(move ft_config(td.path())), Files.Http.App, hemotype.App(move spec()) } {
+            let doc = http.call(.Get, "/openapi.json")
+            assert doc.status == 200
+            let j = std.json.Value.parse(ft_text(doc))?
+            let content = j.get("paths")?.get("/files")?.get("post")?.get("requestBody")?.get("content")?
+            assert content.get("multipart/form-data")?.encode().contains("binary")
+            assert j.get("paths")?.get("/files/batch")?.get("post")?.get("requestBody")?.encode().contains("maxItems")
+            assert http.call(.Get, "/docs").status == 200
+            assert http.call(.Get, "/reference").status == 200
+        }
+    }
+}
+
+priv fn ft_small(base: str, files: u64, bytes: u64) -> FilesConfig {
+    let c = ft_config(base)
+    c.max_files = files
+    c.max_bytes = bytes
+    c
+}
+
+test "uploads stop at the file-count and total-size quota" {
+    provide { std.sys.SystemFs, std.sys.Random.Live } {
+        let td = std.r#test.TempDir.new_in("/tmp", "apc-files-")?
+        defer td.close_quiet()
+        ft_fixture(td.path())?
+        provide { Files.Impl(move ft_small(td.path(), 2, 12)), Files.Http.App, hemotype.App(move spec()) } {
+            assert ft_upload_one("a", "a.txt", "12345").status == 201
+            let big = ft_upload_one("b", "b.txt", "1234567890")
+            assert big.status == 507
+            assert ft_upload_one("b", "b.txt", "1234567").status == 201
+            let third = ft_upload_one("c", "c.txt", "x")
+            assert third.status == 507
+            let listed = std.json.decode<Vec<StoredFile>>(ft_text(http.call(.Get, "/files")))?
+            assert listed.len() == 2
+            assert std.sys.Fs.list("${td.path()}/uploads")?.len() == 2
+        }
+    }
+}
+
+test "a batch over the quota stores nothing" {
+    provide { std.sys.SystemFs, std.sys.Random.Live } {
+        let td = std.r#test.TempDir.new_in("/tmp", "apc-files-")?
+        defer td.close_quiet()
+        ft_fixture(td.path())?
+        provide { Files.Impl(move ft_small(td.path(), 2, 1000)), Files.Http.App, hemotype.App(move spec()) } {
+            let body = ft_body([], [ft_file("files", "a.txt", "1"), ft_file("files", "b.txt", "2"), ft_file("files", "c.txt", "3")])
+            assert http.call(.Post, "/files/batch", FT_MULTIPART, body).status == 507
+            assert std.sys.Fs.list("${td.path()}/uploads")?.len() == 0
+        }
+    }
+}

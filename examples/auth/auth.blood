@@ -1,0 +1,235 @@
+namespace hemotype_example_auth
+
+// WARNING: Blood crypto and the JWT code are unaudited. Terminate TLS in nginx; do not treat this as an audited boundary.
+
+/// The token secret used when `AUTH_SECRET` is not set. Demo only: set the variable for anything real.
+pub const DEMO_SECRET: str = "demo-secret-change-me-0123456789abcdef"
+
+/// PBKDF2 rounds of the demo accounts: small so the example starts fast (hemotype.auth defaults to 600000).
+pub const DEMO_ITERATIONS: u32 = 10000
+
+/// A note.
+@derive(std.Json, Eq, Show, hemotype.Model)
+pub struct Note {
+    pub id: u64,
+    pub text: str,
+}
+
+/// What a client sends to add a note.
+@derive(std.Json, Eq, Show, hemotype.Model)
+pub struct NewNote {
+    @hemotype.Model(min_len: 1, max_len: 200)
+    pub text: str,
+}
+
+/// Who the caller is.
+@derive(std.Json, Eq, Show, hemotype.Model)
+pub struct Me {
+    pub subject: str,
+    pub scopes: Vec<str>,
+}
+
+/// A number only operators may read.
+@derive(std.Json, Eq, Show, Copy, hemotype.Model)
+pub struct Stats {
+    pub notes: u64,
+}
+
+/// An account with a stored password hash.
+@derive(Eq)
+pub struct Account {
+    pub name: str,
+    pub phc: str,
+    pub scopes: Vec<str>,
+}
+
+/// A small API where every operation needs credentials unless it is marked public.
+@derive(http.Api, hemotype.ApiMeta)
+@hemotype.Api(tags: "auth-demo")
+pub service Vault {
+    /// Liveness check, open to everyone.
+    @http.get(path: "/ping", public: true)
+    fn ping() -> str
+
+    /// OAuth2 password flow: form fields `grant_type=password`, `username`, `password`, optional `scope`.
+    @http.post(path: "/token", public: true)
+    @http.raw_body(form)
+    fn token(form: Vec<u8>) -> http.Response
+
+    /// The caller, read through the `Auth` service (bearer token or Basic credentials in `Authorization`).
+    @http.get(path: "/me")
+    @http.headers(authorization: "Authorization")
+    fn me(authorization: Option<str>) -> Me fails { http.Answered }
+
+    /// Lists notes. Needs the `read` scope.
+    @http.get(path: "/notes")
+    @hemotype.op(operation_id: "list_notes", scopes: "read")
+    fn list() -> Vec<Note>
+
+    /// Adds a note. Needs the `write` scope.
+    @http.post(path: "/notes", status: 201)
+    @http.body(note)
+    @hemotype.op(operation_id: "add_note", scopes: "write")
+    fn add(note: NewNote) -> Note
+
+    /// Operator numbers. Needs the `ops` scope, which only the API key has.
+    @http.get(path: "/ops/stats")
+    @hemotype.op(operation_id: "ops_stats", scopes: "ops")
+    fn stats() -> Stats
+}
+
+/// Two demo accounts: `ann` (read) and `bob` (read, write), password `<name>-pass`.
+priv fn make_accounts(iterations: u32) -> Vec<Account> needs { crypto.Crypto, std.sys.Random } {
+    let ann = hemotype.auth.hash_password("ann-pass", iterations) ?? ""
+    let bob = hemotype.auth.hash_password("bob-pass", iterations) ?? ""
+    [
+        Account { name: "ann", phc: ann.clone(), scopes: ["read"] },
+        Account { name: "bob", phc: bob.clone(), scopes: ["read", "write"] },
+    ]
+}
+
+priv fn find_account(accounts: Vec<Account>, name: str) -> Option<Account> {
+    for a in accounts {
+        if a.name == name { return .Some(a.clone()) }
+    }
+    .None
+}
+
+priv fn oauth_error(status: u16, code: str, description: str) -> http.Response {
+    http.Response.text(status, hemotype.auth.oauth_error_json(code, description)).with_content_type("application/json")
+}
+
+priv fn granted(account: Account, requested: Vec<str>) -> Vec<str> {
+    if requested.len() == 0 { return account.scopes.clone() }
+    let out: Vec<str> = []
+    for s in requested {
+        if account.scopes.contains(s) { out.push(s.clone()) }
+    }
+    out
+}
+
+priv fn issue_token(secret: str, account: Account, scopes: Vec<str>) -> http.Response
+    needs { crypto.Crypto, std.sys.Clock } {
+    let now = std.sys.Clock.wall().ns.to_u64() / 1000000000
+    let claims = hemotype.auth.Claims.new()
+    claims.sub = account.name.clone()
+    claims.iat = now
+    claims.exp = now + 3600
+    claims.scope = std.text.join(scopes, " ")
+    match try hemotype.auth.sign_hs256(claims, secret) {
+        .Ok(token) => http.Response.text(200, hemotype.auth.token_response_json(token, 3600, scopes)).with_content_type("application/json"),
+        .Err(_) => oauth_error(500, "server_error", "could not sign the token"),
+    }
+}
+
+priv fn token_for(secret: str, accounts: Vec<Account>, body: str) -> http.Response
+    needs { crypto.Crypto, std.sys.Clock } {
+    match try hemotype.auth.PasswordForm.parse(body) {
+        .Err(e) => oauth_error(400, "invalid_request", e.detail),
+        .Ok(form) => {
+            // The same answer for an unknown user and a wrong password.
+            let bad = oauth_error(401, "invalid_grant", "wrong username or password")
+            match find_account(accounts, form.username) {
+                .None => bad,
+                .Some(a) => {
+                    if !hemotype.auth.verify_password(form.password, a.phc) { return bad }
+                    issue_token(secret, a, granted(a, form.scopes))
+                },
+            }
+        },
+    }
+}
+
+/// The behaviour of `Vault`. `secret` signs the tokens; `iterations` is the PBKDF2 cost of the demo accounts.
+pub layer Vault.Impl(move secret: str, iterations: u32): Vault needs { hemotype.auth.Auth, crypto.Crypto, std.sys.Clock, std.sys.Random } {
+    let accounts: Vec<Account> = make_accounts(iterations)
+
+    fn ping() -> str { "pong" }
+
+    fn token(form: Vec<u8>) -> http.Response {
+        token_for(secret, accounts, std.text.from_utf8_lossy(form.view_of()))
+    }
+
+    fn me(authorization: Option<str>) -> Me fails { http.Answered } {
+        match try hemotype.auth.Auth.user(authorization ?? "") {
+            .Ok(p) => Me { subject: p.subject.clone(), scopes: p.scopes.clone() },
+            .Err(e) => fail hemotype.problem(401, e.detail),
+        }
+    }
+
+    fn list() -> Vec<Note> { [Note { id: 1, text: "hello" }] }
+
+    fn add(note: NewNote) -> Note { Note { id: 2, text: note.text.clone() } }
+
+    fn stats() -> Stats { Stats { notes: 1 } }
+}
+
+/// Why the example refuses to start.
+@derive(Eq, Show)
+pub struct BootRefused {
+    pub detail: str,
+}
+
+/// What `boot_decision` decided: the token secret, whether it is the public demo one, and whether the demo API key is on.
+@derive(Eq, Show)
+pub struct Boot {
+    pub secret: str,
+    pub demo_secret: bool,
+    pub dev: bool,
+}
+
+/// Decides how the example starts from `AUTH_SECRET` ("" = unset) and `HEMOTYPE_ENV` (`dev` = development): a set
+/// secret must have at least 32 bytes; without one the public demo secret is used only when `app_env` is `dev`,
+/// otherwise the start is refused. The demo API key `ops-key` exists only in dev.
+pub fn boot_decision(auth_secret: str, app_env: str) -> Boot fails { BootRefused } {
+    let dev = app_env == "dev"
+    if auth_secret.len() > 0 {
+        if auth_secret.len() < 32 { fail BootRefused { detail: "AUTH_SECRET must be at least 32 bytes" } }
+        return Boot { secret: auth_secret.clone(), demo_secret: false, dev }
+    }
+    if !dev { fail BootRefused { detail: "set AUTH_SECRET (32+ bytes), or HEMOTYPE_ENV=dev to use the public demo secret" } }
+    Boot { secret: DEMO_SECRET, demo_secret: true, dev }
+}
+
+priv fn ops_keys(dev: bool) -> Vec<hemotype.auth.ApiKey> {
+    if !dev { return [] }
+    [hemotype.auth.ApiKey { key: "ops-key", subject: "ops-bot", scopes: ["ops", "read"] }]
+}
+
+/// Which schemes the API accepts: bearer JWT (from `/token`) and an API key in `X-API-Key`. `dev` adds the demo key `ops-key`.
+pub fn auth_config_with(secret: str, dev: bool) -> hemotype.auth.AuthConfig {
+    hemotype.auth.AuthConfig.new()
+        .bearer_jwt("bearer", secret, "")
+        .api_key("key", .Header, "X-API-Key", ops_keys(dev))
+        .password_flow("/token", [("read", "Read notes"), ("write", "Add notes")])
+}
+
+/// The API description: the security schemes make `/docs` show Authorize and every op its lock.
+pub fn spec_with(secret: str, dev: bool) -> hemotype.Spec {
+    hemotype.Spec.new("Auth API")
+        .version("0.1.0")
+        .api(Vault.Http.contract(), Vault.Api.meta())
+        .security(auth_config_with(secret, dev))
+}
+
+/// Serve on port 8000. Needs `AUTH_SECRET` (at least 32 bytes) or `HEMOTYPE_ENV=dev`, which allows the public demo secret.
+pub fn main() -> u8 needs { std.sys.Host } {
+    try {
+        provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+            let boot = boot_decision(std.sys.Env.var("AUTH_SECRET") ?? "", std.sys.Env.var("HEMOTYPE_ENV") ?? "") catch {
+                BootRefused { detail } => {
+                    std.sys.Stdio.eprintln("error: ${detail}")
+                    return 2
+                }
+            }
+            if boot.demo_secret { std.sys.Stdio.eprintln("WARNING: using the public demo secret (HEMOTYPE_ENV=dev); never do this outside development") }
+            let secret = boot.secret.clone()
+            provide { crypto.Unaudited, std.sys.Clock.Live, hemotype.auth.Auth.Of(move auth_config_with(secret, boot.dev)), Vault.Impl(secret.clone(), DEMO_ITERATIONS), Vault.Http.App, hemotype.SecureApp(move spec_with(secret, boot.dev)) } {
+                hemotype.run_with(spec_with(secret, boot.dev), 8000)?
+            }
+        }
+        0
+    } catch {
+        std.sys.IoError { .. } => 1
+    }
+}

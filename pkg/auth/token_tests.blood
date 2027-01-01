@@ -1,0 +1,136 @@
+namespace hemotype.auth.tests
+
+priv fn secret() -> str { "0123456789abcdef0123456789abcdef" }
+
+priv fn verdict(token: str, key: str, now: u64, leeway: u64) -> str needs { crypto.Crypto } {
+    try { let _ = hemotype.auth.verify_hs256(token, key, now, leeway)?; "ok" } catch {
+        hemotype.auth.TokenExpired { .. } => "expired",
+        hemotype.auth.TokenInvalid { .. } => "invalid",
+    }
+}
+
+priv fn verdict_for(token: str, key: str, now: u64, leeway: u64, aud: str) -> str needs { crypto.Crypto } {
+    try { let _ = hemotype.auth.verify_hs256_for(token, key, now, leeway, aud)?; "ok" } catch {
+        hemotype.auth.TokenExpired { .. } => "expired",
+        hemotype.auth.TokenInvalid { .. } => "invalid",
+    }
+}
+
+priv fn sample() -> hemotype.auth.Claims {
+    hemotype.auth.Claims {
+        sub: "ada", iss: "hemotype", aud: "api", exp: 2000, iat: 1000,
+        scope: "read write", extra_json: "{\"role\":\"admin\",\"n\":[1,2]}",
+    }
+}
+
+test "token round trip keeps claims" {
+    provide { crypto.Unaudited } {
+        let t = hemotype.auth.sign_hs256(sample(), secret())?
+        let c = hemotype.auth.verify_hs256(t, secret(), 1500, 0)?
+        assert c.sub == "ada"
+        assert c.iss == "hemotype"
+        assert c.aud == "api"
+        assert c.exp == 2000
+        assert c.iat == 1000
+        assert c.scope == "read write"
+        assert c.scopes() == ["read", "write"]
+        assert c.extra_json == "{\"role\":\"admin\",\"n\":[1,2]}"
+    }
+}
+
+test "token without extras has empty extra_json" {
+    provide { crypto.Unaudited } {
+        let c0 = hemotype.auth.Claims { sub: "x", exp: 99, ..hemotype.auth.Claims.new() }
+        let t = hemotype.auth.sign_hs256(c0, secret())?
+        let c = hemotype.auth.verify_hs256(t, secret(), 1, 0)?
+        assert c.extra_json == ""
+        assert c.scopes().len() == 0
+    }
+}
+
+test "token expired and leeway" {
+    provide { crypto.Unaudited } {
+        let t = hemotype.auth.sign_hs256(sample(), secret())?
+        assert verdict(t, secret(), 1999, 0) == "ok"
+        assert verdict(t, secret(), 2000, 0) == "expired"
+        assert verdict(t, secret(), 2001, 5) == "ok"
+        assert verdict(t, secret(), 5000, 0) == "expired"
+    }
+}
+
+test "token tampered, wrong secret, garbage" {
+    provide { crypto.Unaudited } {
+        let t = hemotype.auth.sign_hs256(sample(), secret())?
+        assert verdict(t, "ffffffffffffffffffffffffffffffff", 1500, 0) == "invalid"
+        assert verdict(std.text.replace(t, ".", "x."), secret(), 1500, 0) == "invalid"
+        assert verdict("not.a.token", secret(), 1500, 0) == "invalid"
+        assert verdict("", secret(), 1500, 0) == "invalid"
+        assert verdict(t, "short", 1500, 0) == "invalid"
+    }
+}
+
+test "token rejects alg none and other algorithms" {
+    provide { crypto.Unaudited } {
+        // {"alg":"none","typ":"JWT"} . {"sub":"ada","exp":2000} .
+        let none = "eyJhbGciOiJub25lIiwidHlwIjoiSldUIn0.eyJzdWIiOiJhZGEiLCJleHAiOjIwMDB9."
+        assert verdict(none, secret(), 1500, 0) == "invalid"
+        let long = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+        let key = jwt.SigningKey.hs512(long)?
+        let t512 = jwt.sign_raw_payload(jwt.Header.new(.HS512), "{\"sub\":\"ada\",\"exp\":2000}", key)?
+        assert verdict(t512, long, 1500, 0) == "invalid"
+    }
+}
+
+test "token requires exp and a long secret" {
+    provide { crypto.Unaudited } {
+        let c0 = hemotype.auth.Claims { sub: "x", ..hemotype.auth.Claims.new() }
+        let t = hemotype.auth.sign_hs256(c0, secret())?
+        assert verdict(t, secret(), 1, 0) == "invalid"
+        let weak = try hemotype.auth.sign_hs256(c0, "short")
+        assert weak is .Err(_)
+        let bad = hemotype.auth.Claims { extra_json: "[1]", ..c0 }
+        let w2 = try hemotype.auth.sign_hs256(bad, secret())
+        assert w2 is .Err(_)
+    }
+}
+
+test "alg none is rejected" {
+    provide { crypto.Unaudited } {
+        // {"alg":"none"} . {"sub":"ada","exp":2000} . (empty signature)
+        let none = "eyJhbGciOiJub25lIn0.eyJzdWIiOiJhZGEiLCJleHAiOjIwMDB9."
+        assert verdict(none, secret(), 1500, 0) == "invalid"
+        let no_dot = "eyJhbGciOiJub25lIn0.eyJzdWIiOiJhZGEiLCJleHAiOjIwMDB9"
+        assert verdict(no_dot, secret(), 1500, 0) == "invalid"
+    }
+}
+
+test "nbf is exposed, not-yet-valid tokens are rejected and exp equal to now is expired" {
+    provide { crypto.Unaudited } {
+        let c0 = hemotype.auth.Claims { sub: "x", exp: 2000, nbf: 1000, ..hemotype.auth.Claims.new() }
+        let t = hemotype.auth.sign_hs256(c0, secret())?
+        assert verdict(t, secret(), 999, 0) == "invalid"
+        assert verdict(t, secret(), 990, 10) == "ok"
+        assert verdict(t, secret(), 1000, 0) == "ok"
+        let c = hemotype.auth.verify_hs256(t, secret(), 1500, 0)?
+        assert c.nbf == 1000
+        assert verdict(t, secret(), 2000, 0) == "expired"
+        assert verdict(t, secret(), 2000, 5) == "ok"
+        assert verdict(t, secret(), 1999, 0) == "ok"
+    }
+}
+
+test "verify_hs256_for checks the audience string and array" {
+    provide { crypto.Unaudited } {
+        let one = hemotype.auth.Claims { sub: "x", aud: "api", exp: 2000, ..hemotype.auth.Claims.new() }
+        let t = hemotype.auth.sign_hs256(one, secret())?
+        assert verdict_for(t, secret(), 1500, 0, "api") == "ok"
+        assert verdict_for(t, secret(), 1500, 0, "other") == "invalid"
+        let key = jwt.SigningKey.hs256(secret())?
+        let many = jwt.sign_raw_payload(jwt.Header.new(.HS256), "{\"aud\":[\"a\",\"api\"],\"exp\":2000}", key)?
+        assert verdict_for(many, secret(), 1500, 0, "api") == "ok"
+        assert verdict_for(many, secret(), 1500, 0, "zzz") == "invalid"
+        let none = hemotype.auth.Claims { sub: "x", exp: 2000, ..hemotype.auth.Claims.new() }
+        let t0 = hemotype.auth.sign_hs256(none, secret())?
+        assert verdict_for(t0, secret(), 1500, 0, "api") == "invalid"
+    }
+}

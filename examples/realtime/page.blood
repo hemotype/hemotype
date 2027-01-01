@@ -1,0 +1,55 @@
+namespace realtime
+
+/// The demo page: a form that posts to `/messages` and a list fed by the `/events` stream. No external resources.
+pub const PAGE: str = r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Hemotype realtime demo</title>
+<style>
+body { font: 16px/1.5 system-ui, sans-serif; max-width: 36rem; margin: 2rem auto; padding: 0 1rem; }
+form { display: flex; gap: .5rem; }
+input { flex: 1; padding: .4rem; }
+li { padding: .2rem 0; }
+#status { color: #555; font-size: .9rem; }
+</style>
+</head>
+<body>
+<h1>Hemotype realtime demo</h1>
+<p id="status">connecting...</p>
+<form id="form">
+<input id="text" maxlength="200" placeholder="Say something" autocomplete="off" required>
+<button type="submit">Send</button>
+</form>
+<ul id="list"></ul>
+<script>
+const list = document.getElementById("list");
+const statusLine = document.getElementById("status");
+const source = new EventSource("/events");
+source.onopen = () => { statusLine.textContent = "live"; };
+source.onerror = () => { statusLine.textContent = "reconnecting..."; };
+source.addEventListener("message", (event) => {
+  const message = JSON.parse(event.data);
+  const item = document.createElement("li");
+  item.textContent = message.id + ". " + message.text;
+  list.appendChild(item);
+});
+document.getElementById("form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const input = document.getElementById("text");
+  try {
+    const response = await fetch("/messages", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text: input.value }),
+    });
+    if (response.ok) { input.value = ""; } else { statusLine.textContent = "rejected: " + response.status; }
+  } catch (error) {
+    statusLine.textContent = "offline";
+  }
+});
+</script>
+</body>
+</html>
+"#

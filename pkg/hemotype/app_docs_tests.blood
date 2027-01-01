@@ -1,0 +1,120 @@
+namespace hemotype
+
+test "docs: page, reference and script are served by default" {
+    provide { IgNotes.Mem, IgNotes.Http.App, App(move ig_spec()) } {
+        let d = http.call(.Get, "/docs")
+        assert d.status == 200
+        assert d.content_type.starts_with("text/html")
+        assert ig_body(d).contains("/notes/{id}")
+        assert ig_body(d).contains("add_note")
+        let r = http.call(.Get, "/reference")
+        assert r.status == 200
+        assert ig_body(r).contains("Ig API")
+        let js = http.call(.Get, "/docs/app.js")
+        assert js.status == 200
+        assert js.content_type.starts_with("text/javascript")
+    }
+}
+
+test "docs: script is served only when enabled and docs can be turned off" {
+    let spec = ig_spec().docs(hemotype.docs.DocsConfig.new("").with_script(false))
+    provide { IgNotes.Mem, IgNotes.Http.App, App(move spec) } {
+        assert http.call(.Get, "/docs").status == 200
+        assert http.call(.Get, "/docs/app.js").status == 404
+    }
+    provide { IgNotes.Mem, IgNotes.Http.App, App(move ig_spec().no_docs()) } {
+        assert http.call(.Get, "/docs").status == 404
+        assert http.call(.Get, "/reference").status == 404
+    }
+}
+
+test "docs: try-it is off by default" {
+    provide { IgNotes.Mem, IgNotes.Http.App, App(move ig_spec()) } {
+        let r = http.call(.Post, "/docs/try", "Content-Type: application/x-www-form-urlencoded", "operation=get_note&p.path.id=7")
+        assert r.status == 404 || r.status == 405
+        let a = http.call(.Post, "/docs/authorize", "Content-Type: application/x-www-form-urlencoded", "scheme=x&token=y")
+        assert a.status == 404 || a.status == 405
+    }
+}
+
+test "docs: try-it runs a real call and shows a 422" {
+    provide { IgNotes.Mem, IgNotes.Http.App, App(move ig_spec().try_it(true)) } {
+        let form = "Content-Type: application/x-www-form-urlencoded"
+        let ok = http.call(.Post, "/docs/try", form, "operation=add_note&body=%7B%22title%22%3A%22milk%22%2C%22priority%22%3A2%7D")
+        assert ok.status == 200
+        assert ig_body(ok).contains("201")
+        assert ig_body(ok).contains("milk")
+        let bad = http.call(.Post, "/docs/try", form, "operation=add_note&body=%7B%22title%22%3A%22m%22%2C%22priority%22%3A2%7D")
+        assert bad.status == 200
+        assert ig_body(bad).contains("422")
+        assert ig_body(bad).contains("min_len")
+        let get = http.call(.Post, "/docs/try", form, "operation=get_note&p.path.id=7")
+        assert ig_body(get).contains("seven")
+    }
+}
+
+test "docs: authorize stores the token cookie and try-it then passes the guard" {
+    let spec = ig_spec().security(ig_auth()).try_it(true)
+    provide { crypto.Unaudited, std.sys.Clock.Live, IgNotes.Mem, IgNotes.Http.App, SecureApp(move spec) } {
+        let form = "Content-Type: application/x-www-form-urlencoded"
+        let before = http.call(.Post, "/docs/try", form, "operation=me")
+        assert ig_body(before).contains("401")
+        let t = ig_token("read")
+        let a = http.call(.Post, "/docs/authorize", form, "scheme=bearer&token=${t}")
+        assert a.status == 303
+        assert a.header("Location") == .Some("/docs")
+        let cookie = a.header("Set-Cookie") ?? ""
+        assert cookie.contains("hemotype_docs_token=${t}")
+        assert cookie.contains("HttpOnly")
+        assert cookie.contains("SameSite=Strict")
+        assert cookie.contains("Path=/docs")
+        let after = http.call(.Post, "/docs/try", "${form}\r\nCookie: hemotype_docs_token=${t}", "operation=me")
+        assert ig_body(after).contains("200")
+        assert !ig_body(after).contains("Authentication required")
+    }
+}
+
+test "docs: authorize with the OAuth2 password flow calls the token URL" {
+    let spec = ig_spec().security(ig_auth().password_flow("/ig-token", [("read", "Read")])).try_it(true)
+    provide { crypto.Unaudited, std.sys.Clock.Live, IgNotes.Mem, IgNotes.Http.App, SecureApp(move spec) } {
+        let form = "Content-Type: application/x-www-form-urlencoded"
+        let a = http.call(.Post, "/docs/authorize", form, "scheme=bearer&username=ann&password=pw")
+        assert a.status == 303
+        assert (a.header("Set-Cookie") ?? "").contains("hemotype_docs_token=abc.def")
+        let bad = http.call(.Post, "/docs/authorize", form, "scheme=bearer&username=ann&password=no")
+        assert bad.status == 401
+    }
+}
+
+test "docs: the token cookie is Secure by default and the opt-out clears it" {
+    let form = "Content-Type: application/x-www-form-urlencoded"
+    let on = ig_spec().security(ig_auth()).try_it(true)
+    provide { crypto.Unaudited, std.sys.Clock.Live, IgNotes.Mem, IgNotes.Http.App, SecureApp(move on) } {
+        let a = http.call(.Post, "/docs/authorize", form, "scheme=bearer&token=abc")
+        assert (a.header("Set-Cookie") ?? "").contains("Secure")
+    }
+    let off = ig_spec().security(ig_auth()).try_it(true).docs_cookie_secure(false)
+    provide { crypto.Unaudited, std.sys.Clock.Live, IgNotes.Mem, IgNotes.Http.App, SecureApp(move off) } {
+        let a = http.call(.Post, "/docs/authorize", form, "scheme=bearer&token=abc")
+        assert !(a.header("Set-Cookie") ?? "").contains("Secure")
+    }
+}
+
+test "docs: cross-site POSTs to try and authorize are refused" {
+    let spec = ig_spec().security(ig_auth()).try_it(true)
+    provide { crypto.Unaudited, std.sys.Clock.Live, IgNotes.Mem, IgNotes.Http.App, SecureApp(move spec) } {
+        let form = "Content-Type: application/x-www-form-urlencoded"
+        let cross = "${form}\r\nHost: api.test\r\nSec-Fetch-Site: cross-site"
+        assert http.call(.Post, "/docs/authorize", cross, "scheme=bearer&token=abc").status == 403
+        assert http.call(.Post, "/docs/try", cross, "operation=ping").status == 403
+        let site = "${form}\r\nHost: api.test\r\nSec-Fetch-Site: same-site"
+        assert http.call(.Post, "/docs/authorize", site, "scheme=bearer&token=abc").status == 403
+        let evil = "${form}\r\nHost: api.test\r\nOrigin: https://evil.test"
+        assert http.call(.Post, "/docs/authorize", evil, "scheme=bearer&token=abc").status == 403
+        let same = "${form}\r\nHost: api.test\r\nOrigin: https://api.test"
+        assert http.call(.Post, "/docs/authorize", same, "scheme=bearer&token=abc").status == 303
+        let fetch = "${form}\r\nSec-Fetch-Site: same-origin"
+        assert http.call(.Post, "/docs/authorize", fetch, "scheme=bearer&token=abc").status == 303
+        assert http.call(.Post, "/docs/authorize", form, "scheme=bearer&token=abc").status == 303
+    }
+}

@@ -1,0 +1,58 @@
+namespace hemotype.mcp
+
+priv fn cfg_pub() -> McpConfig {
+    McpConfig.new().with_public_url("https://api.example.com/").with_allowed_origins(["https://app.example.com"])
+}
+
+test "check_request: POST with JSON accept passes" {
+    assert check_request(cfg_pub(), "POST", "Accept: application/json, text/event-stream\r\nMCP-Protocol-Version: 2025-06-18\r\n") is .None
+    assert check_request(cfg_pub(), "post", "") is .None
+    assert check_request(cfg_pub(), "POST", "Accept: */*\r\n") is .None
+}
+
+test "check_request: other methods get 405 with Allow" {
+    let r = check_request(cfg_pub(), "GET", "")
+    assert r is .Some(_)
+    let rej = r ?? Rejection { status: 0u16, headers: "", body: "" }
+    assert rej.status == 405u16
+    assert rej.headers == "Allow: POST\r\n"
+    assert parses(rej.body)
+    let d = check_request(cfg_pub(), "DELETE", "") ?? Rejection { status: 0u16, headers: "", body: "" }
+    assert d.status == 405u16
+}
+
+test "check_request: origin must be allowed or match the public URL" {
+    let bad = check_request(cfg_pub(), "POST", "Origin: https://evil.example\r\n") ?? Rejection { status: 0u16, headers: "", body: "" }
+    assert bad.status == 403u16
+    assert check_request(cfg_pub(), "POST", "origin: https://app.example.com\r\n") is .None
+    assert check_request(cfg_pub(), "POST", "Origin: https://api.example.com\r\n") is .None
+    let none = McpConfig.new()
+    let r = check_request(none, "POST", "Origin: http://localhost:3000\r\n") ?? Rejection { status: 0u16, headers: "", body: "" }
+    assert r.status == 403u16
+}
+
+test "check_request: unsupported protocol version header is 400" {
+    let r = check_request(cfg_pub(), "POST", "MCP-Protocol-Version: 1999-01-01\r\n") ?? Rejection { status: 0u16, headers: "", body: "" }
+    assert r.status == 400u16
+    assert parses(r.body)
+    assert check_request(cfg_pub(), "POST", "MCP-Protocol-Version: 2026-07-28\r\n") is .None
+}
+
+test "check_request: Accept must allow application/json" {
+    let r = check_request(cfg_pub(), "POST", "Accept: text/event-stream\r\n") ?? Rejection { status: 0u16, headers: "", body: "" }
+    assert r.status == 406u16
+    assert check_request(cfg_pub(), "POST", "Accept: text/html;q=0.9, application/json;q=0.8\r\n") is .None
+}
+
+test "protected resource metadata is valid JSON with the RFC 9728 fields" {
+    let j = protected_resource_metadata_json(cfg_pub(), ["https://auth.example.com"], ["notes:read", "notes:write"])
+    assert parses(j)
+    assert j == "{\"resource\":\"https://api.example.com/mcp\",\"authorization_servers\":[\"https://auth.example.com\"],\"scopes_supported\":[\"notes:read\",\"notes:write\"],\"bearer_methods_supported\":[\"header\"]}"
+    let bare = protected_resource_metadata_json(cfg_pub(), [], [])
+    assert parses(bare)
+    assert !bare.contains("scopes_supported")
+}
+
+test "www_authenticate points at the metadata document" {
+    assert www_authenticate(cfg_pub()) == "Bearer resource_metadata=\"https://api.example.com/.well-known/oauth-protected-resource\""
+}

@@ -1,0 +1,141 @@
+namespace hemotype.docs
+
+priv fn prop(name: str, s: hemotype.schema.Schema, required: bool) -> hemotype.schema.Prop {
+    hemotype.schema.Prop { name: name.clone(), schema: s.clone(), required: required }
+}
+
+priv fn json_media(s: hemotype.schema.Schema) -> hemotype.schema.Media {
+    hemotype.schema.Media.new("application/json", s)
+}
+
+priv fn problem_response(status: str, desc: str, name: str) -> hemotype.schema.ResponseDoc {
+    let r = hemotype.schema.ResponseDoc.new(status, desc)
+    r.content.push(hemotype.schema.Media.new("application/problem+json", hemotype.schema.Schema.reference(name)))
+    r
+}
+
+/// Two tags (`notes`, `admin`), four operations, nested component, typed errors, oauth2 + bearer.
+priv fn fixture() -> hemotype.schema.OpenApi {
+    let info = hemotype.schema.Info.new("Notes API", "1.2.0")
+    info.summary = "Keep your notes."
+    info.description = "Plain **markdown** with <script>alert(1)</script> inside."
+    let doc = hemotype.schema.OpenApi.new(info)
+    let notes = hemotype.schema.Tag.new("notes")
+    notes.description = "Everything about notes."
+    doc.tags.push(hemotype.schema.Tag.new("admin"))
+    doc.tags.push(notes)
+
+    let title = hemotype.schema.Schema.string()
+    title.min_len = .Some(1)
+    title.max_len = .Some(280)
+    let n = hemotype.schema.Schema.integer()
+    n.minimum = "1"
+    let author = hemotype.schema.Schema.object()
+    author.properties.push(prop("name", hemotype.schema.Schema.string(), true))
+    doc.schemas.push(hemotype.schema.Named { name: "Author", schema: author })
+    let note = hemotype.schema.Schema.object()
+    note.properties.push(prop("id", n, true))
+    note.properties.push(prop("title", title, true))
+    let tags = hemotype.schema.Schema.array(hemotype.schema.Schema.string())
+    tags.max_items = .Some(5)
+    note.properties.push(prop("tags", tags, false))
+    note.properties.push(prop("author", hemotype.schema.Schema.reference("Author"), false))
+    let secret = hemotype.schema.Schema.string()
+    secret.examples_json.push("\"<script>boom()</script>\"")
+    note.properties.push(prop("secret", secret, false))
+    doc.schemas.push(hemotype.schema.Named { name: "Note", schema: note })
+    let prob = hemotype.schema.Schema.object()
+    let ptype = hemotype.schema.Schema.string()
+    ptype.const_json = "\"urn:hemotype:not-found\""
+    prob.properties.push(prop("type", ptype, true))
+    doc.schemas.push(hemotype.schema.Named { name: "NotFound", schema: prob })
+
+    let get = hemotype.schema.Operation.new("get", "/notes/{id}")
+    get.operation_id = "getNote"
+    get.summary = "Read one note"
+    get.tags.push("notes")
+    let idp = hemotype.schema.Parameter.new("id", .Path, n)
+    idp.description = "The note id."
+    get.parameters.push(idp)
+    let fmt = hemotype.schema.Schema.string()
+    fmt.enum_json.push("\"short\"")
+    fmt.enum_json.push("\"long\"")
+    fmt.default_json = "\"short\""
+    get.parameters.push(hemotype.schema.Parameter.new("view", .Query, fmt))
+    let pat = hemotype.schema.Schema.string()
+    pat.pattern = "^[a-z]+$"
+    pat.format = "slug"
+    get.parameters.push(hemotype.schema.Parameter.new("X-Trace", .Header, pat))
+    get.parameters.push(hemotype.schema.Parameter.new("tag", .Query, hemotype.schema.Schema.array(hemotype.schema.Schema.string())))
+    let ok = hemotype.schema.ResponseDoc.new("200", "The note")
+    ok.content.push(json_media(hemotype.schema.Schema.reference("Note")))
+    get.responses.push(ok)
+    get.responses.push(problem_response("404", "No such note", "NotFound"))
+    get.security.push(hemotype.schema.SecurityRequirement.new("bearer"))
+    doc.operations.push(get)
+
+    let post = hemotype.schema.Operation.new("post", "/notes")
+    post.operation_id = "createNote"
+    post.summary = "Create a note"
+    post.tags.push("notes")
+    let body = hemotype.schema.RequestBody.new()
+    body.required = true
+    body.content.push(json_media(hemotype.schema.Schema.reference("Note")))
+    post.request_body.push(body)
+    post.responses.push(hemotype.schema.ResponseDoc.new("201", "Created"))
+    post.responses.push(problem_response("422", "Invalid body", "NotFound"))
+    post.security.push(hemotype.schema.SecurityRequirement.new("oauth"))
+    doc.operations.push(post)
+
+    let old = hemotype.schema.Operation.new("delete", "/notes/{id}")
+    old.operation_id = "deleteNote"
+    old.summary = "Delete a note"
+    old.tags.push("admin")
+    old.deprecated = true
+    old.parameters.push(hemotype.schema.Parameter.new("id", .Path, n))
+    old.responses.push(hemotype.schema.ResponseDoc.new("204", "Gone"))
+    doc.operations.push(old)
+
+    let health = hemotype.schema.Operation.new("get", "/health")
+    health.operation_id = "health"
+    health.summary = "Liveness"
+    health.security_override = true
+    health.responses.push(hemotype.schema.ResponseDoc.new("200", "Alive"))
+    doc.operations.push(health)
+
+    let bearer = hemotype.schema.SecurityScheme.new("bearer", "http")
+    bearer.scheme = "bearer"
+    bearer.bearer_format = "JWT"
+    let oauth = hemotype.schema.SecurityScheme.new("oauth", "oauth2")
+    let flow = hemotype.schema.OAuthFlow.new("password")
+    flow.token_url = "/token"
+    flow.scopes.push(("read", "Read notes"))
+    oauth.flows.push(flow)
+    doc.security_schemes.push(bearer)
+    doc.security_schemes.push(oauth)
+    doc.security.push(hemotype.schema.SecurityRequirement.new("bearer"))
+    doc
+}
+
+priv fn cfg() -> DocsConfig { DocsConfig.new("Notes API") }
+
+priv fn has(hay: str, needle: str) -> bool { std.text.contains(hay, needle) }
+
+priv fn pos(hay: str, needle: str) -> u64 { std.text.find(hay, needle) ?? 0 }
+
+/// The page text with every tag removed (code samples are split into highlight spans).
+priv fn strip_tags(s: str) -> str {
+    let out = ""
+    let depth: u64 = 0
+    for c in s.chars() {
+        let b: u32 = c
+        if b == 60u32 {
+            depth = depth + 1
+        } else if b == 62u32 && depth > 0 {
+            depth = depth - 1
+        } else if depth == 0 {
+            out.push_char(c)
+        }
+    }
+    out
+}

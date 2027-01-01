@@ -1,0 +1,416 @@
+namespace hemotype
+
+layer WstApp: WsApp needs { std.sys.Net, std.sys.Clock } {
+    fn routes() -> Vec<WsRoute> {
+        [
+            WsRoute { path: "/echo/{room}", subprotocols: ["chat.v1", "chat.v2"] },
+            WsRoute { path: "/secure" },
+            WsRoute { path: "/policy" },
+            WsRoute { path: "/idle", idle_ms: 300 },
+            WsRoute { path: "/origin", allowed_origins: ["https://good.example"] },
+        ]
+    }
+
+    fn authorize(req: WsRequest) -> WsGate {
+        if req.route == 1u32 {
+            let tok = req.query_param("token") ?? req.bearer() ?? req.cookie("sid") ?? ""
+            if tok != "s3cret" { return WsGate.Reject { status: 403u16, detail: "bad token" } }
+        }
+        WsGate.Accept
+    }
+
+    fn serve(req: WsRequest, mut ws: WebSocket) fails { WsClose } {
+        if req.route == 2u32 { fail WsClose { code: 1008, reason: "policy" } }
+        let room = req.param(0) ?? "-"
+        let who = req.query_param("who") ?? "anon"
+        ws.send_text("hello $who in $room [${ws.subprotocol}]")
+        while true {
+            match ws.receive() {
+                WsMessage.Text(t) => ws.send_text("echo:$t"),
+                WsMessage.Bytes(b) => ws.send_bytes(b.view_of()),
+                WsMessage.Close { .. } => return,
+            }
+        }
+    }
+}
+
+priv fn wsv_upgrade(target: str) -> http.TestReq {
+    http.TestReq.get(target)
+        .header("Upgrade", "websocket")
+        .header("Connection", "Upgrade")
+        .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==")
+        .header("Sec-WebSocket-Version", "13")
+}
+
+test "ws handshake answers 101 with Sec-WebSocket-Accept" {
+    let pend = ws_pending()
+    defer std.sync.Shared.release_mutex(move pend)
+    provide { std.sys.Net.Live, std.sys.Clock.Live, WstApp, WsServer(pend) } {
+        let r = http.call_stream(wsv_upgrade("/echo/lobby?who=ann"), http.Config {})
+        assert r.status == 101
+        assert r.header("Sec-WebSocket-Accept") == .Some("s3pPLMBiTxaQ9kYGzzhZRbK+xOo=")
+        assert r.header("Sec-WebSocket-Protocol") is .None
+        let n = std.sync.Shared.with_mutex(pend, |mut p: WsPending| -> u64 { p.conns.len() })
+        assert n == 0 || n == 1
+    }
+}
+
+test "ws handshake negotiates the first supported subprotocol" {
+    let pend = ws_pending()
+    defer std.sync.Shared.release_mutex(move pend)
+    provide { std.sys.Net.Live, std.sys.Clock.Live, WstApp, WsServer(pend) } {
+        let r = http.call_stream(wsv_upgrade("/echo/a").header("Sec-WebSocket-Protocol", "x.other, chat.v2"), http.Config {})
+        assert r.status == 101
+        assert r.header("Sec-WebSocket-Protocol") == .Some("chat.v2")
+    }
+}
+
+test "ws handshake refuses bad version and bad key" {
+    let pend = ws_pending()
+    defer std.sync.Shared.release_mutex(move pend)
+    provide { std.sys.Net.Live, std.sys.Clock.Live, WstApp, WsServer(pend) } {
+        let v = http.call_stream(
+            http.TestReq.get("/echo/a").header("Upgrade", "websocket").header("Connection", "Upgrade")
+                .header("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==").header("Sec-WebSocket-Version", "8"),
+            http.Config {},
+        )
+        assert v.status == 426
+        let k = http.call_stream(
+            http.TestReq.get("/echo/a").header("Upgrade", "websocket").header("Connection", "Upgrade")
+                .header("Sec-WebSocket-Key", "short").header("Sec-WebSocket-Version", "13"),
+            http.Config {},
+        )
+        assert k.status == 400
+    }
+}
+
+test "ws auth: rejected with 403 before upgrade without a token, accepted with it" {
+    let pend = ws_pending()
+    defer std.sync.Shared.release_mutex(move pend)
+    provide { std.sys.Net.Live, std.sys.Clock.Live, WstApp, WsServer(pend) } {
+        let no = http.call_stream(wsv_upgrade("/secure"), http.Config {})
+        assert no.status == 403
+        assert no.header("Sec-WebSocket-Accept") is .None
+        let bad = http.call_stream(wsv_upgrade("/secure?token=nope"), http.Config {})
+        assert bad.status == 403
+        let q = http.call_stream(wsv_upgrade("/secure?token=s3cret"), http.Config {})
+        assert q.status == 101
+        let h = http.call_stream(wsv_upgrade("/secure").header("Authorization", "Bearer s3cret"), http.Config {})
+        assert h.status == 101
+        let c = http.call_stream(wsv_upgrade("/secure").header("Cookie", "a=1; sid=s3cret"), http.Config {})
+        assert c.status == 101
+    }
+}
+
+test "ws handler sees path and query params and echoes" {
+    let inb: Vec<u8> = []
+    wst_add(mut inb, http.WS_OPCODE_TEXT, "hi")
+    wst_add(mut inb, http.WS_OPCODE_BINARY, [5u8, 6u8])
+    wst_add(mut inb, http.WS_OPCODE_CLOSE, wst_close_payload(1000, ""))
+    let req = WsRequest {
+        route: 0u32, pattern: "/echo/{room}", params: ["lobby"], query: "who=ann%20b", headers: [],
+    }
+    provide { std.sys.Net.Live, std.sys.Clock.Live, WstApp } {
+        let ws = WebSocket.memory(WS_DEFAULT_MAX_MESSAGE, "chat.v1", inb.view_of(), 0u64)
+        ws_session(req, mut ws)
+        let out = wst_decode(ws.finish())
+        assert out.len() == 4
+        assert wst_text(out[0]) == "hello ann b in lobby [chat.v1]"
+        assert wst_text(out[1]) == "echo:hi"
+        assert out[2].opcode == http.WS_OPCODE_BINARY
+        assert out[3].opcode == http.WS_OPCODE_CLOSE
+    }
+}
+
+test "ws handler raising WsClose closes with its code and reason" {
+    let req = WsRequest { route: 2u32, pattern: "/policy", params: [], query: "", headers: [] }
+    provide { std.sys.Net.Live, std.sys.Clock.Live, WstApp } {
+        let ws = WebSocket.memory(WS_DEFAULT_MAX_MESSAGE, "", [], 0u64)
+        ws_session(req, mut ws)
+        let out = wst_decode(ws.finish())
+        assert out.len() == 1
+        assert wst_close_code(out[0]) == 1008
+        assert std.bytes.to_str(out[0].payload.view_of()[2..out[0].payload.len()])? == "policy"
+    }
+}
+
+priv fn wsv_connect(port: u16) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.connect(std.sys.SocketAddr.localhost(port), Option.None)?
+}
+
+/// Reads until the buffer holds `marker` or the peer ends; returns everything read.
+priv fn wsv_read_until_head(fd: std.os.Fd, mut buf: std.bytes.Bytes) -> bool needs { std.sys.Net } {
+    let tries = 0u64
+    while tries < 200 {
+        tries += 1
+        let n: u64 = std.sys.Net.recv_upto(fd, mut buf, 4096) catch { std.sys.IoError { .. } => 0u64 }
+        if n == 0 { return false }
+        let at = std.bytes.find(buf.view_of(), 0, buf.len(), b"\r\n\r\n")
+        if at < buf.len() { return true }
+    }
+    false
+}
+
+/// Opens a WebSocket by hand; returns the status line plus any bytes after the head.
+priv fn wsv_handshake(fd: std.os.Fd, target: str, extra: str, mut rest: std.bytes.Bytes) -> str needs { std.sys.Net } {
+    let req = "GET $target HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n${extra}\r\n"
+    let sent: bool = try { std.sys.Net.send(fd, req)?
+        true } catch { std.sys.IoError { .. } => false }
+    if !sent { return "send failed" }
+    let buf = std.bytes.Bytes.new()
+    if !wsv_read_until_head(fd, mut buf) { return "no response" }
+    let head_end = std.bytes.find(buf.view_of(), 0, buf.len(), b"\r\n\r\n") + 4
+    let first_end = std.bytes.find(buf.view_of(), 0, buf.len(), b"\r\n")
+    let status = std.bytes.to_str(buf.view_of()[0..first_end]) ?? "?"
+    rest.push_bytes(buf.view_of()[head_end..buf.len()])
+    status
+}
+
+priv fn wsv_send(fd: std.os.Fd, op: u8, payload: [u8]) needs { std.sys.Net } {
+    let f = http.ws_encode_frame(true, op, payload, Option.Some(wst_mask()))
+    let ok: bool = try { std.sys.Net.send(fd, f.view_of())?
+        true } catch { std.sys.IoError { .. } => false }
+    assert ok
+}
+
+/// Next frame from `rest` (refilled from the socket); `None` when the peer ends.
+priv fn wsv_next(fd: std.os.Fd, mut rest: std.bytes.Bytes) -> Option<http.WsFrame> needs { std.sys.Net } {
+    let tries = 0u64
+    while tries < 200 {
+        tries += 1
+        match http.ws_decode_frame(rest.view_of(), 1_048_576u64) {
+            http.WsDecoded.Frame { frame, consumed } => {
+                rest.consume(consumed)
+                return Option.Some(frame)
+            },
+            http.WsDecoded.Incomplete => {
+                let n: u64 = std.sys.Net.recv_upto(fd, mut rest, 4096) catch { std.sys.IoError { .. } => 0u64 }
+                if n == 0 { return Option.None }
+            },
+            _ => return Option.None,
+        }
+    }
+    Option.None
+}
+
+priv fn wsv_client(port: u16) -> str needs { std.sys.Net } {
+    try {
+        let bad = wsv_connect(port)?
+        let rest0 = std.bytes.Bytes.new()
+        let st0 = wsv_handshake(bad, "/secure?token=wrong", "", mut rest0)
+        std.sys.Net.close_quiet(move bad)
+        if !st0.contains(" 403") { return "unauthorised: $st0" }
+
+        let fd = wsv_connect(port)?
+        defer std.sys.Net.close_quiet(move fd)
+        let rest = std.bytes.Bytes.new()
+        let st = wsv_handshake(fd, "/echo/room?who=ann", "Sec-WebSocket-Protocol: chat.v1\r\n", mut rest)
+        if !st.contains(" 101") { return "handshake: $st" }
+        let g = wsv_next(fd, mut rest) ?? return "no greeting"
+        if wst_text(g) != "hello ann in room [chat.v1]" { return "greeting: ${wst_text(g)}" }
+        wsv_send(fd, http.WS_OPCODE_TEXT, "one")
+        let e = wsv_next(fd, mut rest) ?? return "no echo"
+        if wst_text(e) != "echo:one" { return "echo text" }
+        wsv_send(fd, http.WS_OPCODE_PING, "pp")
+        let pong = wsv_next(fd, mut rest) ?? return "no pong"
+        if pong.opcode != http.WS_OPCODE_PONG { return "no pong frame" }
+        wsv_send(fd, http.WS_OPCODE_BINARY, [1u8, 2u8])
+        let b = wsv_next(fd, mut rest) ?? return "no binary echo"
+        if b.opcode != http.WS_OPCODE_BINARY || b.payload.len() != 2 { return "binary echo" }
+        wsv_send(fd, http.WS_OPCODE_CLOSE, wst_close_payload(1000, "done"))
+        let c = wsv_next(fd, mut rest) ?? return "no close echo"
+        if c.opcode != http.WS_OPCODE_CLOSE || wst_close_code(c) != 1000 { return "close echo" }
+        "ok"
+    } catch {
+        std.sys.IoError { .. } => "io error",
+    }
+}
+
+test "ws real socket: handshake, auth refusal, echo and close over loopback" {
+    let pend = ws_pending()
+    defer std.sync.Shared.release_mutex(move pend)
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        WstApp,
+        WsServer(pend),
+    } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 8i32 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let (served, res): (bool, str) = scope {
+            let tok = std.tasks.scope_token()
+            let cli = fork {
+                let r = wsv_client(port)
+                std.tasks.CancelToken.cancel(tok)
+                r
+            }
+            let served_once: Option<()> = try ws_serve_on(listener, |_ms: u64| -> http.TickAction { http.TickAction.Continue })
+            let ok = served_once is .Some
+            let r = std.tasks.Task.join<str, std.tasks.NoError>(move cli).ok() ?? "task-err"
+            (ok, r)
+        }
+        assert served
+        assert res == "ok"
+    }
+}
+
+test "ws origin: same host by default, listed origins when configured, none is fine" {
+    let pend = ws_pending()
+    defer std.sync.Shared.release_mutex(move pend)
+    provide { std.sys.Net.Live, std.sys.Clock.Live, WstApp, WsServer(pend) } {
+        let same = http.call_stream(wsv_upgrade("/echo/a").header("Host", "api.example.com").header("Origin", "https://API.example.com"), http.Config {})
+        assert same.status == 101
+        let cross = http.call_stream(wsv_upgrade("/echo/a").header("Host", "api.example.com").header("Origin", "https://evil.example"), http.Config {})
+        assert cross.status == 403
+        assert cross.header("Sec-WebSocket-Accept") is .None
+        let none = http.call_stream(wsv_upgrade("/echo/a").header("Host", "api.example.com"), http.Config {})
+        assert none.status == 101
+        let listed = http.call_stream(wsv_upgrade("/origin").header("Host", "api.example.com").header("Origin", "https://good.example"), http.Config {})
+        assert listed.status == 101
+        let other = http.call_stream(wsv_upgrade("/origin").header("Host", "api.example.com").header("Origin", "https://api.example.com"), http.Config {})
+        assert other.status == 403
+    }
+}
+
+test "ws max_sessions answers 503 before the upgrade" {
+    let pend = ws_pending_max(1u64)
+    defer std.sync.Shared.release_mutex(move pend)
+    std.sync.Shared.with_mutex(pend, |mut p: WsPending| { p.active = 1 })
+    provide { std.sys.Net.Live, std.sys.Clock.Live, WstApp, WsServer(pend) } {
+        let r = http.call_stream(wsv_upgrade("/echo/a"), http.Config {})
+        assert r.status == 503
+        assert r.header("Sec-WebSocket-Accept") is .None
+    }
+    let free = ws_pending_max(2u64)
+    defer std.sync.Shared.release_mutex(move free)
+    provide { std.sys.Net.Live, std.sys.Clock.Live, WstApp, WsServer(free) } {
+        assert http.call_stream(wsv_upgrade("/echo/a"), http.Config {}).status == 101
+    }
+}
+
+priv fn wsv_idle_client(port: u16) -> str needs { std.sys.Net, std.sys.Clock } {
+    try {
+        let fd = wsv_connect(port)?
+        defer std.sys.Net.close_quiet(move fd)
+        let rest = std.bytes.Bytes.new()
+        let st = wsv_handshake(fd, "/idle", "", mut rest)
+        if !st.contains(" 101") { return "handshake: $st" }
+        let g = wsv_next(fd, mut rest) ?? return "no greeting"
+        if g.opcode != http.WS_OPCODE_TEXT { return "greeting" }
+        let started = std.sys.Clock.now()
+        let pings = 0u64
+        let code = 0u16
+        while true {
+            let f = wsv_next(fd, mut rest) ?? break
+            if f.opcode == http.WS_OPCODE_PING { pings += 1 }
+            if f.opcode == http.WS_OPCODE_CLOSE {
+                code = wst_close_code(f)
+                break
+            }
+        }
+        let ms = (std.sys.Clock.now() - started) / 1_000_000
+        if code != 1001 { return "close code $code" }
+        if pings < 1 { return "no ping before close" }
+        if ms < 250 || ms > 5000 { return "closed after $ms ms" }
+        "ok"
+    } catch {
+        std.sys.IoError { .. } => "io error",
+    }
+}
+
+priv fn wsv_drain_client(port: u16) -> str needs { std.sys.Net, std.sys.Clock } {
+    try {
+        let a = wsv_connect(port)?
+        defer std.sys.Net.close_quiet(move a)
+        let rest = std.bytes.Bytes.new()
+        if !wsv_handshake(a, "/policy", "", mut rest).contains(" 101") { return "handshake a" }
+        let c = wsv_next(a, mut rest) ?? return "no close a"
+        if c.opcode != http.WS_OPCODE_CLOSE || wst_close_code(c) != 1008 { return "close a" }
+        let t0 = std.sys.Clock.now()
+        let eof = wsv_next(a, mut rest)
+        let waited = (std.sys.Clock.now() - t0) / 1_000_000
+        if eof is .Some(_) { return "data after close" }
+        if waited < 500 { return "server dropped the socket after $waited ms without draining" }
+
+        let b = wsv_connect(port)?
+        defer std.sys.Net.close_quiet(move b)
+        let rest2 = std.bytes.Bytes.new()
+        if !wsv_handshake(b, "/policy", "", mut rest2).contains(" 101") { return "handshake b" }
+        let c2 = wsv_next(b, mut rest2) ?? return "no close b"
+        if c2.opcode != http.WS_OPCODE_CLOSE { return "close b" }
+        wsv_send(b, http.WS_OPCODE_CLOSE, wst_close_payload(1000, ""))
+        let t1 = std.sys.Clock.now()
+        let eof2 = wsv_next(b, mut rest2)
+        let quick = (std.sys.Clock.now() - t1) / 1_000_000
+        if eof2 is .Some(_) { return "data after echo" }
+        if quick > 400 { return "echo did not end the drain ($quick ms)" }
+        "ok"
+    } catch {
+        std.sys.IoError { .. } => "io error",
+    }
+}
+
+test "ws real socket: idle client gets a ping, then close 1001" {
+    let pend = ws_pending()
+    defer std.sync.Shared.release_mutex(move pend)
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        WstApp,
+        WsServer(pend),
+    } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 8i32 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let (served, res): (bool, str) = scope {
+            let tok = std.tasks.scope_token()
+            let cli = fork {
+                let r = wsv_idle_client(port)
+                std.tasks.CancelToken.cancel(tok)
+                r
+            }
+            let served_once: Option<()> = try ws_serve_on(listener, |_ms: u64| -> http.TickAction { http.TickAction.Continue })
+            let ok = served_once is .Some
+            let r = std.tasks.Task.join<str, std.tasks.NoError>(move cli).ok() ?? "task-err"
+            (ok, r)
+        }
+        assert served
+        assert res == "ok"
+    }
+}
+
+test "ws real socket: after a server close the peer gets time to finish the handshake" {
+    let pend = ws_pending()
+    defer std.sync.Shared.release_mutex(move pend)
+    provide {
+        std.sys.Net.Live,
+        std.sys.Poll.Live,
+        std.sys.Clock.Live,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        WstApp,
+        WsServer(pend),
+    } {
+        let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 8i32 })?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let (served, res): (bool, str) = scope {
+            let tok = std.tasks.scope_token()
+            let cli = fork {
+                let r = wsv_drain_client(port)
+                std.tasks.CancelToken.cancel(tok)
+                r
+            }
+            let served_once: Option<()> = try ws_serve_on(listener, |_ms: u64| -> http.TickAction { http.TickAction.Continue })
+            let ok = served_once is .Some
+            let r = std.tasks.Task.join<str, std.tasks.NoError>(move cli).ok() ?? "task-err"
+            (ok, r)
+        }
+        assert served
+        assert res == "ok"
+    }
+}

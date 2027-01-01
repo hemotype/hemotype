@@ -1,0 +1,17 @@
+# Blood build artifacts and local caches
+.blood/
+*.o
+*.wasm
+/target/
+/build/
+/dist/
+# Binaries produced by blood build -o
+/bin/
+# Local scratch folder (notes, briefs)
+.superpowers/
+# Editors and OS
+.DS_Store
+.idea/
+.vscode/
+*.swp
+__pycache__/

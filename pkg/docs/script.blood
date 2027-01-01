@@ -1,0 +1,78 @@
+namespace hemotype.docs
+
+/// The optional enhancement script served at `{docs_path}/app.js`: a live filter, copy buttons and
+/// try-it without a page reload. The pages work fully without it.
+pub fn script_js() -> str {
+    r#"(function () {
+  "use strict";
+  var q = function (sel, root) { return Array.prototype.slice.call((root || document).querySelectorAll(sel)); };
+
+  var filter = document.getElementById("filter");
+  if (filter) {
+    filter.addEventListener("input", function () {
+      var needle = filter.value.trim().toLowerCase();
+      q(".side li[data-filter]").forEach(function (li) {
+        li.hidden = needle !== "" && li.getAttribute("data-filter").indexOf(needle) === -1;
+      });
+      q("section.op").forEach(function (sec) {
+        var key = sec.getAttribute("data-filter") || "";
+        sec.hidden = needle !== "" && key.indexOf(needle) === -1;
+      });
+    });
+  }
+
+  q("pre.code").forEach(function (pre) {
+    var btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "copy";
+    btn.textContent = "Copy";
+    btn.addEventListener("click", function () {
+      var text = pre.querySelector("code").textContent;
+      var done = function () {
+        btn.textContent = "Copied";
+        setTimeout(function () { btn.textContent = "Copy"; }, 1500);
+      };
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        navigator.clipboard.writeText(text).then(done, function () {});
+      }
+    });
+    pre.appendChild(btn);
+  });
+
+  q("form.tryit").forEach(function (form) {
+    form.addEventListener("submit", function (ev) {
+      if (!window.fetch || !window.FormData || !window.DOMParser) { return; }
+      ev.preventDefault();
+      var out = form.querySelector(".try-out");
+      if (!out) {
+        out = document.createElement("div");
+        out.className = "try-out";
+        out.setAttribute("aria-live", "polite");
+        form.appendChild(out);
+      }
+      out.textContent = "Sending...";
+      var body = new URLSearchParams(new FormData(form));
+      fetch(form.action, {
+        method: "POST",
+        credentials: "same-origin",
+        headers: { "Content-Type": "application/x-www-form-urlencoded" },
+        body: body.toString()
+      }).then(function (res) { return res.text(); }).then(function (html) {
+        var doc = new DOMParser().parseFromString(html, "text/html");
+        var result = doc.querySelector(".try-result");
+        out.textContent = "";
+        if (result) {
+          q("p:first-child", result).forEach(function (p) { p.remove(); });
+          q("pre.code", result).forEach(function (pre) { pre.removeAttribute("style"); });
+          out.appendChild(document.importNode(result, true));
+        } else {
+          out.textContent = "Unexpected response.";
+        }
+      }).catch(function (err) {
+        out.textContent = "Request failed: " + err;
+      });
+    });
+  });
+})();
+"#
+}

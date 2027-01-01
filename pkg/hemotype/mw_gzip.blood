@@ -1,0 +1,114 @@
+namespace hemotype
+
+/// Settings for [[Gzip]].
+@derive(Copy)
+pub struct GzipConfig {
+    pub min_bytes: u64 = 500,
+    pub level: u8 = 6,
+}
+
+/// Default settings: compress bodies of 500 bytes or more at level 6.
+pub fn GzipConfig.default() -> GzipConfig { GzipConfig {} }
+
+/// Smallest body size (bytes) that gets compressed.
+pub fn GzipConfig.with_min_bytes(move c: GzipConfig, n: u64) -> GzipConfig {
+    c.min_bytes = n
+    c
+}
+
+/// Compression level (1 fastest .. 9 smallest).
+pub fn GzipConfig.with_level(move c: GzipConfig, level: u8) -> GzipConfig {
+    c.level = level
+    c
+}
+
+/// Quality of one `Accept-Encoding` entry in thousandths (`q=0.5` is 500; no `q` is 1000;
+/// a malformed value counts as 0).
+priv fn gzip_quality(parts: Vec<str>) -> u64 {
+    let q = 1000u64
+    for i in 1..parts.len() {
+        let p = std.text.lower(std.text.trim(parts[i]))
+        if !std.text.starts_with(p, "q=") { continue }
+        let num = std.text.trim(p[2..p.len()])
+        let halves = std.text.split(num, ".")
+        let whole = std.text.parse_u64(halves[0]) ?? 99
+        let frac = 0u64
+        if halves.len() > 1 {
+            let digits = halves[1].clone()
+            for k in 0..3 {
+                let d = if k < digits.len() { std.text.parse_u64(digits[k..k + 1]) ?? 0 } else { 0 }
+                frac = frac * 10 + d
+            }
+        }
+        q = if whole > 1 { 0 } else { whole * 1000 + frac }
+    }
+    q
+}
+
+/// Whether `Accept-Encoding` allows gzip: an explicit `gzip` entry wins over `*`, and the quality
+/// must be above zero.
+priv fn gzip_accepted(accept: str) -> bool {
+    let explicit: Option<u64> = .None
+    let star: Option<u64> = .None
+    for tok in mw_tokens(accept) {
+        let parts = std.text.split(tok, ";")
+        let name = std.text.lower(std.text.trim(parts[0]))
+        if name == "gzip" { explicit = .Some(gzip_quality(parts)) }
+        if name == "*" { star = .Some(gzip_quality(parts)) }
+    }
+    if explicit is .Some(q) { return q > 0 }
+    if star is .Some(q) { return q > 0 }
+    false
+}
+
+/// Whether a media type is worth compressing.
+priv fn gzip_compressible(content_type: str) -> bool {
+    let ct = std.text.lower(content_type)
+    if std.text.starts_with(ct, "text/event-stream") { return false }
+    std.text.starts_with(ct, "text/")
+        || ct.contains("json")
+        || ct.contains("javascript")
+        || ct.contains("xml")
+}
+
+/// Whether the response must be sent as is: partial, ranged or marked `no-transform`.
+priv fn gzip_untouchable(r: http.Response) -> bool {
+    if r.status == 206 || mw_has(r, "Content-Range") { return true }
+    std.text.lower(r.header("Cache-Control") ?? "").contains("no-transform")
+}
+
+priv fn gzip_weak_etag(tag: str) -> str {
+    if std.text.starts_with(tag, "W/") { tag.clone() } else { "W/$tag" }
+}
+
+priv fn gzip_apply(cfg: GzipConfig, accept: str, head_only: bool, move resp: http.Response) -> http.Response {
+    if accept.len() == 0 || head_only { return resp }
+    if resp.status < 200 || resp.status == 204 || resp.status == 304 { return resp }
+    if mw_has(resp, "Content-Encoding") || gzip_untouchable(resp) { return resp }
+    if !gzip_compressible(resp.content_type) || !gzip_accepted(accept) { return resp }
+    let len = resp.body.len()
+    if len < cfg.min_bytes || len == 0 { return resp }
+    let packed = std.compress.gzip.compress_level(resp.body.as_bytes(), cfg.level)
+    let etag = resp.header("ETag")
+    let kept = mw_drop_headers(resp.headers, ["content-length", "etag"])
+    let out = http.Response { status: resp.status, content_type: resp.content_type.clone(), headers: kept, body: .Bytes(packed) }
+    if etag is .Some(tag) { out = mw_with(out, "ETag", gzip_weak_etag(tag)) }
+    mw_with(out, "Content-Encoding", "gzip")
+}
+
+/// Gzip layer: compresses large, compressible responses for clients that accept gzip. Skips 206,
+/// `Content-Range` and `Cache-Control: no-transform` responses; a compressed answer loses its stale
+/// `Content-Length` and gets a weak `ETag`. `Vary: Accept-Encoding` is added to every response.
+layer Gzip(move cfg: GzipConfig): http.App needs { http.App } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        http.App.routes(mut b)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let accept = req.header("Accept-Encoding") ?? ""
+        let head_only = req.head.method == .Head
+        let out = gzip_apply(cfg, accept, head_only, http.App.handle(mut req))
+        if std.text.lower(out.header("Vary") ?? "").contains("accept-encoding") { return out }
+        mw_vary(out, "Accept-Encoding")
+    }
+}

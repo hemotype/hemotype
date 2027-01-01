@@ -1,0 +1,265 @@
+namespace hemotype.multipart
+
+priv struct PartHead {
+    headers: Vec<(str, str)>,
+    body_start: u64,
+}
+
+priv fn lossy(d: [u8]) -> str { std.text.from_utf8_lossy(d) }
+
+priv fn unquote(v: [u8]) -> str {
+    let out = std.bytes.Bytes.new()
+    let n = v.len()
+    let j = 1u64
+    while j < n {
+        let c = v[j]
+        if c == 92u8 && j + 1u64 < n {
+            out.push_byte(v[j + 1u64])
+            j += 2u64
+        } else if c == 34u8 {
+            break
+        } else {
+            out.push_byte(c)
+            j += 1u64
+        }
+    }
+    out.into_str_lossy()
+}
+
+/// The segments of a header value split on `;` outside quoted strings, as `(start, end)` offsets.
+priv fn param_segments(vb: [u8]) -> Vec<(u64, u64)> {
+    let n = vb.len()
+    let segs: Vec<(u64, u64)> = []
+    let start = 0u64
+    let inq = false
+    let i = 0u64
+    while i < n {
+        let c = vb[i]
+        if inq {
+            if c == 92u8 { i += 1u64 } else if c == 34u8 { inq = false }
+        } else if c == 34u8 {
+            inq = true
+        } else if c == 59u8 {
+            segs.push((start, i))
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    segs.push((start, n))
+    segs
+}
+
+/// The `name=value` parameters of a header value after its first token, names lower-cased, quotes removed.
+priv fn parse_params(v: str) -> Vec<(str, str)> {
+    let vb: [u8] = v
+    let out: Vec<(str, str)> = []
+    let segs = param_segments(vb)
+    let k = 1u64
+    while k < segs.len() {
+        let (a, b) = segs[k]
+        let eq = std.bytes.find_byte(vb, a, b, 61u8)
+        if eq < b {
+            let name = std.text.lower(lossy(std.bytes.trim_ascii(vb[a..eq])))
+            let raw = std.bytes.trim_ascii(vb[eq + 1u64..b])
+            let value = if raw.len() > 0u64 && raw[0] == 34u8 { unquote(raw) } else { lossy(raw) }
+            out.push((name, value))
+        }
+        k += 1u64
+    }
+    out
+}
+
+priv fn param(ps: Vec<(str, str)>, name: str) -> Option<str> {
+    for (k, v) in ps {
+        if k == name { return Option.Some(v.clone()) }
+    }
+    Option.None
+}
+
+/// The value of an RFC 5987 `charset'lang'percent-text` parameter when the charset is UTF-8.
+priv fn ext_value(v: str) -> Option<str> {
+    let vb: [u8] = v
+    let n = vb.len()
+    let q1 = std.bytes.find_byte(vb, 0u64, n, 39u8)
+    if q1 >= n { return Option.None }
+    let q2 = std.bytes.find_byte(vb, q1 + 1u64, n, 39u8)
+    if q2 >= n { return Option.None }
+    if std.text.lower(lossy(vb[0u64..q1])) != "utf-8" { return Option.None }
+    let .Some(bytes) = pct_decode(vb[q2 + 1u64..n], false) else { return Option.None }
+    Option.Some(lossy(bytes))
+}
+
+priv fn header_value(hs: Vec<(str, str)>, name: str) -> Option<str> {
+    for (k, v) in hs {
+        if std.text.eq_ignore_ascii_case(k, name) { return Option.Some(v.clone()) }
+    }
+    Option.None
+}
+
+/// Reads header lines from `start` until the blank line; `end` is the end of the body.
+priv fn read_headers(d: [u8], start: u64, end: u64, max: u64) -> PartHead fails { FormError } {
+    let headers: Vec<(str, str)> = []
+    let at = start
+    loop {
+        let nl = std.bytes.find_byte(d, at, end, 10u8)
+        if nl >= end { fail .Malformed { detail: "part headers are not terminated" } }
+        let line_end = if nl > at && d[nl - 1u64] == 13u8 { nl - 1u64 } else { nl }
+        if line_end == at { return PartHead { headers, body_start: nl + 1u64 } }
+        if headers.len() >= max { fail .TooManyHeaders { detail: "part has more headers than allowed" } }
+        let colon = std.bytes.find_byte(d, at, line_end, 58u8)
+        if colon >= line_end { fail .Malformed { detail: "part header has no colon" } }
+        let name = lossy(std.bytes.trim_ascii(d[at..colon]))
+        if name.len() == 0u64 { fail .Malformed { detail: "part header has an empty name" } }
+        let value = lossy(std.bytes.trim_ascii(d[colon + 1u64..line_end]))
+        headers.push((name, value))
+        at = nl + 1u64
+    }
+}
+
+/// True when the delimiter ending at `after` is a real one: end of input, `--`, or end of line / padding.
+priv fn delimiter_ends_here(d: [u8], after: u64) -> bool {
+    let n = d.len()
+    if after >= n { return true }
+    let c = d[after]
+    if c == 13u8 || c == 10u8 || c == 32u8 || c == 9u8 { return true }
+    c == 45u8 && after + 1u64 < n && d[after + 1u64] == 45u8
+}
+
+/// Offset of the next `\n--boundary` at or after `from` that is a real delimiter, or `d.len()`.
+priv fn find_delimiter(d: [u8], from: u64, needle: [u8]) -> u64 {
+    let n = d.len()
+    let at = from
+    while at < n {
+        let m = std.bytes.find(d, at, n, needle)
+        if m >= n { return n }
+        if delimiter_ends_here(d, m + needle.len()) { return m }
+        at = m + 1u64
+    }
+    n
+}
+
+priv fn only_padding(d: [u8], from: u64, to: u64) -> bool {
+    for k in from..to {
+        let c = d[k]
+        if c != 32u8 && c != 9u8 && c != 13u8 { return false }
+    }
+    true
+}
+
+/// The `boundary` parameter of a `multipart/*` content type (quoted or bare), or `None`.
+pub fn boundary(content_type: str) -> Option<str> {
+    let ps = parse_params(content_type)
+    let .Some(b) = param(ps, "boundary") else { return Option.None }
+    if b.len() == 0u64 { return Option.None }
+    Option.Some(b)
+}
+
+priv fn add_part(mut form: Form, headers: Vec<(str, str)>, data: [u8], limits: Limits) -> () fails { FormError } {
+    if data.len() > limits.max_part_bytes { fail .PartTooLarge { detail: "a part exceeds the per-part limit" } }
+    let .Some(disp) = header_value(headers, "content-disposition") else {
+        fail .Malformed { detail: "part has no Content-Disposition" }
+    }
+    let ps = parse_params(disp)
+    let .Some(name) = param(ps, "name") else { fail .Malformed { detail: "part has no name" } }
+    let plain = param(ps, "filename")
+    let ext = match param(ps, "filename*") {
+        .Some(v) => ext_value(v),
+        .None => Option<str>.None,
+    }
+    let filename = if ext is .Some(_) { ext } else { plain }
+    if filename is .Some(fname) {
+        if form.files.len() >= limits.max_files { fail .TooManyFiles { detail: "more files than allowed" } }
+        let content_type = header_value(headers, "content-type") ?? "application/octet-stream"
+        form.files.push(FilePart { field: name, filename: fname, content_type, headers: headers.clone(), data: data.to_vec() })
+    } else {
+        if form.fields.len() >= limits.max_fields { fail .TooManyFields { detail: "more fields than allowed" } }
+        if !std.bytes.is_valid_utf8(data) { fail .BadEncoding { detail: "field value is not valid UTF-8" } }
+        form.fields.push(Field { name, value: lossy(data) })
+    }
+}
+
+/// Parses an RFC 7578 `multipart/form-data` body. Accepts CRLF and bare LF, ignores preamble and epilogue,
+/// treats a part with `filename` as a file (even when empty) and requires field values to be UTF-8.
+pub fn parse_multipart(content_type: str, body: [u8], limits: Limits) -> Form fails { FormError } {
+    let .Some(bd) = boundary(content_type) else { fail .NoBoundary { detail: "Content-Type has no boundary" } }
+    if bd.len() > 200u64 { fail .Malformed { detail: "boundary is too long" } }
+    let n = body.len()
+    if n > limits.max_total_bytes { fail .BodyTooLarge { detail: "body exceeds the total limit" } }
+    let delim = std.bytes.Bytes.new()
+    delim.push_str("--")
+    delim.push_str(bd)
+    let dlen = delim.len()
+    let needle = std.bytes.Bytes.new()
+    needle.push_byte(10u8)
+    needle.push_bytes(delim.view_of())
+    let form = Form { fields: [], files: [] }
+    let first = if std.bytes.starts_with(body, delim.view_of()) && delimiter_ends_here(body, dlen) {
+        0u64
+    } else {
+        let m = find_delimiter(body, 0u64, needle.view_of())
+        if m >= n { fail .Malformed { detail: "opening delimiter not found" } }
+        m + 1u64
+    }
+    let pos = first + dlen
+    loop {
+        if pos + 1u64 < n && body[pos] == 45u8 && body[pos + 1u64] == 45u8 { break }
+        let nl = std.bytes.find_byte(body, pos, n, 10u8)
+        if nl >= n { fail .Malformed { detail: "closing delimiter is missing" } }
+        if !only_padding(body, pos, nl) { fail .Malformed { detail: "junk after a delimiter" } }
+        let head = read_headers(body, nl + 1u64, n, limits.max_part_headers)?
+        let bstart = head.body_start
+        let m = find_delimiter(body, bstart - 1u64, needle.view_of())
+        if m >= n { fail .Malformed { detail: "closing delimiter is missing" } }
+        let dend0 = if m < bstart { bstart } else { m }
+        let dend = if dend0 > bstart && body[dend0 - 1u64] == 13u8 { dend0 - 1u64 } else { dend0 }
+        add_part(mut form, head.headers, body[bstart..dend], limits)?
+        pos = m + 1u64 + dlen
+    }
+    form
+}
+
+priv fn push_quoted(mut out: std.bytes.Bytes, s: str) {
+    let sb: [u8] = s
+    for c in sb {
+        if c == 34u8 || c == 92u8 {
+            out.push_byte(92u8)
+            out.push_byte(c)
+        } else if c == 13u8 || c == 10u8 {
+            out.push_byte(32u8)
+        } else {
+            out.push_byte(c)
+        }
+    }
+}
+
+/// Builds a `multipart/form-data` body (CRLF line endings) for tests and clients. The caller picks a
+/// `boundary` that does not occur in the data.
+pub fn encode_multipart(boundary: str, fields: Vec<Field>, files: Vec<FilePart>) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    for f in fields {
+        out.push_str("--")
+        out.push_str(boundary)
+        out.push_str("\r\nContent-Disposition: form-data; name=\"")
+        push_quoted(mut out, f.name)
+        out.push_str("\"\r\n\r\n")
+        out.push_str(f.value)
+        out.push_str("\r\n")
+    }
+    for p in files {
+        out.push_str("--")
+        out.push_str(boundary)
+        out.push_str("\r\nContent-Disposition: form-data; name=\"")
+        push_quoted(mut out, p.field)
+        out.push_str("\"; filename=\"")
+        push_quoted(mut out, p.filename)
+        out.push_str("\"\r\nContent-Type: ")
+        out.push_str(p.content_type)
+        out.push_str("\r\n\r\n")
+        out.push_bytes(p.data)
+        out.push_str("\r\n")
+    }
+    out.push_str("--")
+    out.push_str(boundary)
+    out.push_str("--\r\n")
+    out.into_vec()
+}

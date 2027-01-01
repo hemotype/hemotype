@@ -1,0 +1,135 @@
+namespace report
+
+/// One bar of a chart: bars with the same `label` sit together as a group, `series` picks the colour.
+@derive(std.Eq, std.Show)
+pub struct Bar { label: str, series: str, value: f64 }
+
+priv const SVG_WIDTH: u64 = 760
+priv const SVG_PLOT_LEFT: u64 = 70
+priv const SVG_PLOT_RIGHT: u64 = 740
+priv const SVG_PLOT_TOP: u64 = 80
+priv const SVG_PLOT_HEIGHT: u64 = 260
+priv const SVG_HEIGHT: u64 = 400
+priv const SVG_PALETTE: [str; 4] = ["#1f5fbf", "#d9822b", "#2e8b57", "#8a4fb8"]
+
+/// Escapes the four characters that matter in XML text and attribute values.
+pub fn xml_escape(s: str) -> str {
+    let a = std.text.replace(s, "&", "&amp;")
+    let b = std.text.replace(a, "<", "&lt;")
+    let c = std.text.replace(b, ">", "&gt;")
+    std.text.replace(c, "\"", "&quot;")
+}
+
+/// A number for people: a thousands comma from 100 up, one decimal below.
+pub fn format_number(v: f64) -> str {
+    if v < 100.0 {
+        let tenths = std.f64.round(v * 10.0).to_u64()
+        return "${tenths / 10}.${tenths % 10}"
+    }
+    let n = std.f64.round(v).to_u64()
+    let digits = "$n"
+    let out = ""
+    let len = digits.len()
+    for i in 0..len {
+        if i > 0 && (len - i) % 3 == 0 {
+            out.push(",")
+        }
+        out.push(digits[i..i + 1])
+    }
+    out
+}
+
+priv fn svg_series_index(series: Vec<str>, name: str) -> u64 {
+    for i in 0..series.len() {
+        if series[i] == name {
+            return i
+        }
+    }
+    0
+}
+
+priv fn svg_distinct_series(bars: Vec<Bar>) -> Vec<str> {
+    let names: Vec<str> = []
+    for b in bars {
+        if !names.contains(b.series.clone()) {
+            names.push(b.series.clone())
+        }
+    }
+    names
+}
+
+priv fn svg_group_count(bars: Vec<Bar>) -> u64 {
+    let groups: u64 = 0
+    for i in 0..bars.len() {
+        if i == 0 || bars[i].label != bars[i - 1].label {
+            groups += 1
+        }
+    }
+    groups
+}
+
+/// A standalone SVG bar chart, 760 wide with a 260 high plot; the tallest bar fills the plot.
+pub fn bar_chart(title: str, unit: str, bars: Vec<Bar>) -> str {
+    let out = ""
+    let names = svg_distinct_series(bars)
+    let heading = xml_escape(title)
+    let caption = xml_escape(unit)
+    out.push("<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 $SVG_WIDTH $SVG_HEIGHT\" width=\"$SVG_WIDTH\" height=\"$SVG_HEIGHT\" role=\"img\" aria-label=\"$heading\">\n")
+    out.push("<title>$heading</title>\n")
+    out.push("<style>text{font-family:Helvetica,Arial,sans-serif;fill:#1d2733}.t{font-size:18px;font-weight:bold}.s{font-size:12px}.v{font-size:12px;text-anchor:middle}.l{font-size:12px;text-anchor:middle}.axis{stroke:#8795a6;stroke-width:1}</style>\n")
+    out.push("<rect class=\"bg\" x=\"0\" y=\"0\" width=\"$SVG_WIDTH\" height=\"$SVG_HEIGHT\" fill=\"#ffffff\"/>\n")
+    out.push("<text class=\"t\" x=\"$SVG_PLOT_LEFT\" y=\"32\">$heading</text>\n")
+    out.push("<text class=\"s\" x=\"$SVG_PLOT_LEFT\" y=\"72\">$caption</text>\n")
+    let legend_x: u64 = SVG_PLOT_LEFT
+    for i in 0..names.len() {
+        let color = SVG_PALETTE[i % 4]
+        let name = xml_escape(names[i].clone())
+        out.push("<rect class=\"key\" x=\"$legend_x\" y=\"42\" width=\"12\" height=\"12\" fill=\"$color\"/>\n")
+        out.push("<text class=\"s\" x=\"${legend_x + 18}\" y=\"53\">$name</text>\n")
+        legend_x += 40 + names[i].len() * 7
+    }
+    let base_y = SVG_PLOT_TOP + SVG_PLOT_HEIGHT
+    out.push("<line class=\"axis\" x1=\"$SVG_PLOT_LEFT\" y1=\"$base_y\" x2=\"$SVG_PLOT_RIGHT\" y2=\"$base_y\"/>\n")
+    let top: f64 = 0.0
+    for b in bars {
+        top = std.f64.max(top, b.value)
+    }
+    let slots = bars.len() + std.num.max(svg_group_count(bars), 1u64) - 1
+    if slots == 0 {
+        out.push("</svg>\n")
+        return out
+    }
+    let slot_w = (SVG_PLOT_RIGHT - SVG_PLOT_LEFT).to_f64() / slots.to_f64()
+    let bar_w = std.f64.min(slot_w * 0.8, 90.0)
+    let slot: u64 = 0
+    let group_first_slot: u64 = 0
+    for i in 0..bars.len() {
+        let b = bars[i].clone()
+        let new_group = i == 0 || b.label != bars[i - 1].label
+        if new_group && i > 0 {
+            slot += 1
+            group_first_slot = slot
+        }
+        let height = if top > 0.0 { std.f64.round(b.value / top * SVG_PLOT_HEIGHT.to_f64()).to_u64() } else { 0 }
+        let x = SVG_PLOT_LEFT.to_f64() + slot.to_f64() * slot_w + (slot_w - bar_w) / 2.0
+        let y = base_y - height
+        let color = SVG_PALETTE[svg_series_index(names, b.series) % 4]
+        let series = xml_escape(b.series)
+        let tip = xml_escape(b.label)
+        let xr = std.f64.round(x).to_u64()
+        let wr = std.f64.round(bar_w).to_u64()
+        out.push("<rect class=\"bar\" x=\"$xr\" y=\"$y\" width=\"$wr\" height=\"$height\" fill=\"$color\"><title>$tip, $series: ${format_number(b.value)}</title></rect>\n")
+        let cx = xr + wr / 2
+        out.push("<text class=\"v\" x=\"$cx\" y=\"${y - 6}\">${format_number(b.value)}</text>\n")
+        let last = i + 1 == bars.len() || bars[i + 1].label != b.label
+        if last {
+            let first_x = SVG_PLOT_LEFT.to_f64() + group_first_slot.to_f64() * slot_w
+            let last_x = SVG_PLOT_LEFT.to_f64() + (slot + 1).to_f64() * slot_w
+            let mid = std.f64.round((first_x + last_x) / 2.0).to_u64()
+            out.push("<text class=\"l\" x=\"$mid\" y=\"${base_y + 22}\">${xml_escape(b.label)}</text>\n")
+        }
+        slot += 1
+    }
+    out.push("</svg>\n")
+    out
+}

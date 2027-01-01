@@ -1,0 +1,85 @@
+namespace hemotype
+
+@derive(config.Config)
+priv struct Demo {
+    priv port: u16 = 8080u16,
+    priv name: str,
+    priv token: std.Redacted<str>,
+}
+
+/// App-level settings service: the user layer decides where values come from.
+priv service DemoSettings {
+    fn get() -> Demo
+}
+
+priv layer DemoSettings.Fixed(move d: Demo): DemoSettings {
+    fn get() -> Demo { d.clone() }
+}
+
+test "settings load from a .env file" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("hemotype-settings")?
+        defer { t.close() ?? () }
+        let p = t.join(".env")?
+        std.sys.write_text(p, "name=shop\nport=9000\ntoken=s3cr3t\n")?
+        let d: Demo = hemotype.load_settings(p, [])?
+        assert d.name == "shop"
+        assert d.port == 9000u16
+        assert d.token.expose() == "s3cr3t"
+    }
+}
+
+test "environment overrides the .env file" {
+    provide { std.sys.Host, std.sys.Env.Overlay(std.sys.EnvPatch.new().set("name", "from-env")?) } {
+        let t = std.r#test.TempDir.with_prefix("hemotype-settings")?
+        defer { t.close() ?? () }
+        let p = t.join(".env")?
+        std.sys.write_text(p, "name=from-file\ntoken=x\n")?
+        let d: Demo = hemotype.load_settings(p, ["name"])?
+        assert d.name == "from-env"
+    }
+}
+
+test "a missing required value names the key and hides secrets" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("hemotype-settings")?
+        defer { t.close() ?? () }
+        let p = t.join(".env")?
+        std.sys.write_text(p, "token=topsecret-value\nport=oops\n")?
+        let r: Result<Demo, config.Error> = try hemotype.load_settings(p, [])
+        let e = r.err() ?? config.Error.new()
+        let text = hemotype.settings_error_text(e)
+        assert e.issues.len() == 2
+        assert text.contains("name")
+        assert text.contains("port")
+        assert !text.contains("topsecret-value")
+    }
+}
+
+priv layer DemoSettings.Loaded(path: str): DemoSettings needs { std.sys.Fs, std.sys.Env } fails { config.Error } {
+    let cached: Demo = hemotype.load_settings(path, [])?
+    fn get() -> Demo { cached.clone() }
+}
+
+test "a loading layer reads once and serves the cached struct" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("hemotype-settings")?
+        defer { t.close() ?? () }
+        let p = t.join(".env")?
+        std.sys.write_text(p, "name=cached\ntoken=x\n")?
+        provide { DemoSettings.Loaded(p) } {
+            let a = DemoSettings.get()
+            std.sys.write_text(p, "name=changed\ntoken=x\n")?
+            let b = DemoSettings.get()
+            assert a.name == "cached"
+            assert b.name == "cached"
+        }
+    }
+}
+
+test "a fixed layer serves test values" {
+    let d: Demo = Demo { port: 1u16, name: "t", token: std.Redacted.new("k") }
+    provide { DemoSettings.Fixed(move d) } {
+        assert DemoSettings.get().name == "t"
+    }
+}

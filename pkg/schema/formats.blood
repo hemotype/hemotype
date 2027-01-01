@@ -1,0 +1,302 @@
+namespace hemotype.schema
+
+priv fn is_digit(b: u8) -> bool { b >= 48u8 && b <= 57u8 }
+
+priv fn is_hex(b: u8) -> bool {
+    is_digit(b) || (b >= 97u8 && b <= 102u8) || (b >= 65u8 && b <= 70u8)
+}
+
+priv fn is_alpha(b: u8) -> bool {
+    (b >= 97u8 && b <= 122u8) || (b >= 65u8 && b <= 90u8)
+}
+
+priv fn digits_at(s: str, from: u64, count: u64) -> bool {
+    if from + count > s.len() {
+        return false
+    }
+    for i in 0..count {
+        if !is_digit(std.text.byte(s, from + i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn num_at(s: str, from: u64, count: u64) -> u64 {
+    let n = 0u64
+    for i in 0..count {
+        n = n * 10 + (std.text.byte(s, from + i) - 48u8).to_u64()
+    }
+    n
+}
+
+priv fn has_space(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = std.text.byte(s, i)
+        if b == 32u8 || b == 9u8 || b == 10u8 || b == 13u8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn byte_count(s: str, want: u8) -> u64 {
+    let n = 0u64
+    for i in 0..s.len() {
+        if std.text.byte(s, i) == want {
+            n = n + 1
+        }
+    }
+    n
+}
+
+priv fn check_email(v: str) -> bool {
+    if byte_count(v, 64u8) != 1 || has_space(v) {
+        return false
+    }
+    let at = std.text.find(v, "@") ?? 0
+    if at == 0 {
+        return false
+    }
+    let domain = v[at + 1..v.len()]
+    let dot = std.text.find(domain, ".") ?? domain.len()
+    if dot == 0 || dot >= domain.len() {
+        return false
+    }
+    std.text.byte(domain, domain.len() - 1) != 46u8
+}
+
+priv fn check_uuid(v: str) -> bool {
+    if v.len() != 36 {
+        return false
+    }
+    for i in 0..36 {
+        let b = std.text.byte(v, i)
+        if i == 8 || i == 13 || i == 18 || i == 23 {
+            if b != 45u8 {
+                return false
+            }
+        } else if !is_hex(b) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn check_uri(v: str) -> bool {
+    if has_space(v) || v.len() == 0 || !is_alpha(std.text.byte(v, 0)) {
+        return false
+    }
+    for i in 1..v.len() {
+        let b = std.text.byte(v, i)
+        if b == 58u8 {
+            return i + 1 < v.len()
+        }
+        if !(is_alpha(b) || is_digit(b) || b == 43u8 || b == 45u8 || b == 46u8) {
+            return false
+        }
+    }
+    false
+}
+
+priv fn is_leap(y: u64) -> bool {
+    (y % 4 == 0 && y % 100 != 0) || y % 400 == 0
+}
+
+priv fn days_in(y: u64, m: u64) -> u64 {
+    if m == 2 {
+        if is_leap(y) { 29 } else { 28 }
+    } else if m == 4 || m == 6 || m == 9 || m == 11 {
+        30
+    } else {
+        31
+    }
+}
+
+priv fn check_date(v: str) -> bool {
+    if v.len() != 10 || !digits_at(v, 0, 4) || !digits_at(v, 5, 2) || !digits_at(v, 8, 2) {
+        return false
+    }
+    if std.text.byte(v, 4) != 45u8 || std.text.byte(v, 7) != 45u8 {
+        return false
+    }
+    let y = num_at(v, 0, 4)
+    let m = num_at(v, 5, 2)
+    let d = num_at(v, 8, 2)
+    m >= 1 && m <= 12 && d >= 1 && d <= days_in(y, m)
+}
+
+/// Checks `hh:mm:ss[.frac][Z|+hh:mm]`; `offset_required` makes the zone mandatory (date-time).
+priv fn check_time_part(v: str, offset_required: bool) -> bool {
+    if !digits_at(v, 0, 2) || !digits_at(v, 3, 2) || !digits_at(v, 6, 2) {
+        return false
+    }
+    if v.len() < 8 || std.text.byte(v, 2) != 58u8 || std.text.byte(v, 5) != 58u8 {
+        return false
+    }
+    if num_at(v, 0, 2) > 23 || num_at(v, 3, 2) > 59 || num_at(v, 6, 2) > 60 {
+        return false
+    }
+    let i = 8u64
+    if i < v.len() && std.text.byte(v, i) == 46u8 {
+        let start = i + 1
+        i = start
+        while i < v.len() && is_digit(std.text.byte(v, i)) {
+            i = i + 1
+        }
+        if i == start {
+            return false
+        }
+    }
+    if i == v.len() {
+        return !offset_required
+    }
+    let z = std.text.byte(v, i)
+    if (z == 90u8 || z == 122u8) && i + 1 == v.len() {
+        return true
+    }
+    if (z == 43u8 || z == 45u8) && v.len() == i + 6 && digits_at(v, i + 1, 2) && digits_at(v, i + 4, 2) && std.text.byte(v, i + 3) == 58u8 {
+        return num_at(v, i + 1, 2) <= 23 && num_at(v, i + 4, 2) <= 59
+    }
+    false
+}
+
+priv fn check_date_time(v: str) -> bool {
+    if v.len() < 20 {
+        return false
+    }
+    let sep = std.text.byte(v, 10)
+    if sep != 84u8 && sep != 116u8 {
+        return false
+    }
+    check_date(v[0..10]) && check_time_part(v[11..v.len()], true)
+}
+
+/// ISO 8601 duration: `P[nY][nM][nW][nD][T[nH][nM][nS]]` with at least one component.
+priv fn check_duration(v: str) -> bool {
+    if v.len() < 2 || std.text.byte(v, 0) != 80u8 {
+        return false
+    }
+    let i = 1u64
+    let in_time = false
+    let comps = 0u64
+    let time_comps = 0u64
+    while i < v.len() {
+        let b = std.text.byte(v, i)
+        if b == 84u8 {
+            if in_time {
+                return false
+            }
+            in_time = true
+            i = i + 1
+            continue
+        }
+        let start = i
+        while i < v.len() && is_digit(std.text.byte(v, i)) {
+            i = i + 1
+        }
+        if i == start || i >= v.len() {
+            return false
+        }
+        let u = std.text.byte(v, i)
+        let ok = if in_time { u == 72u8 || u == 77u8 || u == 83u8 } else { u == 89u8 || u == 77u8 || u == 87u8 || u == 68u8 }
+        if !ok {
+            return false
+        }
+        comps = comps + 1
+        if in_time {
+            time_comps = time_comps + 1
+        }
+        i = i + 1
+    }
+    comps > 0 && (!in_time || time_comps > 0)
+}
+
+priv fn check_ipv4(v: str) -> bool {
+    let parts = 0u64
+    let i = 0u64
+    while i <= v.len() {
+        let start = i
+        while i < v.len() && is_digit(std.text.byte(v, i)) {
+            i = i + 1
+        }
+        let n = i - start
+        if n == 0 || n > 3 || (n > 1 && std.text.byte(v, start) == 48u8) || num_at(v, start, n) > 255 {
+            return false
+        }
+        parts = parts + 1
+        if i == v.len() {
+            return parts == 4
+        }
+        if std.text.byte(v, i) != 46u8 {
+            return false
+        }
+        i = i + 1
+    }
+    false
+}
+
+priv fn is_b64(b: u8) -> bool {
+    is_alpha(b) || is_digit(b) || b == 43u8 || b == 47u8
+}
+
+priv fn check_byte(v: str) -> bool {
+    if v.len() % 4 != 0 {
+        return false
+    }
+    let n = v.len()
+    let pad = 0u64
+    if n > 0 && std.text.byte(v, n - 1) == 61u8 {
+        pad = 1
+        if n > 1 && std.text.byte(v, n - 2) == 61u8 {
+            pad = 2
+        }
+    }
+    for i in 0..n - pad {
+        if !is_b64(std.text.byte(v, i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn check_decimal(v: str) -> bool {
+    let i = 0u64
+    if v.len() > 0 && std.text.byte(v, 0) == 45u8 {
+        i = 1
+    }
+    let start = i
+    while i < v.len() && is_digit(std.text.byte(v, i)) {
+        i = i + 1
+    }
+    if i == start {
+        return false
+    }
+    if i == v.len() {
+        return true
+    }
+    if std.text.byte(v, i) != 46u8 {
+        return false
+    }
+    i = i + 1
+    let frac = i
+    while i < v.len() && is_digit(std.text.byte(v, i)) {
+        i = i + 1
+    }
+    i > frac && i == v.len()
+}
+
+/// Whether `value` is valid for the named `format`. Unknown formats accept every value.
+pub fn check_format(format: str, value: str) -> bool {
+    if format == "email" { check_email(value) }
+    else if format == "uuid" { check_uuid(value) }
+    else if format == "uri" || format == "url" { check_uri(value) }
+    else if format == "date" { check_date(value) }
+    else if format == "date-time" { check_date_time(value) }
+    else if format == "time" { check_time_part(value, false) }
+    else if format == "duration" { check_duration(value) }
+    else if format == "ipv4" { check_ipv4(value) }
+    else if format == "byte" { check_byte(value) }
+    else if format == "decimal" { check_decimal(value) }
+    else { true }
+}

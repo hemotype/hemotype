@@ -1,0 +1,334 @@
+namespace hemotype
+
+/// One WebSocket endpoint: a route pattern (`/rooms/{room}`), the subprotocols it can speak in
+/// order of preference, a message cap, an idle limit (`idle_ms`: no frame for that long gets a ping, then
+/// close `1001`; 0 = never), and `allowed_origins`: the `Origin` values a browser may connect from
+/// (empty = same host only; `"*"` = any). A request without `Origin` (not a browser) is always allowed.
+pub struct WsRoute {
+    pub path: str,
+    pub subprotocols: Vec<str> = [],
+    pub max_message: u64 = 1_048_576,
+    pub idle_ms: u64 = 60_000,
+    pub allowed_origins: Vec<str> = [],
+}
+
+/// What a WebSocket handler may look at: the matched pattern, path parameters (in pattern order),
+/// the raw query string and the request headers `Authorization`, `Cookie`, `Origin`,
+/// `X-API-Key`, `Sec-WebSocket-Protocol` and `X-Token`.
+pub struct WsRequest {
+    pub route: u32,
+    pub pattern: str,
+    pub params: Vec<str>,
+    pub query: str,
+    pub headers: Vec<(str, str)>,
+}
+
+/// Path parameter `i` (0-based, pattern order).
+pub fn WsRequest.param(r: WsRequest, i: u64) -> Option<str> {
+    if i < r.params.len() { Option.Some(r.params[i].clone()) } else { Option.None }
+}
+
+/// First value of query parameter `name` (percent-decoded).
+pub fn WsRequest.query_param(r: WsRequest, name: str) -> Option<str> {
+    let v: Option<str> = try { Option.Some(std.url.query_param(r.query, name)?) } catch {
+        std.NotFound { .. } | std.Malformed { .. } => Option.None,
+    }
+    v
+}
+
+/// Header value by case-insensitive name (only the captured headers listed on [[WsRequest]]).
+pub fn WsRequest.header(r: WsRequest, name: str) -> Option<str> {
+    let want = std.text.ascii_lower_str(name)
+    for h in r.headers {
+        if std.text.ascii_lower_str(h.0) == want { return Option.Some(h.1.clone()) }
+    }
+    Option.None
+}
+
+/// Value of cookie `name` from the `Cookie` header.
+pub fn WsRequest.cookie(r: WsRequest, name: str) -> Option<str> {
+    let raw = r.header("Cookie") ?? return Option.None
+    for part in raw.split(";") {
+        let p = part.trim()
+        let eq = std.bytes.find_byte(p, 0, p.len(), 61u8)
+        if eq < p.len() && p[0..eq] == name { return Option.Some(p[eq + 1..p.len()].clone()) }
+    }
+    Option.None
+}
+
+/// Token from `Authorization: Bearer ..`.
+pub fn WsRequest.bearer(r: WsRequest) -> Option<str> {
+    let a = r.header("Authorization") ?? return Option.None
+    if a.len() > 7 && (a.starts_with("Bearer ") || a.starts_with("bearer ")) { let t = a[7..a.len()].clone()
+        Option.Some(t.trim()) } else { Option.None }
+}
+
+/// Decision taken before the upgrade. `Reject` answers a plain HTTP problem response and the
+/// connection is never upgraded (use 401 or 403).
+pub enum WsGate {
+    Accept,
+    Reject { status: u16, detail: str },
+}
+
+/// The application side of WebSocket serving. Write one layer (it may `needs` other services, e.g.
+/// an auth service). `authorize` runs BEFORE the `101` answer: a bad token gets HTTP 403, no
+/// socket is upgraded and no handler runs; this is the default because it costs nothing and
+/// shows up in access logs. Browsers cannot read that status, so apps that want the client to see
+/// a reason may accept and raise `WsClose { code: 1008 }` from `serve` instead.
+pub shareable service WsApp {
+    fn routes() -> Vec<WsRoute>
+    fn authorize(req: WsRequest) -> WsGate
+    fn serve(req: WsRequest, mut ws: WebSocket) fails { WsClose }
+}
+
+/// Runs `serve` for one upgraded connection and closes it: `WsClose` becomes a close frame with its
+/// code and reason, a normal return closes with `1000`.
+pub fn ws_session(req: WsRequest, mut ws: WebSocket) needs { WsApp, std.sys.Net, std.sys.Clock } {
+    try {
+        WsApp.serve(req, mut ws)?
+        ws.close(1000, "")
+    } catch {
+        WsClose { code, reason } => ws.close(code, reason),
+    }
+}
+
+priv fn ws_pattern_params(req: http.Request, pattern: str) -> Vec<str> {
+    let n = 0u64
+    for i in 0..pattern.len() { if pattern.byte(i) == 123u8 { n += 1 } }
+    let out: Vec<str> = []
+    for i in 0..n { out.push(req.param(i) ?? "") }
+    out
+}
+
+priv fn ws_pick_protocol(offered: str, supported: Vec<str>) -> str {
+    for want in supported {
+        for o in offered.split(",") {
+            if o.trim() == want { return want.clone() }
+        }
+    }
+    ""
+}
+
+priv fn ws_request_of(req: http.Request, route: u32, pattern: str) -> WsRequest {
+    let hs: Vec<(str, str)> = []
+    for name in ["Authorization", "Cookie", "Origin", "X-API-Key", "Sec-WebSocket-Protocol", "X-Token"] {
+        if req.header(name) is .Some(v) { hs.push((name.clone(), v.clone())) }
+    }
+    let q = std.bytes.to_str(req.query()) ?? ""
+    WsRequest { route, pattern: pattern.clone(), params: ws_pattern_params(req, pattern), query: q, headers: hs }
+}
+
+/// Connections that got a `101` and wait for the reactor to hand over the socket.
+pub struct WsPending {
+    pub conns: Vec<(u64, WsRequest, str, u64, u64)>,
+    pub active: u64,
+    pub max_sessions: u64,
+    pub born: Vec<(u64, u64)>,
+    pub ttl_ms: u64,
+}
+
+/// How long a handshake may wait for its socket to be handed over before its slot is reclaimed (a client that
+/// reset before the `101` was flushed never reaches `on_upgrade` nor `on_close`).
+pub const WS_PENDING_TTL_MS: u64 = 10_000
+
+/// Default cap on open WebSocket sessions (pending plus running) of one [[WsServer]].
+pub const WS_DEFAULT_MAX_SESSIONS: u64 = 1024
+
+/// Fresh shared pending table for [[WsServer]] (release it with `std.sync.Shared.release_mutex`);
+/// at most [[WS_DEFAULT_MAX_SESSIONS]] sessions are open at once.
+pub fn ws_pending() -> std.sync.Shared<std.sync.Mutex<WsPending>> {
+    ws_pending_max(WS_DEFAULT_MAX_SESSIONS)
+}
+
+/// Like [[ws_pending]] with an explicit cap: a handshake that would exceed `max_sessions` open
+/// sessions is answered `503` before any upgrade.
+pub fn ws_pending_max(max_sessions: u64) -> std.sync.Shared<std.sync.Mutex<WsPending>> {
+    std.sync.Shared.new_mutex(WsPending { conns: [], active: 0u64, max_sessions, born: [], ttl_ms: WS_PENDING_TTL_MS })
+}
+
+/// Drops the handshakes that are older than the pending TTL, then says whether the session cap is reached.
+priv fn ws_pending_busy(pending: std.sync.Shared<std.sync.Mutex<WsPending>>, now_ms: u64) -> bool {
+    std.sync.Shared.with_mutex(pending, |mut p: WsPending| -> bool {
+        let ttl = p.ttl_ms
+        let stale: Vec<u64> = []
+        for b in p.born {
+            if now_ms > b.1 && now_ms - b.1 > ttl { stale.push(b.0) }
+        }
+        if stale.len() > 0 {
+            p.conns.retain(|c: (u64, WsRequest, str, u64, u64)| -> bool { !stale.contains(c.0) })
+            p.born.retain(|b: (u64, u64)| -> bool { !stale.contains(b.0) })
+        }
+        p.conns.len() + p.active >= p.max_sessions
+    })
+}
+
+priv fn ws_pending_push(pending: std.sync.Shared<std.sync.Mutex<WsPending>>, move item: (u64, WsRequest, str, u64, u64), now_ms: u64) {
+    let key = item.0
+    std.sync.Shared.with_mutex(pending, |mut p: WsPending| {
+        p.born.push((key, now_ms))
+        p.conns.push(move item)
+    })
+}
+
+/// Forgets a handshake whose connection closed before the socket was handed over. The reactor advances the
+/// generation of a slot before it reports the close, so entries are matched by the slot (the low 32 bits of the
+/// connection key): a closed slot cannot belong to a live handshake.
+priv fn ws_purge_pending(pending: std.sync.Shared<std.sync.Mutex<WsPending>>, conn: u64) {
+    let slot = conn & 0xffff_ffffu64
+    std.sync.Shared.with_mutex(pending, |mut p: WsPending| {
+        p.conns.retain(|c: (u64, WsRequest, str, u64, u64)| -> bool { (c.0 & 0xffff_ffffu64) != slot })
+    })
+}
+
+/// Host part of an `Origin` value (`https://Example.com:8443` -> `example.com:8443`), lower-cased.
+priv fn ws_origin_authority(origin: str) -> str {
+    let at = std.text.find(origin, "://") ?? origin.len()
+    let rest = if at < origin.len() { origin[at + 3..origin.len()].clone() } else { origin.clone() }
+    std.text.ascii_lower_str(rest)
+}
+
+priv fn ws_origin_allowed(route: WsRoute, origin: str, host: str) -> bool {
+    if origin == "" { return true }
+    if route.allowed_origins.len() == 0 {
+        return host != "" && ws_origin_authority(origin) == std.text.ascii_lower_str(host)
+    }
+    let want = std.text.ascii_lower_str(origin)
+    for o in route.allowed_origins {
+        if o == "*" || std.text.ascii_lower_str(o) == want { return true }
+    }
+    false
+}
+
+/// `http.StreamApp` that routes upgrades to [[WsApp]]: validates the handshake (426 without
+/// version 13, 400 without a valid key), runs `authorize`, negotiates the subprotocol, answers
+/// `101` and remembers the connection in `pending` until `on_upgrade_detach` takes the socket.
+layer WsServer(pending: std.sync.Shared<std.sync.Mutex<WsPending>>): http.StreamApp needs { WsApp, std.sys.Net, std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        let rs = WsApp.routes()
+        for i in 0..rs.len() {
+            b.add_stream(.Get, rs[i].path, i.to_u32())?
+        }
+    }
+
+    fn check_head(req: http.Request) -> http.HeadVerdict {
+        http.HeadVerdict.for_head(req.head)
+    }
+
+    fn handle(id: http.ConnId, mut req: http.Request, date: [u8], close: bool, mut tx: std.bytes.Bytes) -> http.StreamAction {
+        let rid = req.route_id()
+        let rs = WsApp.routes()
+        let pattern: str = match req.route_pattern() { .Some(p) => p.to_owned(), .None => "" }
+        if rid.to_u64() >= rs.len() {
+            http.write_response(mut tx, http.unmatched_response(req) ?? http.Response.status(404u16), date, close, .Full)
+            return http.StreamAction.Respond
+        }
+        let route = rs[rid.to_u64()].clone()
+        if (req.header("Sec-WebSocket-Version") ?? "") != "13" {
+            let r = http.problem(426u16, "WebSocket version 13 required").with_header("Sec-WebSocket-Version", "13")
+            http.write_response(mut tx, r, date, true, .Full)
+            return http.StreamAction.Respond
+        }
+        let key = req.header("Sec-WebSocket-Key") ?? ""
+        if http.websocket_accept_key(key) == "" {
+            http.write_response(mut tx, http.problem(400u16, "bad Sec-WebSocket-Key"), date, true, .Full)
+            return http.StreamAction.Respond
+        }
+        if !ws_origin_allowed(route, req.header("Origin") ?? "", req.header("Host") ?? "") {
+            http.write_response(mut tx, http.problem(403u16, "origin not allowed"), date, true, .Full)
+            return http.StreamAction.Respond
+        }
+        let busy = ws_pending_busy(pending, ws_now_ms())
+        if busy {
+            http.write_response(mut tx, http.problem(503u16, "too many WebSocket sessions"), date, true, .Full)
+            return http.StreamAction.Respond
+        }
+        let wr = ws_request_of(req, rid, pattern)
+        match WsApp.authorize(wr) {
+            WsGate.Reject { status, detail } => {
+                http.write_response(mut tx, http.problem(status, detail), date, true, .Full)
+                return http.StreamAction.Respond
+            },
+            WsGate.Accept => (),
+        }
+        let proto = ws_pick_protocol(req.header("Sec-WebSocket-Protocol") ?? "", route.subprotocols)
+        let extra = if proto.len() > 0 { "Sec-WebSocket-Protocol: $proto\r\n" } else { "" }
+        if !http.write_websocket_upgrade(mut tx, key, extra, date) {
+            http.write_response(mut tx, http.problem(400u16, "upgrade refused"), date, true, .Full)
+            return http.StreamAction.Respond
+        }
+        let item = (id.raw(), wr, proto, route.max_message, route.idle_ms)
+        ws_pending_push(pending, move item, ws_now_ms())
+        http.StreamAction.UpgradeDetach
+    }
+
+    fn on_stream_close(id: http.ConnId, _reason: http.StreamCloseReason) {
+        ws_purge_pending(pending, id.raw())
+    }
+
+    fn on_upgrade_detach(move detached: http.DetachedConn) {
+        ws_take_detached(pending, move detached)
+    }
+}
+
+priv fn ws_run_socket(item: (u64, WsRequest, str, u64, u64), move fd: std.os.Fd, buffered: std.bytes.Bytes) needs { WsApp, std.sys.Net, std.sys.Clock } {
+    let ready: bool = try { std.sys.Net.set_nonblocking(fd, true)?
+        true } catch { std.sys.IoError { .. } => false }
+    if !ready {
+        std.sys.Net.close_quiet(move fd)
+        return
+    }
+    let ws = WebSocket.socket(item.3, item.2, move fd, buffered.view_of()).with_idle_ms(item.4)
+    ws_session(item.1, mut ws)
+    // after our close frame, let the peer finish the handshake (bounded) before dropping the socket
+    ws_drain(mut ws, 1000u64)
+    let _ = ws.finish()
+}
+
+priv fn ws_take_detached(pending: std.sync.Shared<std.sync.Mutex<WsPending>>, move detached: http.DetachedConn) needs { WsApp, std.sys.Net, std.sys.Clock } {
+    let key = detached.id().raw()
+    let (fd, buffered) = http.DetachedConn.into_fd(move detached)
+    let found: Option<(u64, WsRequest, str, u64, u64)> = std.sync.Shared.with_mutex(pending, |mut p: WsPending| -> Option<(u64, WsRequest, str, u64, u64)> {
+        for i in 0..p.conns.len() {
+            if p.conns[i].0 == key {
+                let item = p.conns[i].clone()
+                p.conns.retain(|c: (u64, WsRequest, str, u64, u64)| -> bool { c.0 != key })
+                p.active += 1
+                return Option.Some(item)
+            }
+        }
+        Option.None
+    })
+    match move found {
+        .Some(item) => {
+            ws_run_socket(item, move fd, buffered)
+            std.sync.Shared.with_mutex(pending, |mut p: WsPending| { p.active -= 1 })
+        },
+        .None => std.sys.Net.close_quiet(move fd),
+    }
+}
+
+/// Serves the provided `http.StreamApp` (normally [[WsServer]]) on a caller-owned `listener`
+/// until `on_tick` answers `.Stop` (called about every 50 ms). One reactor turn runs the whole
+/// session of an upgraded connection to its end (the handler loop blocks that reactor), so one
+/// WebSocket is active at a time per call; run more `ws_serve_on` tasks on `listen_reuseport`
+/// listeners for more. `http.serve` cannot be used: it serves `http.App`, which never upgrades.
+pub fn ws_serve_on(listener: std.os.Fd, on_tick: |u64| -> http.TickAction) needs { http.StreamApp, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, http.RouteConflict } {
+    let router = http.compile_stream_app()?
+    std.sys.Net.set_nonblocking(listener, true)?
+    let lraw = listener.borrow().raw_fd()
+    let r = http.Reactor.open(http.Config {}, lraw, 1024u64)?
+    let t = http.SocketTransport { listener: lraw }
+    defer r.close_sockets(t)
+    let date = http.DateCache.new()
+    while !r.is_drained() && !std.tasks.scope_cancelled() {
+        r.wait_until(std.sys.Clock.now() / 1_000_000, Option.Some(50u64))?
+        let cur = date.now()
+        r.dispatch_stream_service_sockets(t, router, cur)?
+        if !r.is_draining() {
+            match on_tick(cur.ms) {
+                .Stop => r.begin_drain_sockets(t, cur.ms, 100u64),
+                .Continue => (),
+            }
+        }
+    }
+}

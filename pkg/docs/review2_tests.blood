@@ -1,0 +1,47 @@
+namespace hemotype.docs
+
+test "try_request rejects control bytes in the token" {
+    let f: Vec<(str, str)> = [("operation", "getNote"), ("p.path.id", "1")]
+    for bad in ["a\r\nX-Evil: 1", "a\nb", "a\u{0}b", "a\u{7f}b", "a\u{1}b"] {
+        let e = try { let _ = try_request(fixture(), f, bad)?; false } catch { TryError { .. } => true }
+        assert e
+    }
+}
+
+priv fn r2_with_cookie() -> hemotype.schema.OpenApi {
+    let doc = fixture()
+    for op in mut doc.operations {
+        if op.operation_id == "getNote" {
+            op.parameters.push(hemotype.schema.Parameter.new("sid", .Cookie, hemotype.schema.Schema.string()))
+        }
+    }
+    doc
+}
+
+test "try_request rejects control bytes in header values and cookie values" {
+    let h: Vec<(str, str)> = [("operation", "getNote"), ("p.path.id", "1"), ("p.header.X-Trace", "a\r\nb")]
+    let eh = try { let _ = try_request(fixture(), h, "")?; false } catch { TryError { .. } => true }
+    assert eh
+    let c: Vec<(str, str)> = [("operation", "getNote"), ("p.path.id", "1"), ("p.cookie.sid", "a\nb")]
+    let ec = try { let _ = try_request(r2_with_cookie(), c, "")?; false } catch { TryError { .. } => true }
+    assert ec
+    let semi: Vec<(str, str)> = [("operation", "getNote"), ("p.path.id", "1"), ("p.cookie.sid", "a; admin=1")]
+    let es = try { let _ = try_request(r2_with_cookie(), semi, "")?; false } catch { TryError { .. } => true }
+    assert es
+    let tab: Vec<(str, str)> = [("operation", "getNote"), ("p.path.id", "1"), ("p.header.X-Trace", "a\tb")]
+    let ok = try_request(fixture(), tab, "")?
+    assert ok.headers.contains("X-Trace: a\tb")
+}
+
+test "try_request rejects dot path parameters" {
+    for v in [".", ".."] {
+        let f: Vec<(str, str)> = [("operation", "getNote"), ("p.path.id", v.clone())]
+        let e = try { let _ = try_request(fixture(), f, "")?; false } catch { TryError { .. } => true }
+        assert e
+    }
+}
+
+test "PUT is destructive in the MCP annotations" {
+    assert mcp_annotations("put").contains("\"destructiveHint\":true")
+    assert mcp_annotations("get").contains("\"destructiveHint\":false")
+}

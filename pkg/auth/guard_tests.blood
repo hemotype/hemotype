@@ -1,0 +1,260 @@
+namespace hemotype.auth.tests
+
+priv const JWT_SECRET: str = "0123456789abcdef0123456789abcdef"
+
+priv fn req(headers: str, query: str) -> hemotype.auth.RequestView {
+    hemotype.auth.RequestView { method: "GET", path: "/x", headers: headers.clone(), query: query.clone() }
+}
+
+priv fn op(scopes: Vec<str>) -> hemotype.auth.OpAuth {
+    hemotype.auth.OpAuth { public: false, scopes: scopes.clone() }
+}
+
+priv fn public_op() -> hemotype.auth.OpAuth {
+    hemotype.auth.OpAuth { public: true, scopes: [] }
+}
+
+priv fn status(d: hemotype.auth.Decision) -> u16 {
+    match d {
+        .Allow(_) => 0,
+        .Deny(x) => x.status,
+    }
+}
+
+priv fn challenge(d: hemotype.auth.Decision) -> str {
+    match d {
+        .Allow(_) => "allowed",
+        .Deny(x) => x.www_authenticate.clone(),
+    }
+}
+
+priv fn principal(d: hemotype.auth.Decision) -> hemotype.auth.Principal {
+    match d {
+        .Allow(p) => p.clone(),
+        .Deny(_) => hemotype.auth.Principal { subject: "DENIED", scheme: "", scopes: [], claims_json: "" },
+    }
+}
+
+priv fn jwt_token(scope: str, exp: u64) -> str needs { crypto.Crypto } {
+    let c = hemotype.auth.Claims { sub: "ada", iss: "hemotype", exp, scope: scope.clone(), ..hemotype.auth.Claims.new() }
+    hemotype.auth.sign_hs256(c, JWT_SECRET) ?? ""
+}
+
+priv fn bearer_cfg() -> hemotype.auth.AuthConfig {
+    hemotype.auth.AuthConfig.new().bearer_jwt("jwt", JWT_SECRET, "hemotype")
+}
+
+priv fn keys() -> Vec<hemotype.auth.ApiKey> {
+    [hemotype.auth.ApiKey { key: "k-123", subject: "svc", scopes: ["read"] }]
+}
+
+test "public op allows anonymous and authenticated callers" {
+    provide { crypto.Unaudited } {
+        let cfg = bearer_cfg()
+        let r0 = req("", "")
+        assert hemotype.auth.decide(cfg, public_op(), r0, 100) == .Allow(hemotype.auth.Principal.anonymous())
+        let tok = jwt_token("read", 500)
+        let r1 = req("Authorization: Bearer ${tok}\r\n", "")
+        assert principal(hemotype.auth.decide(cfg, public_op(), r1, 100)).subject == "ada"
+        let bad = req("Authorization: Bearer nope\r\n", "")
+        assert hemotype.auth.decide(cfg, public_op(), bad, 100) == .Allow(hemotype.auth.Principal.anonymous())
+    }
+}
+
+test "no credentials answers 401 with the first scheme challenge" {
+    provide { crypto.Unaudited } {
+        let r0 = req("Host: x\r\n", "")
+        let d = hemotype.auth.decide(bearer_cfg(), op([]), r0, 100)
+        assert status(d) == 401
+        assert challenge(d) == "Bearer realm=\"api\""
+        let basic_first = hemotype.auth.AuthConfig.new().basic("b", "My Realm", []).bearer_jwt("jwt", JWT_SECRET, "")
+        assert challenge(hemotype.auth.decide(basic_first, op([]), r0, 100)) == "Basic realm=\"My Realm\""
+        let key_first = hemotype.auth.AuthConfig.new().api_key("k", .Header, "X-Api-Key", keys())
+        assert challenge(hemotype.auth.decide(key_first, op([]), r0, 100)) == "APIKey realm=\"api\""
+        let empty = hemotype.auth.AuthConfig.new()
+        assert status(hemotype.auth.decide(empty, op([]), r0, 100)) == 401
+        match hemotype.auth.decide(bearer_cfg(), op([]), r0, 100) {
+            .Deny(x) => assert x.problem_json == "{\"type\":\"about:blank\",\"title\":\"Unauthorized\",\"status\":401,\"detail\":\"authentication required\"}",
+            .Allow(_) => assert false,
+        }
+    }
+}
+
+test "bad, expired and wrong issuer tokens answer 401 invalid_token" {
+    provide { crypto.Unaudited } {
+        let cfg = bearer_cfg()
+        let d1 = hemotype.auth.decide(cfg, op([]), req("Authorization: Bearer garbage\r\n", ""), 100)
+        assert status(d1) == 401
+        assert challenge(d1) == "Bearer error=\"invalid_token\""
+        let old = jwt_token("", 50)
+        assert status(hemotype.auth.decide(cfg, op([]), req("Authorization: Bearer ${old}\r\n", ""), 100)) == 401
+        let other_issuer = hemotype.auth.AuthConfig.new().bearer_jwt("jwt", JWT_SECRET, "someone-else")
+        let tok = jwt_token("", 500)
+        assert status(hemotype.auth.decide(other_issuer, op([]), req("Authorization: Bearer ${tok}\r\n", ""), 100)) == 401
+    }
+}
+
+test "valid token allows and exposes principal" {
+    provide { crypto.Unaudited } {
+        let tok = jwt_token("read write", 500)
+        let d = hemotype.auth.decide(bearer_cfg(), op(["read"]), req("authorization: bearer ${tok}\r\n", ""), 100)
+        let p = principal(d)
+        assert p.subject == "ada"
+        assert p.scheme == "jwt"
+        assert p.scopes == ["read", "write"]
+        assert std.text.contains(p.claims_json, "\"sub\":\"ada\"")
+    }
+}
+
+test "missing scope answers 403" {
+    provide { crypto.Unaudited } {
+        let tok = jwt_token("read", 500)
+        let d = hemotype.auth.decide(bearer_cfg(), op(["read", "admin"]), req("Authorization: Bearer ${tok}\r\n", ""), 100)
+        assert status(d) == 403
+        assert challenge(d) == "Bearer error=\"insufficient_scope\", scope=\"read admin\""
+        match d {
+            .Deny(x) => assert x.problem_json == "{\"type\":\"about:blank\",\"title\":\"Forbidden\",\"status\":403,\"detail\":\"missing required scope: admin\"}",
+            .Allow(_) => assert false,
+        }
+    }
+}
+
+test "basic auth: prompt, good, wrong password, unknown user" {
+    provide { crypto.Unaudited, std.sys.Random.Live } {
+        let phc = hemotype.auth.hash_password("s3cret", 2)?
+        let cfg = hemotype.auth.AuthConfig.new().basic("basic", "area", [
+            hemotype.auth.BasicUser { user: "ada", phc_hash: phc, scopes: ["read"] },
+        ])
+        assert challenge(hemotype.auth.decide(cfg, op([]), req("", ""), 1)) == "Basic realm=\"area\""
+        // base64("ada:s3cret") = YWRhOnMzY3JldA==
+        let good = hemotype.auth.decide(cfg, op(["read"]), req("Authorization: Basic YWRhOnMzY3JldA==\r\n", ""), 1)
+        assert principal(good).subject == "ada"
+        assert principal(good).scheme == "basic"
+        // base64("ada:wrong") = YWRhOndyb25n
+        let wrong = hemotype.auth.decide(cfg, op([]), req("Authorization: Basic YWRhOndyb25n\r\n", ""), 1)
+        assert status(wrong) == 401
+        assert challenge(wrong) == "Basic realm=\"area\""
+        // base64("bob:s3cret") = Ym9iOnMzY3JldA==
+        assert status(hemotype.auth.decide(cfg, op([]), req("Authorization: Basic Ym9iOnMzY3JldA==\r\n", ""), 1)) == 401
+        let noscope = hemotype.auth.decide(cfg, op(["admin"]), req("Authorization: Basic YWRhOnMzY3JldA==\r\n", ""), 1)
+        assert status(noscope) == 403
+        assert challenge(noscope) == ""
+    }
+}
+
+test "api key in header, query and cookie" {
+    provide { crypto.Unaudited } {
+        let h = hemotype.auth.AuthConfig.new().api_key("k", .Header, "X-Api-Key", keys())
+        let d = hemotype.auth.decide(h, op(["read"]), req("x-api-key: k-123\r\n", ""), 1)
+        assert principal(d).subject == "svc"
+        assert principal(d).scheme == "k"
+        assert status(hemotype.auth.decide(h, op([]), req("X-Api-Key: nope\r\n", ""), 1)) == 401
+        assert status(hemotype.auth.decide(h, op(["write"]), req("X-Api-Key: k-123\r\n", ""), 1)) == 403
+        let q = hemotype.auth.AuthConfig.new().api_key("q", .Query, "api_key", keys())
+        assert principal(hemotype.auth.decide(q, op([]), req("", "x=1&api_key=k-123"), 1)).subject == "svc"
+        assert status(hemotype.auth.decide(q, op([]), req("", "x=1"), 1)) == 401
+        let c = hemotype.auth.AuthConfig.new().api_key("c", .Cookie, "key", keys())
+        assert principal(hemotype.auth.decide(c, op([]), req("Cookie: a=1; key=k-123\r\n", ""), 1)).subject == "svc"
+        assert status(hemotype.auth.decide(c, op([]), req("Cookie: a=1\r\n", ""), 1)) == 401
+    }
+}
+
+test "session cookie" {
+    provide { crypto.Unaudited } {
+        let cfg = hemotype.auth.AuthConfig.new().session("sess", "sid", "session-secret-key-session-secret")
+        let signed = hemotype.auth.sign("user-42", "session-secret-key-session-secret")?
+        let d = hemotype.auth.decide(cfg, op([]), req("Cookie: sid=${signed}\r\n", ""), 1)
+        assert principal(d).subject == "user-42"
+        assert principal(d).scheme == "sess"
+        let forged = hemotype.auth.sign("user-42", "other-secret-other-secret-other-secret")?
+        assert status(hemotype.auth.decide(cfg, op([]), req("Cookie: sid=${forged}\r\n", ""), 1)) == 401
+        assert status(hemotype.auth.decide(cfg, op([]), req("", ""), 1)) == 401
+    }
+}
+
+test "deny_by_default off lets unmarked operations through" {
+    provide { crypto.Unaudited } {
+        let cfg = bearer_cfg().deny_by_default(false)
+        assert hemotype.auth.decide(cfg, op([]), req("", ""), 1) == .Allow(hemotype.auth.Principal.anonymous())
+        assert status(hemotype.auth.decide(cfg, op(["read"]), req("", ""), 1)) == 401
+        let on = bearer_cfg()
+        assert on.deny_by_default
+        assert status(hemotype.auth.decide(on, op([]), req("", ""), 1)) == 401
+    }
+}
+
+test "first valid scheme in config order wins" {
+    provide { crypto.Unaudited } {
+        let cfg = hemotype.auth.AuthConfig.new()
+            .api_key("k", .Header, "Authorization", [hemotype.auth.ApiKey { key: "Bearer shared", subject: "keyuser", scopes: [] }])
+            .bearer_jwt("jwt", JWT_SECRET, "")
+        let d = hemotype.auth.decide(cfg, op([]), req("Authorization: Bearer shared\r\n", ""), 1)
+        assert principal(d).scheme == "k"
+        let tok = jwt_token("", 500)
+        let d2 = hemotype.auth.decide(cfg, op([]), req("Authorization: Bearer ${tok}\r\n", ""), 1)
+        assert principal(d2).scheme == "jwt"
+    }
+}
+
+test "password_flow stores docs metadata" {
+    let cfg = hemotype.auth.AuthConfig.new().password_flow("/token", [("read", "Read data")])
+    assert cfg.token_url == "/token"
+    assert cfg.flow_scopes.len() == 1
+    assert cfg.flow_scopes[0].0 == "read"
+}
+
+test "bearer audience mismatch answers 401" {
+    provide { crypto.Unaudited } {
+        let c = hemotype.auth.Claims { sub: "ada", iss: "hemotype", aud: "api-b", exp: 500, ..hemotype.auth.Claims.new() }
+        let tok = hemotype.auth.sign_hs256(c, JWT_SECRET)?
+        let hdr = "Authorization: Bearer ${tok}\r\n"
+        let strict = bearer_cfg().with_audience("jwt", "api-a")
+        assert status(hemotype.auth.decide(strict, op([]), req(hdr, ""), 100)) == 401
+        let right = bearer_cfg().with_audience("jwt", "api-b")
+        assert status(hemotype.auth.decide(right, op([]), req(hdr, ""), 100)) == 0
+        assert status(hemotype.auth.decide(bearer_cfg(), op([]), req(hdr, ""), 100)) == 0
+    }
+}
+
+test "bearer token not yet valid answers 401" {
+    provide { crypto.Unaudited } {
+        let c = hemotype.auth.Claims { sub: "ada", iss: "hemotype", exp: 500, nbf: 300, ..hemotype.auth.Claims.new() }
+        let tok = hemotype.auth.sign_hs256(c, JWT_SECRET)?
+        let hdr = "Authorization: Bearer ${tok}\r\n"
+        assert status(hemotype.auth.decide(bearer_cfg(), op([]), req(hdr, ""), 100)) == 401
+        assert status(hemotype.auth.decide(bearer_cfg(), op([]), req(hdr, ""), 400)) == 0
+    }
+}
+
+test "basic auth checks a hash for unknown users too" {
+    provide { crypto.Unaudited, std.sys.Random.Live } {
+        let phc = hemotype.auth.hash_password("s3cret", 2)?
+        let cfg = hemotype.auth.AuthConfig.new().basic("basic", "area", [
+            hemotype.auth.BasicUser { user: "ada", phc_hash: phc.clone(), scopes: [] },
+            hemotype.auth.BasicUser { user: "bob", phc_hash: phc.clone(), scopes: [] },
+        ])
+        // base64("bob:s3cret") = Ym9iOnMzY3JldA==, base64("eve:s3cret") = ZXZlOnMzY3JldA==
+        assert status(hemotype.auth.decide(cfg, op([]), req("Authorization: Basic Ym9iOnMzY3JldA==\r\n", ""), 1)) == 0
+        assert status(hemotype.auth.decide(cfg, op([]), req("Authorization: Basic ZXZlOnMzY3JldA==\r\n", ""), 1)) == 401
+    }
+}
+
+test "a jwt signed with the session secret is not a session" {
+    provide { crypto.Unaudited } {
+        let secret = "0123456789abcdef0123456789abcdef"
+        let cfg = hemotype.auth.AuthConfig.new().session("sess", "sid", secret)
+        let c = hemotype.auth.Claims { sub: "root", exp: 5000, ..hemotype.auth.Claims.new() }
+        let tok = hemotype.auth.sign_hs256(c, secret)?
+        assert status(hemotype.auth.decide(cfg, op([]), req("Cookie: sid=${tok}\r\n", ""), 1)) == 401
+    }
+}
+
+test "expired session cookie answers 401" {
+    provide { crypto.Unaudited } {
+        let cfg = hemotype.auth.AuthConfig.new().session("sess", "sid", "session-secret-key-session-secret")
+        let signed = hemotype.auth.sign_until("user-42", "session-secret-key-session-secret", 100)?
+        let ok = hemotype.auth.decide(cfg, op([]), req("Cookie: sid=${signed}\r\n", ""), 99)
+        assert principal(ok).subject == "user-42"
+        assert status(hemotype.auth.decide(cfg, op([]), req("Cookie: sid=${signed}\r\n", ""), 100)) == 401
+    }
+}

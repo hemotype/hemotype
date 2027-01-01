@@ -1,0 +1,95 @@
+namespace hemotype
+
+layer IgHandlers: http.App needs { http.App } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        http.App.routes(mut b)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let is_doc = app_text(req.path()) == "/openapi.json"
+        let r = http.App.handle(mut req)
+        ig_rewrite(r, is_doc)
+    }
+}
+
+priv fn ig_rewrite(r: http.Response, is_doc: bool) -> http.Response {
+    if r.status == 422 {
+        return http.Response.text(400, "bad:${validation_errors_of(r).len()}")
+    }
+    if is_doc && r.status == 200 {
+        return http.Response.text(200, std.text.replace(ig_body(r), "Ig API", "Renamed")).with_content_type("application/json")
+    }
+    if problem_of(r) is .Some(p) {
+        if p.status == 404 { return http.problem(418, "teapot instead of ${p.title}") }
+    }
+    r.clone()
+}
+
+test "hooks: wrapping layer re-formats errors and post-processes the document" {
+    provide { IgNotes.Mem, IgNotes.Http.App, App(move ig_spec()), IgHandlers } {
+        assert http.call(.Get, "/notes/8").status == 418
+        assert http.call(.Get, "/nothing").status == 418
+        let v = http.call(.Post, "/notes", "Content-Type: application/json", "{\"title\":\"m\",\"priority\":9}")
+        assert v.status == 400
+        assert ig_body(v) == "bad:2"
+        let d = http.call(.Get, "/openapi.json")
+        assert ig_body(d).contains("\"title\":\"Renamed\"")
+    }
+}
+
+test "hooks: problem_of reads a problem and ignores other answers" {
+    let p = problem_of(http.problem(409, "taken"))
+    assert p is .Some(_)
+    let view = p ?? ProblemView { problem_type: "", title: "", status: 0, detail: "", instance: "" }
+    assert view.status == 409
+    assert view.detail == "taken"
+    assert problem_of(http.Response.text(200, "x")) is .None
+    assert validation_errors_of(http.problem(409, "x")).len() == 0
+}
+
+test "hooks: openapi_extra and operation_extra reach the document" {
+    let spec = ig_spec().openapi_extra("{\"x-logo\":{\"url\":\"/l.png\"}}").operation_extra("get_note", "{\"x-audience\":\"internal\"}")
+    let json = build_openapi(spec)?.to_json()
+    assert json.contains("\"x-logo\"")
+    assert json.contains("\"x-audience\":\"internal\"")
+    let bad = ig_spec().operation_extra("get_note", "[1]")
+    assert (try Spec.check(bad)) is .Err(_)
+}
+
+priv fn ig_probe() -> u16 needs { http.App } { http.call(.Get, "/ping").status }
+
+test "hooks: App and SecureApp stacks compile inside all with PoolTasks" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, IgNotes.Mem, IgNotes.Http.App, App(move ig_spec()) } {
+        let r = all { ig_probe(), ig_probe() }
+        assert r.0 == 200
+        assert r.1 == 200
+    }
+    let spec = ig_spec().security(ig_auth())
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, crypto.Unaudited, std.sys.Clock.Live, IgNotes.Mem, IgNotes.Http.App, SecureApp(move spec) } {
+        let r = all { ig_probe(), ig_probe() }
+        assert r.0 == 200
+        assert r.1 == 200
+    }
+}
+
+test "readiness: 503, then 200 after started, then 503 when stopping" {
+    provide { Lifecycle.Flags, IgNotes.Mem, IgNotes.Http.App, App(move ig_spec().ready_url("")), Readiness("/readyz") } {
+        let r0 = http.call(.Get, "/readyz")
+        assert r0.status == 503
+        assert r0.content_type.starts_with("application/problem+json")
+        Lifecycle.started()
+        assert http.call(.Get, "/readyz").status == 200
+        assert http.call(.Get, "/ping").status == 200
+        Lifecycle.stopping()
+        assert http.call(.Get, "/readyz").status == 503
+    }
+}
+
+test "spec: is_dev reads HEMOTYPE_ENV" {
+    provide { std.sys.Host, std.sys.Env.Overlay(std.sys.EnvPatch.new().set("HEMOTYPE_ENV", "dev")?) } {
+        assert is_dev()
+    }
+    provide { std.sys.Env.Test } {
+        assert !is_dev()
+    }
+}

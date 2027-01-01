@@ -1,0 +1,48 @@
+namespace hemotype.mcp
+
+priv fn search_reply(args: str) -> str {
+    reply_of(run(call_body("search", args)))
+}
+
+test "search ranks by matches and shows TypeScript signatures" {
+    let j = search_reply("{\"query\":\"read note\"}")
+    assert parses(j)
+    assert j.contains("1. getNote: GET /notes/{id}")
+    assert j.contains("getNote(input: { id: number; \\\"X-Trace\\\"?: string }): Promise<Note>")
+    assert j.contains("export interface Note {")
+    assert j.contains("export interface Author {")
+    assert !j.contains("Unused")
+    assert j.contains("\"isError\":false")
+}
+
+test "search matches paths, tags and descriptions" {
+    let by_path = search_reply("{\"query\":\"/notes/{id}\"}")
+    assert by_path.contains("getNote") && by_path.contains("deleteNote")
+    let by_tag = search_reply("{\"query\":\"NOTES\"}")
+    assert by_tag.contains("listNotes")
+    let by_desc = search_reply("{\"query\":\"numeric\"}")
+    assert by_desc.contains("Found 1 operation(s)")
+    assert by_desc.contains("getNote")
+}
+
+test "search honors limit and reports no match" {
+    let one = search_reply("{\"query\":\"note\",\"limit\":1}")
+    assert one.contains("Found 5 operation(s), showing 1.")
+    assert !one.contains("2. ")
+    let none = search_reply("{\"query\":\"zzzzqq\"}")
+    assert parses(none)
+    assert none.contains("No operation matches")
+}
+
+test "search never lists hidden or excluded operations" {
+    assert !search_reply("{\"query\":\"internal\"}").contains("internalStats")
+    let cfg = McpConfig.new().with_exclude(["deleteNote"])
+    let j = reply_of(run_with(cfg, call_body("search", "{\"query\":\"delete\"}"), ""))
+    assert !j.contains("deleteNote")
+}
+
+test "search requires a query and is off when disabled" {
+    assert search_reply("{}").contains("`query` is required")
+    let off = reply_of(run_with(McpConfig.new().with_search_tool(false), call_body("search", "{\"query\":\"x\"}"), ""))
+    assert off.contains("Unknown tool: search")
+}

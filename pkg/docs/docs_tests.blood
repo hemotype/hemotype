@@ -1,0 +1,207 @@
+namespace hemotype.docs
+
+test "tag navigation follows document order, untagged last" {
+    let page = render_docs(fixture(), cfg())
+    assert pos(page, "<h2>admin</h2>") < pos(page, "<h2>notes</h2>")
+    assert pos(page, "<h2>notes</h2>") < pos(page, "<h2>Other</h2>")
+    assert has(page, "href=\"#op-getNote\"")
+    assert has(page, "<section class=\"op\" id=\"op-getNote\"")
+    assert has(page, "id=\"op-health\"")
+}
+
+test "header shows title, version and links" {
+    let page = render_docs(fixture(), cfg())
+    assert has(page, "<h1>Notes API</h1>")
+    assert has(page, "<strong>1.2.0</strong>")
+    assert has(page, "href=\"/openapi.json\"")
+    assert has(page, "href=\"/reference\"")
+    assert has(page, "Keep your notes.")
+}
+
+test "constraints are written in words" {
+    let page = render_docs(fixture(), cfg())
+    assert has(page, "1 to 280 characters")
+    assert has(page, "&gt;= 1")
+    assert has(page, "at most 5 items")
+    assert has(page, "pattern ^[a-z]+$")
+    assert has(page, "format slug")
+    assert has(page, "one of short, long")
+    assert has(page, "default short")
+}
+
+test "parameters table lists name, location and required" {
+    let page = render_docs(fixture(), cfg())
+    assert has(page, "<th>Constraints</th>")
+    assert has(page, "<td><code>id</code></td><td>path</td>")
+    assert has(page, "<td>header</td>")
+}
+
+test "typed errors get their own rows with the problem type" {
+    let page = render_docs(fixture(), cfg())
+    assert has(page, "<td>No such note</td>")
+    assert has(page, "<code>urn:hemotype:not-found</code>")
+    assert has(page, "<td>Invalid body</td>")
+}
+
+test "request body shows nested fields and a generated example" {
+    let page = render_docs(fixture(), cfg())
+    assert has(page, "<code>author.name</code>")
+    assert has(page, "<code>tags</code>")
+    let text = strip_tags(page)
+    assert has(text, "&quot;title&quot;: &quot;string&quot;")
+    assert has(text, "&quot;name&quot;: &quot;string&quot;")
+    assert has(text, "Example")
+}
+
+test "deprecated and public badges, security text" {
+    let page = render_docs(fixture(), cfg())
+    assert has(page, "badge dep")
+    assert has(page, "badge pub")
+    assert has(page, "Requires <code>bearer</code>")
+    assert has(page, "Requires <code>oauth</code>")
+}
+
+test "typescript signature and curl sample" {
+    let page = render_docs(fixture(), cfg())
+    let text = strip_tags(page)
+    assert has(text, "getNote(input: { id: number")
+    assert has(text, "Promise&lt;Note&gt;")
+    assert has(text, "curl -X GET")
+    assert has(text, "Authorization: Bearer")
+}
+
+test "mcp panel only when mcp_path is set" {
+    let without = render_docs(fixture(), cfg())
+    assert has(without, "MCP tool") == false
+    let with = render_docs(fixture(), cfg().with_mcp_path("/mcp"))
+    assert has(with, "MCP tool")
+    assert has(with, "readOnlyHint")
+    assert has(with, "inputSchema")
+    assert has(with, "destructiveHint")
+}
+
+test "authorize forms for oauth2 password and bearer" {
+    let page = render_docs(fixture(), cfg())
+    assert has(page, "action=\"/docs/authorize\"")
+    assert has(page, "name=\"username\"")
+    assert has(page, "name=\"password\"")
+    assert has(page, "name=\"token\"")
+    assert has(page, "Authorize")
+    let reference = render_reference(fixture(), cfg())
+    assert has(reference, "action=\"/docs/authorize\"") == false
+}
+
+test "try-it form fields" {
+    let page = render_docs(fixture(), cfg())
+    assert has(page, "action=\"/docs/try\"")
+    assert has(page, "name=\"operation\" value=\"getNote\"")
+    assert has(page, "name=\"p.path.id\"")
+    assert has(page, "name=\"p.query.view\"")
+    assert has(page, "name=\"p.header.X-Trace\"")
+    assert has(page, "<textarea")
+    let off = render_docs(fixture(), cfg().with_try_it(false))
+    assert has(off, "action=\"/docs/try\"") == false
+}
+
+test "script tag only when enabled" {
+    let on = render_docs(fixture(), cfg())
+    assert has(on, "<script src=\"/docs/app.js\" defer>")
+    assert has(on, "id=\"filter\"")
+    let off = render_docs(fixture(), cfg().with_script(false))
+    assert has(off, "<script") == false
+    assert has(off, "id=\"filter\"") == false
+}
+
+test "custom paths are used" {
+    let c = cfg().with_docs_path("/d").with_reference_path("/r").with_openapi_path("/o.json")
+    let page = render_docs(fixture(), c)
+    assert has(page, "action=\"/d/try\"")
+    assert has(page, "href=\"/r\"")
+    assert has(page, "href=\"/o.json\"")
+    assert has(page, "src=\"/d/app.js\"")
+}
+
+test "no external urls unless the document supplies them" {
+    let page = render_docs(fixture(), cfg())
+    assert has(page, "http://") == false
+    assert has(page, "https://") == false
+    let reference = render_reference(fixture(), cfg())
+    assert has(reference, "http://") == false
+    assert has(reference, "https://") == false
+}
+
+test "schemas section lists components with anchors" {
+    let page = render_docs(fixture(), cfg())
+    assert has(page, "id=\"schema-Note\"")
+    assert has(page, "href=\"#schema-Author\"")
+    assert has(page, "id=\"schemas\"")
+}
+
+test "reference page has no forms and no script" {
+    let page = render_reference(fixture(), cfg())
+    assert has(page, "<form") == false
+    assert has(page, "<script") == false
+    assert has(page, "id=\"op-createNote\"")
+}
+
+test "document text is escaped" {
+    let doc = fixture()
+    doc.info.title = "A<b>&\"title\""
+    doc.operations[0].summary = "<img src=x onerror=1>"
+    let page = render_docs(doc, DocsConfig.new("A<b>&\"title\""))
+    assert has(page, "<img src=x") == false
+    assert has(page, "&lt;img src=x") 
+    assert has(page, "A<b>") == false
+    assert has(page, "<script>alert(1)") == false
+    assert has(page, "<script>boom()") == false
+    assert has(page, "&lt;script&gt;boom()&lt;/script&gt;")
+}
+
+test "markdown raw html is escaped" {
+    let out = markdown("hi <script>alert(1)</script> [x](javascript:alert(1))")
+    assert has(out, "<script>") == false
+    assert has(out, "href=\"javascript:") == false
+}
+
+test "mermaid fence becomes inline svg" {
+    let out = markdown("before\n\n```mermaid\nflowchart LR\n A --> B\n```\n\nafter")
+    assert has(out, "<svg")
+    assert has(out, "http://") == false
+    assert has(out, "<p>before</p>")
+    assert has(out, "<p>after</p>")
+}
+
+test "unsafe links in the document are not linked" {
+    let doc = fixture()
+    doc.info.terms_of_service = "javascript:alert(1)"
+    doc.info.contact.name = "Ann"
+    doc.info.contact.url = "https://ann.example"
+    let page = render_docs(doc, cfg())
+    assert has(page, "href=\"javascript:") == false
+    assert has(page, "href=\"https://ann.example\"")
+}
+
+test "server url feeds curl samples and base_url overrides" {
+    let doc = fixture()
+    doc.servers.push(hemotype.schema.Server.new("https://api.example.com"))
+    let page = render_docs(doc, cfg())
+    assert has(page, "https://api.example.com/notes/{id}")
+    let other = render_docs(doc, cfg().with_base_url("https://other.test"))
+    assert has(other, "https://other.test/notes/{id}")
+}
+
+test "script_js is small and self-contained" {
+    let js = script_js()
+    assert std.text.lines(js).len() < 200
+    assert has(js, "http://") == false
+    assert has(js, "https://") == false
+    assert has(js, "fetch")
+}
+
+test "config setters" {
+    let c = cfg().with_title("X").with_try_it(false).with_base_url("b")
+    assert c.title == "X"
+    assert c.try_it == false
+    assert c.base_url == "b"
+    assert c.docs_path == "/docs"
+}

@@ -1,0 +1,124 @@
+namespace hemotype
+
+/// A ready-made failure for handlers that declare `fails { http.Answered }`: it answers `status` with an
+/// `application/problem+json` body carrying `detail`. Use it as `fail hemotype.problem(404, "note 7 not found")`.
+pub fn problem(status: u16, detail: str) -> http.Answered {
+    http.Answered { answer: http.problem(status, detail) }
+}
+
+/// Like [[problem]] and also sets response headers, for example `Retry-After` or `WWW-Authenticate`.
+pub fn problem_with(status: u16, detail: str, headers: Vec<(str, str)>) -> http.Answered {
+    let r = http.problem(status, detail)
+    for h in headers { r = r.with_header(h.0, h.1) }
+    http.Answered { answer: r }
+}
+
+/// A problem+json answer read back as data (see [[problem_of]]).
+@derive(Eq, Show)
+pub struct ProblemView {
+    pub problem_type: str,
+    pub title: str,
+    pub status: u16,
+    pub detail: str,
+    pub instance: str,
+}
+
+priv fn pv_body(resp: http.Response) -> str {
+    match resp.body {
+        .Text(t) => t.clone(),
+        .Bytes(b) => std.text.from_utf8_lossy(b.view_of()),
+        _ => "",
+    }
+}
+
+priv fn pv_str(c: std.json.Cursor, key: str) -> str fails { std.json.Bad } {
+    if c.opt_field(key)? is .Some(v) {
+        if v.kind()? == .Str { return v.as_str()? }
+    }
+    ""
+}
+
+/// Reads an `application/problem+json` response back as a [[ProblemView]] (`None` for any other answer).
+/// For wrapping layers that rewrite errors: `if hemotype.problem_of(resp) is .Some(p) { .. }`.
+pub fn problem_of(resp: http.Response) -> Option<ProblemView> {
+    if !std.text.starts_with(resp.content_type, "application/problem+json") { return .None }
+    let text = pv_body(resp)
+    try {
+        let c = std.json.Cursor.new(std.bytes.of_str(text).view_of())
+        .Some(ProblemView {
+            problem_type: pv_str(c, "type")?,
+            title: pv_str(c, "title")?,
+            status: resp.status,
+            detail: pv_str(c, "detail")?,
+            instance: pv_str(c, "instance")?,
+        })
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+/// The validation errors of a 422 answer made by [[App]] (empty for any other response). Lets a wrapping
+/// layer re-format them.
+pub fn validation_errors_of(resp: http.Response) -> Vec<hemotype.schema.FieldError> {
+    let out: Vec<hemotype.schema.FieldError> = []
+    if resp.status != 422 { return out }
+    let v = match try std.json.Value.parse(pv_body(resp)) {
+        .Ok(x) => x,
+        .Err(_) => return out,
+    }
+    let errs = match try v.get("errors") {
+        .Ok(x) => x,
+        .Err(_) => return out,
+    }
+    let i = 0u64
+    while true {
+        let e = match try errs.at(i) {
+            .Ok(x) => x,
+            .Err(_) => break,
+        }
+        let loc = pv_loc(e)
+        out.push(hemotype.schema.FieldError {
+            loc,
+            field: pv_member(e, "field"),
+            rule: pv_member(e, "rule"),
+            message: pv_member(e, "message"),
+            input_json: match try e.get("input") {
+                .Ok(x) => x.encode(),
+                .Err(_) => "",
+            },
+        })
+        i += 1
+    }
+    out
+}
+
+priv fn pv_scalar(v: std.json.Value) -> str {
+    let t = v.encode()
+    if std.text.starts_with(t, "\"") && t.len() >= 2 { return t[1..t.len() - 1].clone() }
+    t
+}
+
+priv fn pv_member(v: std.json.Value, key: str) -> str {
+    match try v.get(key) {
+        .Ok(x) => pv_scalar(x),
+        .Err(_) => "",
+    }
+}
+
+priv fn pv_loc(e: std.json.Value) -> Vec<str> {
+    let loc: Vec<str> = []
+    let l = match try e.get("loc") {
+        .Ok(x) => x,
+        .Err(_) => return loc,
+    }
+    let j = 0u64
+    while true {
+        let part = match try l.at(j) {
+            .Ok(x) => x,
+            .Err(_) => break,
+        }
+        loc.push(pv_scalar(part))
+        j += 1
+    }
+    loc
+}

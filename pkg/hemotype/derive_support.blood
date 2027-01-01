@@ -1,0 +1,68 @@
+namespace hemotype
+
+priv fn dsup_refuse(field: str, reason: str) -> std.meta.Refused {
+    std.meta.Refused { field: field.clone(), reason: reason.clone() }
+}
+
+/// `text` as a JSON string literal (quotes included), escaping quotes, backslashes and control
+/// characters; other characters, ASCII or not, are copied as they are.
+priv fn dsup_quote(text: str) -> str {
+    let out: str = "\""
+    for c in std.text.chars(text) {
+        let code: u32 = c
+        if code == 34u32 {
+            out.push("\\\"")
+        } else if code == 92u32 {
+            out.push("\\\\")
+        } else if code == 10u32 {
+            out.push("\\n")
+        } else if code == 13u32 {
+            out.push("\\r")
+        } else if code == 9u32 {
+            out.push("\\t")
+        } else if code < 32u32 {
+            let hex: str = "0123456789abcdef"
+            let hi: u64 = (code / 16u32).to_u64()
+            let lo: u64 = (code % 16u32).to_u64()
+            out.push("\\u00")
+            out.push(hex[hi..(hi + 1u64)])
+            out.push(hex[lo..(lo + 1u64)])
+        } else {
+            std.text.push_char(mut out, c)
+        }
+    }
+    out.push("\"")
+    out
+}
+
+/// The `///` doc text of a definition, lines trimmed and joined with a space.
+priv fn dsup_doc(doc: str) -> str {
+    let parts: Vec<str> = []
+    for line in std.text.lines(doc) {
+        let t: str = std.text.trim(line)
+        if t.len() > 0u64 { parts.push(t) }
+    }
+    std.text.join(parts, " ")
+}
+
+/// Refuses an attribute key that is not in `allowed`, naming `where` in the message.
+priv fn dsup_check_keys(attrs: Vec<std.meta.AttrArg>, allowed: Vec<str>, owner: str, what: str) fails { std.meta.Refused } {
+    for a in attrs {
+        if !allowed.contains(a.key) {
+            fail dsup_refuse(owner, "attribute key `${a.key}` is not valid ${what}")
+        }
+    }
+}
+
+/// Refuses `text` unless it is one valid JSON value; used for `example` and `default` attributes.
+priv fn dsup_check_json(text: str, owner: str, key: str) fails { std.meta.Refused } {
+    let ok: bool = try {
+        let _ = std.json.Value.parse(text)?
+        true
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    if !ok {
+        fail dsup_refuse(owner, "attribute `${key}` must be valid JSON text, got `${text}`")
+    }
+}

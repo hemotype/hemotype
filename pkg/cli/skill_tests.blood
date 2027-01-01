@@ -1,0 +1,59 @@
+namespace hemotype.cli
+
+priv fn skill_read(path: str) -> str needs { std.sys.Fs } {
+    std.sys.Fs.read_text(path) ?? "<unreadable>"
+}
+
+test "skill: the embedded text equals skills/hemotype/" {
+    provide { std.sys.Host } {
+        let files = skill_files()
+        assert files.len() == 4
+        for f in files {
+            assert skill_read(std.path.join("skills/hemotype", f.0)) == f.1
+        }
+    }
+}
+
+test "skill: SKILL.md has the Agent Skills front matter" {
+    let md = skill_files()[0].1.clone()
+    assert md.starts_with("---\nname: hemotype\ndescription: ")
+    assert md.contains("references/patterns.md")
+    assert !md.lower().contains("clone of")
+}
+
+test "skill install writes .agents/skills/hemotype and refuses to overwrite" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("hemotype-skill")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let written = install_skill(root, SkillOpts {})?
+        assert written.len() == 4
+        let base = std.path.join(root, ".agents/skills/hemotype")
+        assert std.sys.Fs.read_text(std.path.join(base, "SKILL.md"))?.starts_with("---\nname: hemotype")
+        assert std.sys.Fs.exists(std.path.join(base, "references/upgrade.md"))?
+        assert !(std.sys.Fs.exists(std.path.join(root, ".claude"))?)
+        let again = try install_skill(root, SkillOpts {})
+        assert again is .Err(_)
+        assert (again.err() ?? CliError { message: "" }).message.contains("refusing to overwrite")
+        let forced = install_skill(root, SkillOpts { force: true })?
+        assert forced.len() == 4
+    }
+}
+
+test "skill install --claude also writes .claude/skills/hemotype" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("hemotype-skill")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let written = install_skill(root, SkillOpts { claude: true })?
+        assert written.len() == 8
+        assert std.sys.Fs.exists(std.path.join(root, ".claude/skills/hemotype/references/traps.md"))?
+        assert std.sys.Fs.exists(std.path.join(root, ".agents/skills/hemotype/references/traps.md"))?
+    }
+}
+
+test "scaffold README and final message mention hemotype skill install" {
+    let files = scaffold_files("demo", .Workspace)
+    assert files[3].1.contains("hemotype skill install")
+    assert new_done_message("demo").contains("hemotype skill install")
+}

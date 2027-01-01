@@ -1,0 +1,104 @@
+namespace hemotype
+
+/// One Server-Sent Event. Empty fields are left out. `data` may span several lines (each becomes a `data:` line);
+/// `comment` is written as `: ...` lines; `retry` is the reconnect delay in milliseconds.
+pub struct SseEvent {
+    pub event: str = "",
+    pub id: str = "",
+    pub retry: Option<u64> = .None,
+    pub comment: str = "",
+    pub data: str = "",
+}
+
+/// Collects JSON Lines (one JSON value per line) one value at a time, then turns them into a response.
+///
+/// This is the incremental producer form available to a derived op or a layer: values are encoded as they are
+/// pushed, but the body is still sent in one piece because `http.Response` carries a buffered body.
+pub struct JsonLines { buf: str }
+
+/// Starts an empty [[JsonLines]] body.
+pub fn JsonLines.new() -> JsonLines { JsonLines { buf: "" } }
+
+/// Appends `value` as one line (`std.json.encode` never emits a raw newline).
+pub fn JsonLines.push<T: std.Json>(mut j: JsonLines, value: T) {
+    j.buf.push(std.json.encode(value))
+    j.buf.push("\n")
+}
+
+/// Number of lines pushed so far.
+pub fn JsonLines.len(j: JsonLines) -> u64 {
+    let n: u64 = 0
+    let b: [u8] = j.buf
+    for i in 0..b.len() { if b[i] == 10 { n = n + 1 } }
+    n
+}
+
+/// `200 application/jsonl` response with everything pushed.
+pub fn JsonLines.finish(move j: JsonLines) -> http.Response {
+    http.Response { status: 200, content_type: "application/jsonl", headers: "", body: .Text(j.buf.clone()) }
+}
+
+/// `200 application/jsonl` answer: one JSON value per line for each item of `items`.
+pub fn jsonl<T: std.Json>(items: Vec<T>) -> http.Response {
+    let j = JsonLines.new()
+    for item in items { j.push(item) }
+    j.finish()
+}
+
+/// Encodes `events` as a `text/event-stream` body. Line breaks (CR, LF, CRLF) inside `data` and `comment` start a new
+/// `data:` or `:` line; CR and LF inside `event` and `id` are turned into spaces so a field can never be split.
+pub fn sse_encode(events: Vec<SseEvent>) -> str {
+    let out = ""
+    for e in events {
+        if e.comment.len() > 0 { for line in sse_lines(e.comment) { out.push(": ${line}\n") } }
+        if e.event.len() > 0 { out.push("event: ${sse_flat(e.event)}\n") }
+        if e.id.len() > 0 { out.push("id: ${sse_flat(e.id)}\n") }
+        if e.retry is .Some(ms) { out.push("retry: ${ms}\n") }
+        if e.data.len() > 0 || (e.comment.len() == 0 && e.retry is .None) {
+            for line in sse_lines(e.data) { out.push("data: ${line}\n") }
+        }
+        out.push("\n")
+    }
+    out
+}
+
+/// The keep-alive beat: a comment line no client dispatches, so proxies do not drop an idle stream.
+pub fn sse_keepalive() -> str { ": keepalive\n\n" }
+
+/// Renders a pub/sub delivery (`http.SseFrame` from `http.SseHub`) as event-stream text.
+pub fn sse_frame(frame: http.SseFrame) -> str {
+    sse_encode([SseEvent { event: frame.event.clone(), id: frame.id.clone(), data: frame.data.clone() }])
+}
+
+/// `200 text/event-stream` answer holding `events`, with `Cache-Control: no-cache` and `X-Accel-Buffering: no`.
+pub fn sse(events: Vec<SseEvent>) -> http.Response {
+    http.Response { status: 200, content_type: "text/event-stream", headers: "", body: .Text(sse_encode(events)) }
+        .with_header("Cache-Control", "no-cache")
+        .with_header("X-Accel-Buffering", "no")
+}
+
+/// Answer made of text `chunks` joined in order, with a custom media type.
+pub fn stream_text(status: u16, media_type: str, chunks: Vec<str>) -> http.Response {
+    let out = ""
+    for c in chunks { out.push(c) }
+    if media_type.len() == 0 || !resp_valid_value(media_type) { return http.problem(500, "invalid media type") }
+    http.Response { status, content_type: media_type.clone(), headers: "", body: .Text(out) }
+}
+
+/// Answer made of binary `chunks` joined in order, with a custom media type.
+pub fn stream_bytes(status: u16, media_type: str, chunks: Vec<Vec<u8>>) -> http.Response {
+    let all: Vec<u8> = []
+    for c in chunks { for b in c { all.push(b) } }
+    hemotype.respond(status, media_type, all)
+}
+
+priv fn sse_flat(s: str) -> str {
+    std.text.replace(std.text.replace(s, "\r", " "), "\n", " ")
+}
+
+priv fn sse_lines(s: str) -> Vec<str> {
+    let norm = std.text.replace(std.text.replace(s, "\r\n", "\n"), "\r", "\n")
+    let lines: Vec<str> = []
+    for part in std.text.split(norm, "\n") { lines.push(part.clone()) }
+    lines
+}

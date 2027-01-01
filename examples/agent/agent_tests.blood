@@ -1,0 +1,113 @@
+namespace hemotype_example_agent
+
+priv const MCP: str = "Content-Type: application/json\r\nAccept: application/json\r\n"
+
+priv fn rpc(method: str, params: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"${method}\",\"params\":${params}}"
+}
+
+priv fn call_body(tool: str, arguments: str) -> str {
+    rpc("tools/call", "{\"name\":\"${tool}\",\"arguments\":${arguments}}")
+}
+
+priv fn text_of(r: http.Response) -> str {
+    match r.body { .Text(t) => t.clone(), _ => "" }
+}
+
+priv fn as_agent(body: str) -> http.Response needs { http.App } {
+    http.call(.Post, "/mcp", "${MCP}X-API-Key: agent-key\r\n", body)
+}
+
+priv fn as_reader(body: str) -> http.Response needs { http.App } {
+    http.call(.Post, "/mcp", "${MCP}X-API-Key: reader-key\r\n", body)
+}
+
+test "mcp: the endpoint needs an API key" {
+    provide { crypto.Unaudited, std.sys.Clock.Live, Tickets.Memory, Tickets.Http.App, hemotype.SecureApp(move spec()) } {
+        let none = http.call(.Post, "/mcp", MCP, rpc("tools/list", "{}"))
+        assert none.status == 401
+        let wrong = http.call(.Post, "/mcp", "${MCP}X-API-Key: nope\r\n", rpc("tools/list", "{}"))
+        assert wrong.status == 401
+        assert as_reader(rpc("tools/list", "{}")).status == 200
+    }
+}
+
+test "mcp: initialize names the server" {
+    provide { crypto.Unaudited, std.sys.Clock.Live, Tickets.Memory, Tickets.Http.App, hemotype.SecureApp(move spec()) } {
+        let r = as_agent(rpc("initialize", "{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"t\",\"version\":\"1\"}}"))
+        assert r.status == 200
+        assert text_of(r).contains("\"name\":\"tickets\"")
+    }
+}
+
+test "mcp: tools/list shows one tool per operation plus search" {
+    provide { crypto.Unaudited, std.sys.Clock.Live, Tickets.Memory, Tickets.Http.App, hemotype.SecureApp(move spec()) } {
+        let body = text_of(as_agent(rpc("tools/list", "{}")))
+        assert body.contains("\"name\":\"search\"")
+        assert body.contains("\"name\":\"list_tickets\"")
+        assert body.contains("\"name\":\"get_ticket\"")
+        assert body.contains("\"name\":\"open_ticket\"")
+        assert body.contains("\"name\":\"close_ticket\"")
+        assert body.contains("Opens a ticket.")
+        assert body.contains("\"readOnlyHint\":true")
+    }
+}
+
+test "mcp: tools/call opens, lists and closes a ticket" {
+    provide { crypto.Unaudited, std.sys.Clock.Live, Tickets.Memory, Tickets.Http.App, hemotype.SecureApp(move spec()) } {
+        let made = as_agent(call_body("open_ticket", "{\"body\":{\"title\":\"printer on fire\"}}"))
+        assert made.status == 200
+        assert text_of(made).contains("printer on fire")
+        assert text_of(made).contains("structuredContent")
+        assert !text_of(made).contains("\"isError\":true")
+        let open = text_of(as_agent(call_body("list_tickets", "{\"status\":\"open\"}")))
+        assert open.contains("printer on fire")
+        let closed = as_agent(call_body("close_ticket", "{\"id\":1}"))
+        assert text_of(closed).contains("closed")
+        let none = text_of(as_agent(call_body("list_tickets", "{\"status\":\"open\"}")))
+        assert !none.contains("printer on fire")
+    }
+}
+
+test "mcp: tool errors come back as isError results with the problem" {
+    provide { crypto.Unaudited, std.sys.Clock.Live, Tickets.Memory, Tickets.Http.App, hemotype.SecureApp(move spec()) } {
+        let missing = text_of(as_agent(call_body("get_ticket", "{\"id\":99}")))
+        assert missing.contains("\"isError\":true")
+        assert missing.contains("404")
+        let short = text_of(as_agent(call_body("open_ticket", "{\"body\":{\"title\":\"x\"}}")))
+        assert short.contains("\"isError\":true")
+        assert short.contains("422")
+        let _ = as_agent(call_body("open_ticket", "{\"body\":{\"title\":\"one\"}}"))
+        let _ = as_agent(call_body("close_ticket", "{\"id\":1}"))
+        let again = text_of(as_agent(call_body("close_ticket", "{\"id\":1}")))
+        assert again.contains("\"isError\":true")
+        assert again.contains("409")
+        let no_args = text_of(as_agent(call_body("get_ticket", "{}")))
+        assert no_args.contains("\"isError\":true")
+    }
+}
+
+test "mcp: a tool call runs with the caller's scopes (reader cannot write)" {
+    provide { crypto.Unaudited, std.sys.Clock.Live, Tickets.Memory, Tickets.Http.App, hemotype.SecureApp(move spec()) } {
+        let denied = text_of(as_reader(call_body("open_ticket", "{\"body\":{\"title\":\"sneaky\"}}")))
+        assert denied.contains("\"isError\":true")
+        assert denied.contains("403")
+        let ok = text_of(as_reader(call_body("list_tickets", "{}")))
+        assert !ok.contains("\"isError\":true")
+    }
+}
+
+test "mcp: the search tool finds a tool by words" {
+    provide { crypto.Unaudited, std.sys.Clock.Live, Tickets.Memory, Tickets.Http.App, hemotype.SecureApp(move spec()) } {
+        let found = text_of(as_agent(call_body("search", "{\"query\":\"close ticket\"}")))
+        assert found.contains("close_ticket")
+    }
+}
+
+test "rest: the same operations work over REST with the same keys" {
+    provide { crypto.Unaudited, std.sys.Clock.Live, Tickets.Memory, Tickets.Http.App, hemotype.SecureApp(move spec()) } {
+        assert http.call(.Get, "/tickets").status == 401
+        let r = http.call(.Post, "/tickets", "Content-Type: application/json\r\nX-API-Key: agent-key\r\n", r#"{"title":"via rest"}"#)
+        assert r.status == 201
+    }
+}

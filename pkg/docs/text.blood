@@ -1,0 +1,96 @@
+namespace hemotype.docs
+
+priv fn esc(s: str) -> str { html.escape_text(s) }
+
+priv fn attr(s: str) -> str { html.escape_attr(s) }
+
+priv fn slug(s: str) -> str {
+    let out = ""
+    for c in s.chars() {
+        let b: u32 = c
+        if (b >= 97u32 && b <= 122u32) || (b >= 48u32 && b <= 57u32) {
+            out.push_byte(b.to_u8())
+        } else if b >= 65u32 && b <= 90u32 {
+            out.push_byte((b + 32u32).to_u8())
+        } else if out.len() > 0 && !std.text.ends_with(out, "-") {
+            out.push("-")
+        }
+    }
+    std.text.trim_matches(out, "-")
+}
+
+priv fn id_text(s: str) -> str {
+    let out = ""
+    for c in s.chars() {
+        let b: u32 = c
+        if (b >= 97u32 && b <= 122u32) || (b >= 65u32 && b <= 90u32) || (b >= 48u32 && b <= 57u32) || b == 45u32 || b == 95u32 {
+            out.push_byte(b.to_u8())
+        } else {
+            out.push("-")
+        }
+    }
+    out
+}
+
+priv fn sh_quote(s: str) -> str {
+    "'${std.text.replace(s, "'", "'\\''")}'"
+}
+
+priv fn safe_href(u: str) -> bool {
+    std.text.starts_with(u, "https://") || std.text.starts_with(u, "http://") || std.text.starts_with(u, "mailto:") || std.text.starts_with(u, "/") || std.text.starts_with(u, "#")
+}
+
+priv fn link(url: str, label: str) -> str {
+    if safe_href(url) { "<a href=\"${attr(url)}\">${esc(label)}</a>" } else { esc(label) }
+}
+
+priv fn upper(s: str) -> str { std.text.ascii_upper_str(s) }
+
+priv fn param_in_name(l: hemotype.schema.ParamIn) -> str {
+    match l {
+        .Path => "path",
+        .Query => "query",
+        .Header => "header",
+        .Cookie => "cookie",
+    }
+}
+
+priv fn op_key(op: hemotype.schema.Operation) -> str {
+    if op.operation_id != "" { op.operation_id.clone() } else { "${op.method}-${slug(op.path)}" }
+}
+
+priv fn op_anchor(op: hemotype.schema.Operation) -> str { "op-${id_text(op_key(op))}" }
+
+priv fn method_class(m: str) -> str {
+    if m == "get" || m == "post" || m == "put" || m == "patch" || m == "delete" || m == "head" || m == "options" {
+        m.clone()
+    } else {
+        "other"
+    }
+}
+
+priv fn method_badge(m: str) -> str {
+    "<span class=\"m m-${method_class(m)}\">${esc(upper(m))}</span>"
+}
+
+priv fn effective_security(doc: hemotype.schema.OpenApi, op: hemotype.schema.Operation) -> Vec<hemotype.schema.SecurityRequirement> {
+    if op.security_override || op.security.len() > 0 { op.security.clone() } else { doc.security.clone() }
+}
+
+priv fn is_public(doc: hemotype.schema.OpenApi, op: hemotype.schema.Operation) -> bool {
+    effective_security(doc, op).len() == 0
+}
+
+priv fn base_of(doc: hemotype.schema.OpenApi, cfg: DocsConfig) -> str {
+    if cfg.base_url != "" {
+        cfg.base_url.clone()
+    } else if doc.servers.len() > 0 {
+        doc.servers[0].url.clone()
+    } else {
+        ""
+    }
+}
+
+priv fn trim_slash(s: str) -> str {
+    if std.text.ends_with(s, "/") { s[0..s.len() - 1].clone() } else { s.clone() }
+}

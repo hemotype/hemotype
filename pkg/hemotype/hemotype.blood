@@ -1,0 +1,4 @@
+namespace hemotype
+
+/// Version of Hemotype.
+pub fn version() -> str { hemotype.schema.version() }

@@ -1,0 +1,204 @@
+namespace notes
+
+@derive(sql.Row)
+priv struct SqRow {
+    id: i64,
+    title: str,
+    body: str,
+    status: str,
+    author: Option<str>,
+}
+
+@derive(sql.Row)
+priv struct SqTag { tag: str }
+
+@derive(sql.Row, Copy)
+priv struct SqId { id: i64 }
+
+priv fn sq_status_text(s: Status) -> str {
+    match s {
+        .Draft => "Draft",
+        .Published => "Published",
+        .Archived => "Archived",
+    }
+}
+
+priv fn sq_status_of(text: str) -> Status fails { sql.Error } {
+    match text {
+        "Draft" => Status.Draft,
+        "Published" => Status.Published,
+        "Archived" => Status.Archived,
+        _ => fail sql.Error.Decode,
+    }
+}
+
+priv fn sq_author_of(text: Option<str>) -> Option<Author> fails { sql.Error } {
+    if text is .Some(t) {
+        let a: Author = try { std.json.decode<Author>(t)? } catch { std.json.Bad { .. } => fail sql.Error.Decode }
+        .Some(a)
+    } else {
+        .None
+    }
+}
+
+priv fn sq_author_text(a: Option<Author>) -> Option<str> {
+    if a is .Some(x) { .Some(std.json.encode(x)) } else { .None }
+}
+
+priv fn sq_map(e: sql.Error) -> StoreError {
+    match e {
+        .UniqueViolation => StoreError.Taken,
+        .NotFound => StoreError.Missing,
+        _ => StoreError.Backend,
+    }
+}
+
+priv fn sq_like_escape(t: str) -> str {
+    let out = ""
+    for c in t.chars() {
+        let b: u32 = c
+        if b == 33 || b == 37 || b == 95 { out.push("!") }
+        out.push_char(c)
+    }
+    out
+}
+
+priv fn sq_like(t: str) -> sql.Query {
+    let pat = "%${sq_like_escape(std.text.ascii_lower_str(t))}%"
+    sql"lower(title) LIKE $pat ESCAPE '!'"
+}
+
+priv fn sq_tag_filter(t: str) -> sql.Query {
+    sql"EXISTS (SELECT 1 FROM note_tags WHERE note_tags.note_id = notes.id AND note_tags.tag = $t)"
+}
+
+priv fn sq_build(r: SqRow) -> Note needs { sql.Db } fails { sql.Error } {
+    let id = r.id
+    let tags: Vec<SqTag> = sql"SELECT tag FROM note_tags WHERE note_id = $id ORDER BY pos".query_as<SqTag>()?
+    let names: Vec<str> = []
+    for t in tags { names.push(t.tag.clone()) }
+    Note {
+        id: id.to_u64(),
+        title: r.title.clone(),
+        body: r.body.clone(),
+        status: sq_status_of(r.status)?,
+        author: sq_author_of(r.author)?,
+        tags: names,
+    }
+}
+
+priv fn sq_read(id: i64) -> Note needs { sql.Db } fails { sql.Error } {
+    let row = sql"SELECT id, title, body, status, author FROM notes WHERE id = $id".query_one<SqRow>()?
+    sq_build(row)?
+}
+
+priv fn sq_put_tags(tx: sql.Tx, id: i64, tags: Vec<str>) needs { sql.Db } fails { sql.Error } {
+    let pos: i64 = 0
+    for t in tags {
+        let _ = tx.exec(sql"INSERT INTO note_tags(note_id, pos, tag) VALUES($id, $pos, $t)")?
+        pos = pos + 1
+    }
+}
+
+priv fn sq_insert(tx: sql.Tx, d: NewNote) -> i64 needs { sql.Db } fails { sql.Error } {
+    let title = d.title.clone()
+    let body = d.body.clone()
+    let status = sq_status_text(d.status ?? Status.Draft)
+    let author = sq_author_text(d.author)
+    let row = tx.returning_one<SqId>(sql"INSERT INTO notes(title, body, status, author) VALUES($title, $body, $status, $author) RETURNING id")?
+    sq_put_tags(tx, row.id, d.tags)?
+    row.id
+}
+
+priv fn sq_update(tx: sql.Tx, id: i64, d: NewNote) needs { sql.Db } fails { sql.Error } {
+    let title = d.title.clone()
+    let body = d.body.clone()
+    let status = sq_status_text(d.status ?? Status.Draft)
+    let author = sq_author_text(d.author)
+    let changed = tx.exec(sql"UPDATE notes SET title = $title, body = $body, status = $status, author = $author WHERE id = $id")?
+    if changed == 0 { fail sql.Error.NotFound }
+    let _ = tx.exec(sql"DELETE FROM note_tags WHERE note_id = $id")?
+    sq_put_tags(tx, id, d.tags)?
+}
+
+priv fn sq_list_inner(q: Option<str>, tag: Option<str>, limit: u64, offset: u64) -> Vec<Note> needs { sql.Db } fails { sql.Error } {
+    let filter = sql.where_all([sql.opt(q, { t => sq_like(t) }), sql.opt(tag, { t => sq_tag_filter(t) })])
+    let lim = limit.to_i64()
+    let off = offset.to_i64()
+    let rows = sql"SELECT id, title, body, status, author FROM notes $filter ORDER BY id LIMIT $lim OFFSET $off".query_as<SqRow>()?
+    let out: Vec<Note> = []
+    for r in rows { out.push(sq_build(r)?) }
+    out
+}
+
+priv fn sq_create_inner(d: NewNote) -> Note needs { sql.Db } fails { sql.Error } {
+    let id = sql.tx_write({ mut tx => sq_insert(tx, d.clone())? })?
+    sq_read(id)?
+}
+
+priv fn sq_replace_inner(id: u64, d: NewNote) -> Note needs { sql.Db } fails { sql.Error } {
+    let key = id.to_i64()
+    sql.tx_write({ mut tx => sq_update(tx, key, d.clone())? })?
+    sq_read(key)?
+}
+
+priv fn sq_remove_inner(id: u64) needs { sql.Db } fails { sql.Error } {
+    let key = id.to_i64()
+    let changed = sql"DELETE FROM notes WHERE id = $key".exec()?
+    if changed == 0 { fail sql.Error.NotFound }
+}
+
+priv fn sq_list(q: Option<str>, tag: Option<str>, limit: u64, offset: u64) -> Vec<Note> needs { sql.Db } fails { StoreError } {
+    let r: Result<Vec<Note>, sql.Error> = try sq_list_inner(q, tag, limit, offset)
+    match r { .Ok(v) => v, .Err(e) => fail sq_map(e) }
+}
+
+priv fn sq_get(id: u64) -> Note needs { sql.Db } fails { StoreError } {
+    let r: Result<Note, sql.Error> = try sq_read(id.to_i64())
+    match r { .Ok(v) => v, .Err(e) => fail sq_map(e) }
+}
+
+priv fn sq_create(d: NewNote) -> Note needs { sql.Db } fails { StoreError } {
+    let r: Result<Note, sql.Error> = try sq_create_inner(d)
+    match r { .Ok(v) => v, .Err(e) => fail sq_map(e) }
+}
+
+priv fn sq_replace(id: u64, d: NewNote) -> Note needs { sql.Db } fails { StoreError } {
+    let r: Result<Note, sql.Error> = try sq_replace_inner(id, d)
+    match r { .Ok(v) => v, .Err(e) => fail sq_map(e) }
+}
+
+priv fn sq_remove(id: u64) needs { sql.Db } fails { StoreError } {
+    let r: Result<(), sql.Error> = try sq_remove_inner(id)
+    match r { .Ok(_) => (), .Err(e) => fail sq_map(e) }
+}
+
+/// Notes in two tables of whatever database `sql.Db` is bound to (SQLite or PostgreSQL): the same code runs on both.
+pub layer Store.Sql: Store needs { sql.Db } {
+    fn list(q: Option<str>, tag: Option<str>, limit: u64, offset: u64) -> Vec<Note> fails { StoreError } {
+        sq_list(q, tag, limit, offset)?
+    }
+
+    fn get(id: u64) -> Note fails { StoreError } { sq_get(id)? }
+
+    fn create(draft: NewNote) -> Note fails { StoreError } { sq_create(draft)? }
+
+    fn replace(id: u64, draft: NewNote) -> Note fails { StoreError } { sq_replace(id, draft)? }
+
+    fn remove(id: u64) -> () fails { StoreError } { sq_remove(id)? }
+}
+
+priv fn sq_schema(d: sql.Dialect) -> Vec<sql.Migration> {
+    let key = if d == sql.Dialect.Postgres { "BIGSERIAL PRIMARY KEY" } else { "INTEGER PRIMARY KEY AUTOINCREMENT" }
+    let notes = "CREATE TABLE notes(id $key, title TEXT NOT NULL UNIQUE, body TEXT NOT NULL, status TEXT NOT NULL, author TEXT)"
+    let tags = "CREATE TABLE note_tags(note_id BIGINT NOT NULL REFERENCES notes(id) ON DELETE CASCADE, pos BIGINT NOT NULL, tag TEXT NOT NULL, PRIMARY KEY (note_id, pos))"
+    [
+        sql.Migration { version: 1, name: "create_notes", up: notes },
+        sql.Migration { version: 2, name: "create_note_tags", up: tags },
+    ]
+}
+
+/// Creates the tables when missing (`sql.migrate`, recorded in `schema_migrations`); returns how many migrations ran.
+pub fn setup_schema() -> u64 needs { sql.Db } fails { sql.Error } {
+    sql.migrate(sq_schema(sql.Db.dialect()))?
+}

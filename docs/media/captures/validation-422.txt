@@ -1,0 +1,21 @@
+$ curl -s -X POST localhost:8000/notes -H 'Content-Type: application/json' -d '{"title":"","body":"2 litres","tags":["home"]}'
+HTTP 422
+{
+    "type": "urn:hemotype:validation",
+    "title": "Unprocessable Content",
+    "status": 422,
+    "detail": "1 validation error(s)",
+    "errors": [
+        {
+            "loc": [
+                "body",
+                "title"
+            ],
+            "field": "title",
+            "rule": "min_len",
+            "message": "must have at least 1 character",
+            "input": ""
+        }
+    ]
+}
+

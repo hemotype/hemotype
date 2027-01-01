@@ -1,0 +1,367 @@
+namespace hemotype
+
+/// Why a job attempt failed. `retry: false` marks a permanent failure (no further attempts).
+@derive(Eq, Show)
+pub struct JobFailed {
+    pub reason: str,
+    pub retry: bool,
+}
+
+/// The user's job code. Dispatch on `name`; `needs` any service to get dependencies. It is `shareable` (workers run
+/// it on other threads), so its layers and the services they need must keep only `Shareable` state (atomics, mutexes).
+shareable service Work {
+    /// Runs one attempt of the job `name` with its text `payload`.
+    fn run(name: str, payload: str) fails { JobFailed }
+}
+
+/// Lifecycle of one job.
+@derive(Eq, Show)
+pub enum JobStatus {
+    Queued,
+    Running,
+    Retrying { attempt: u64 },
+    Done,
+    Failed { reason: str },
+    Cancelled,
+    Unknown,
+}
+
+/// Retry and capacity settings for [[Jobs]]; build with `JobsConfig.new()` and the `with_*` steps.
+@derive(Copy, Eq, Show)
+pub struct JobsConfig {
+    pub max_attempts: u64 = 5,
+    pub base_delay_ms: u64 = 200,
+    pub max_delay_ms: u64 = 30000,
+    pub jitter: bool = true,
+    pub concurrency: u64 = 4,
+    pub queue_limit: u64 = 10000,
+}
+
+/// Default settings: 5 attempts, 200 ms base delay doubling up to 30 s, jitter on, 4 workers, 10000 queued jobs.
+pub fn JobsConfig.new() -> JobsConfig { JobsConfig {} }
+
+/// Sets how many attempts a job gets in total (at least 1).
+pub fn JobsConfig.with_max_attempts(c: JobsConfig, n: u64) -> JobsConfig { JobsConfig { max_attempts: n, ..c } }
+
+/// Sets the delay before the second attempt; later delays double.
+pub fn JobsConfig.with_base_delay_ms(c: JobsConfig, ms: u64) -> JobsConfig { JobsConfig { base_delay_ms: ms, ..c } }
+
+/// Caps the delay between two attempts.
+pub fn JobsConfig.with_max_delay_ms(c: JobsConfig, ms: u64) -> JobsConfig { JobsConfig { max_delay_ms: ms, ..c } }
+
+/// Turns jitter (a random share of each delay) on or off.
+pub fn JobsConfig.with_jitter(c: JobsConfig, on: bool) -> JobsConfig { JobsConfig { jitter: on, ..c } }
+
+/// Sets how many jobs `run_jobs` runs at the same time (at least 1).
+pub fn JobsConfig.with_concurrency(c: JobsConfig, n: u64) -> JobsConfig { JobsConfig { concurrency: n, ..c } }
+
+/// Sets how many jobs may wait in the queue; `enqueue` answers 0 beyond it.
+pub fn JobsConfig.with_queue_limit(c: JobsConfig, n: u64) -> JobsConfig { JobsConfig { queue_limit: n, ..c } }
+
+/// Delay in ms before attempt `attempt + 1`, after attempt number `attempt` (1-based) failed:
+/// `base * 2^(attempt-1)` capped at `max_delay_ms`; with jitter the result is a value in `[d/2, d]`
+/// picked from `entropy`.
+pub fn backoff_ms(cfg: JobsConfig, attempt: u64, entropy: u64) -> u64 {
+    let d: u64 = cfg.base_delay_ms
+    let k: u64 = 1
+    while k < attempt && d < cfg.max_delay_ms {
+        d = d * 2
+        k = k + 1
+    }
+    if d > cfg.max_delay_ms { d = cfg.max_delay_ms }
+    if cfg.jitter {
+        let half = d / 2
+        half + entropy % (d - half + 1)
+    } else {
+        d
+    }
+}
+
+/// Background jobs with retries.
+shareable service Jobs {
+    /// Queues a job; answers its id (1 and up), or 0 when the queue is full.
+    fn enqueue(name: str, payload: str) -> u64
+    /// Queues a job meant to run once the current response is built (see [[AfterResponse]]).
+    fn after_response(name: str, payload: str) -> u64
+    /// Asks [[Jobs.after_response]] to keep its jobs aside until [[Jobs.release_after_response]] (see [[AfterSend]]); layers that ignore it run them at once.
+    fn hold_after_response(_on: bool) {}
+    /// Moves the held `after_response` jobs to the queue; [[Jobs.Inline]] then runs them on the calling thread. Answers how many were released.
+    fn release_after_response() -> u64 { 0 }
+    /// Cancels a job that is queued or waiting for a retry. False when it already runs, ended or is unknown.
+    fn cancel(id: u64) -> bool
+    /// State of job `id`.
+    fn status(id: u64) -> JobStatus
+    /// Runs (Inline) or waits for (Pool) every queued job; answers how many ended since the last drain.
+    fn drain() -> u64
+    /// Takes the next queued job and runs it with its retries; false when none was queued.
+    fn work_once() -> bool
+    /// Asks the `run_jobs` workers to return.
+    fn stop()
+    /// True after `stop()`.
+    fn is_stopped() -> bool
+}
+
+priv struct JobsState {
+    next_id: u64,
+    queue: Vec<u64>,
+    head: u64,
+    status: Map<u64, JobStatus>,
+    items: Map<u64, (str, str)>,
+    running: u64,
+    finished: u64,
+    reported: u64,
+    stopped: bool,
+    hold: bool,
+    held: Vec<u64>,
+}
+
+priv fn jobs_state() -> JobsState {
+    JobsState {
+        next_id: 0, queue: [], head: 0, status: Map.new(), items: Map.new(),
+        running: 0, finished: 0, reported: 0, stopped: false, hold: false, held: [],
+    }
+}
+
+priv fn st_enqueue_in(mut s: JobsState, cfg: JobsConfig, name: str, payload: str, aside: bool) -> u64 {
+    if s.queue.len() - s.head + s.held.len() >= cfg.queue_limit {
+        return 0
+    }
+    s.next_id = s.next_id + 1
+    let id = s.next_id
+    s.status.insert(id, JobStatus.Queued)
+    s.items.insert(id, (name.clone(), payload.clone()))
+    if aside { s.held.push(id) } else { s.queue.push(id) }
+    id
+}
+
+priv fn st_enqueue(st: std.sync.Mutex<JobsState>, cfg: JobsConfig, name: str, payload: str) -> u64 {
+    st.with { mut s => st_enqueue_in(mut s, cfg, name, payload, false) }
+}
+
+priv fn st_after(st: std.sync.Mutex<JobsState>, cfg: JobsConfig, name: str, payload: str) -> u64 {
+    st.with { mut s =>
+        let aside = s.hold
+        st_enqueue_in(mut s, cfg, name, payload, aside)
+    }
+}
+
+priv fn st_hold(st: std.sync.Mutex<JobsState>, on: bool) {
+    st.with { mut s => s.hold = on }
+}
+
+priv fn st_release(st: std.sync.Mutex<JobsState>) -> u64 {
+    st.with { mut s =>
+        let n = s.held.len()
+        for i in 0..n { s.queue.push(s.held[i]) }
+        s.held.clear()
+        n
+    }
+}
+
+priv fn st_claim(st: std.sync.Mutex<JobsState>) -> Option<u64> {
+    st.with { mut s =>
+        let out: Option<u64> = .None
+        while out.is_none() && s.head < s.queue.len() {
+            let id = s.queue[s.head]
+            s.head = s.head + 1
+            if s.head == s.queue.len() {
+                s.queue.clear()
+                s.head = 0
+            }
+            let cancelled = s.status.get_view(id) is .Some(JobStatus.Cancelled)
+            if !cancelled {
+                s.status.insert(id, JobStatus.Running)
+                s.running = s.running + 1
+                out = .Some(id)
+            }
+        }
+        out
+    }
+}
+
+priv fn st_cancel(st: std.sync.Mutex<JobsState>, id: u64) -> bool {
+    st.with { mut s =>
+        let cancellable = match s.status.get_view(id) {
+            .Some(JobStatus.Queued) => true,
+            .Some(JobStatus.Retrying { .. }) => true,
+            _ => false,
+        }
+        if cancellable { s.status.insert(id, JobStatus.Cancelled) }
+        cancellable
+    }
+}
+
+priv fn st_status(st: std.sync.Mutex<JobsState>, id: u64) -> JobStatus {
+    st.with { mut s => s.status.get_cloned(id) ?? JobStatus.Unknown }
+}
+
+priv fn st_item(st: std.sync.Mutex<JobsState>, id: u64) -> (str, str) {
+    st.with { mut s => s.items.get_cloned(id) ?? ("", "") }
+}
+
+priv fn st_set(st: std.sync.Mutex<JobsState>, id: u64, status: JobStatus) {
+    st.with { mut s => s.status.insert(id, status.clone()) }
+}
+
+priv fn st_end(st: std.sync.Mutex<JobsState>, id: u64, status: JobStatus) {
+    st.with { mut s =>
+        s.status.insert(id, status.clone())
+        s.running = s.running - 1
+        s.finished = s.finished + 1
+    }
+}
+
+priv fn st_idle(st: std.sync.Mutex<JobsState>) -> bool {
+    st.with { mut s => s.head == s.queue.len() && s.running == 0 }
+}
+
+priv fn st_report(st: std.sync.Mutex<JobsState>) -> u64 {
+    st.with { mut s =>
+        let n = s.finished - s.reported
+        s.reported = s.finished
+        n
+    }
+}
+
+priv fn st_stop(st: std.sync.Mutex<JobsState>) {
+    st.with { mut s => s.stopped = true }
+}
+
+priv fn st_stopped(st: std.sync.Mutex<JobsState>) -> bool {
+    st.with { mut s => s.stopped }
+}
+
+/// What a worker does after one attempt.
+@derive(Copy)
+priv enum Next { Finished, Retry { delay_ms: u64 } }
+
+priv fn run_attempt(st: std.sync.Mutex<JobsState>, cfg: JobsConfig, id: u64, attempt: u64) -> Next needs { Work } {
+    if st_status(st, id) is .Cancelled {
+        st_end(st, id, JobStatus.Cancelled)
+        return Next.Finished
+    }
+    st_set(st, id, JobStatus.Running)
+    let (name, payload) = st_item(st, id)
+    let r: Result<(), JobFailed> = try Work.run(name, payload)
+    match r {
+        .Ok(_) => {
+            st_end(st, id, JobStatus.Done)
+            Next.Finished
+        },
+        .Err(e) => {
+            if !e.retry || attempt >= cfg.max_attempts {
+                st_end(st, id, JobStatus.Failed { reason: e.reason.clone() })
+                Next.Finished
+            } else {
+                st_set(st, id, JobStatus.Retrying { attempt })
+                Next.Retry { delay_ms: backoff_ms(cfg, attempt, id * 7919 + attempt * 104729 + std.perf.now_ns()) }
+            }
+        },
+    }
+}
+
+priv fn inline_work_once(st: std.sync.Mutex<JobsState>, cfg: JobsConfig) -> bool needs { Work } {
+    let .Some(id) = st_claim(st) else { return false }
+    loop (attempt: u64 = 1) {
+        match run_attempt(st, cfg, id, attempt) {
+            .Finished => break,
+            .Retry { .. } => continue(attempt + 1),
+        }
+    }
+    true
+}
+
+/// Runs jobs on the calling thread when `drain()` is called, retries without waiting. Deterministic: for tests
+/// and for tiny apps. Jobs queued by `after_response` run when [[AfterResponse]] (or the caller) drains.
+layer Jobs.Inline(move cfg: JobsConfig): Jobs needs { Work } {
+    let st: std.sync.Mutex<JobsState> = std.sync.Mutex.new(jobs_state())
+    fn enqueue(name: str, payload: str) -> u64 { st_enqueue(st, cfg, name, payload) }
+    fn after_response(name: str, payload: str) -> u64 { st_after(st, cfg, name, payload) }
+    fn hold_after_response(on: bool) { st_hold(st, on) }
+    fn release_after_response() -> u64 {
+        let n = st_release(st)
+        while inline_work_once(st, cfg) {}
+        n
+    }
+    fn cancel(id: u64) -> bool { st_cancel(st, id) }
+    fn status(id: u64) -> JobStatus { st_status(st, id) }
+    fn work_once() -> bool { inline_work_once(st, cfg) }
+    fn drain() -> u64 {
+        let _ = st_release(st)
+        while inline_work_once(st, cfg) {}
+        st_report(st)
+    }
+    fn stop() { st_stop(st) }
+    fn is_stopped() -> bool { st_stopped(st) }
+}
+
+priv fn pool_work_once(st: std.sync.Mutex<JobsState>, cfg: JobsConfig) -> bool needs { Work, std.tasks.Tasks } {
+    let .Some(id) = st_claim(st) else { return false }
+    loop (attempt: u64 = 1) {
+        match run_attempt(st, cfg, id, attempt) {
+            .Finished => break,
+            .Retry { delay_ms } => {
+                let slept = try std.tasks.sleep(std.time.Duration { ns: (delay_ms * 1_000_000).to_i64() })
+                if slept.is_err() { break }
+                continue(attempt + 1)
+            },
+        }
+    }
+    true
+}
+
+/// Shared queue for several threads: handlers `enqueue`, the workers started by [[run_jobs]] run the jobs
+/// and sleep out the backoff delays (a retrying job keeps its worker). `drain()` waits until the queue is
+/// empty and nothing runs.
+layer Jobs.Pool(move cfg: JobsConfig): Jobs needs { Work, std.tasks.Tasks } {
+    let st: std.sync.Mutex<JobsState> = std.sync.Mutex.new(jobs_state())
+    fn enqueue(name: str, payload: str) -> u64 { st_enqueue(st, cfg, name, payload) }
+    fn after_response(name: str, payload: str) -> u64 { st_after(st, cfg, name, payload) }
+    fn hold_after_response(on: bool) { st_hold(st, on) }
+    fn release_after_response() -> u64 { st_release(st) }
+    fn cancel(id: u64) -> bool { st_cancel(st, id) }
+    fn status(id: u64) -> JobStatus { st_status(st, id) }
+    fn work_once() -> bool { pool_work_once(st, cfg) }
+    fn drain() -> u64 {
+        let _ = st_release(st)
+        while !st_idle(st) {
+            let slept = try std.tasks.sleep(std.time.Duration { ns: 2_000_000 })
+            if slept.is_err() { break }
+        }
+        st_report(st)
+    }
+    fn stop() { st_stop(st) }
+    fn is_stopped() -> bool { st_stopped(st) }
+}
+
+priv fn worker_loop() needs { Jobs, std.tasks.Tasks } {
+    while !Jobs.is_stopped() {
+        if !Jobs.work_once() {
+            let slept = try std.tasks.sleep(std.time.Duration { ns: 5_000_000 })
+            if slept.is_err() { return }
+        }
+    }
+}
+
+/// Runs `cfg.concurrency` workers that take jobs from `Jobs` until `Jobs.stop()` is called or the task scope
+/// around the call is cancelled. Blocks, so start it in a `fork` next to the reactors. The number of
+/// simultaneous jobs never exceeds `cfg.concurrency`.
+pub fn run_jobs(cfg: JobsConfig) needs { Jobs, std.tasks.Tasks } {
+    let n = std.num.max(cfg.concurrency, 1u64)
+    std.tasks.for_n_unordered(n, n, { _ => worker_loop() })
+}
+
+/// Wraps an app so queued jobs run right after the handler returns. The response is already built when the
+/// jobs start, but it is handed to pkg/http only afterwards (pkg/http calls the app, then writes), so the
+/// client waits for the jobs. Use it with [[Jobs.Inline]] on small apps; with [[Jobs.Pool]] the workers run
+/// jobs on their own and this wrapper would only block the request.
+layer AfterResponse: http.App needs { http.App, Jobs } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        http.App.routes(mut b)?
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        let res = http.App.handle(mut req)
+        let _ = Jobs.drain()
+        res
+    }
+}

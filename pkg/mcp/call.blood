@@ -1,0 +1,188 @@
+namespace hemotype.mcp
+
+/// A request the host must run through its own pipeline, then pass the answer to `finish`.
+@derive(Eq, Show)
+pub struct CallPlan {
+    pub id_json: str,
+    pub tool: str,
+    pub method: str,
+    pub target: str,
+    pub headers: str,
+    pub body: str,
+    pub modern: bool,
+}
+
+/// What to do with one JSON-RPC message.
+@derive(Eq, Show)
+pub enum Step {
+    /// Answer with this JSON-RPC response text (HTTP 200, `application/json`).
+    Reply { json: str },
+    /// Nothing to answer (HTTP 202, no body).
+    Accepted,
+    /// Run this request, then answer with `finish`.
+    Call { plan: CallPlan },
+}
+
+priv fn scalar_text(c: std.json.Cursor) -> str fails { std.json.Bad, std.Malformed } {
+    if c.kind()? == .Str { return c.as_str()? }
+    std.bytes.to_str(c.raw()?)?
+}
+
+priv fn arg_values(c: std.json.Cursor) -> Vec<str> fails { std.json.Bad, std.Malformed } {
+    let out: Vec<str> = []
+    let k = c.kind()?
+    if k == .Null { return out }
+    if k == .Array {
+        let it = c
+        while true {
+            if it.next_elem()? is .Some(e) {
+                if e.kind()? != .Null { out.push(scalar_text(e)?) }
+            } else {
+                break
+            }
+        }
+        return out
+    }
+    out.push(scalar_text(c)?)
+    out
+}
+
+priv fn arg_cursor(args: Option<std.json.Cursor>, key: str) -> Option<std.json.Cursor> fails { std.json.Bad } {
+    if args is .Some(a) { return a.opt_field(key)? }
+    .None
+}
+
+priv fn reserved_header(name: str) -> bool {
+    let n = std.text.lower(name)
+    n == "authorization" || n == "cookie" || n == "host" || n == "content-length" || n == "content-type"
+}
+
+priv fn join_pct(values: Vec<str>) -> str {
+    let parts: Vec<str> = []
+    for v in values { parts.push(pct(v)) }
+    std.text.join(parts, ",")
+}
+
+/// A `tools/call` result carrying a message the model can act on.
+priv fn tool_error(id: str, modern: bool, text: str) -> str {
+    rpc_result(id, tool_result_json(modern, text, "", true))
+}
+
+priv fn tool_result_json(modern: bool, text: str, structured: str, is_error: bool) -> str {
+    let o = hemotype.schema.JsonObject.new()
+    if modern { o.put_str("resultType", "complete") }
+    o.put_raw("content", "[{\"type\":\"text\",\"text\":${hemotype.schema.quote(text)}}]")
+    if structured != "" { o.put_raw("structuredContent", structured) }
+    o.put_bool("isError", is_error)
+    o.finish()
+}
+
+/// Builds the request for an operation tool from the `arguments` object.
+priv fn plan_call(
+    e: Entry,
+    id: str,
+    args: Option<std.json.Cursor>,
+    forward: str,
+    modern: bool,
+) -> Step fails { std.json.Bad, std.Malformed } {
+    let op = e.op.clone()
+    let path = op.path.clone()
+    let query: Vec<str> = []
+    let headers = ""
+    let missing: Vec<str> = []
+    let names = input_names(op)
+    let bad: Vec<str> = []
+    for k in 0..op.parameters.len() {
+        let p = op.parameters[k].clone()
+        if p.location != .Cookie {
+            let found = arg_cursor(args, names[k].clone())?
+            let values: Vec<str> = []
+            if found is .Some(c) { values = arg_values(c)? }
+            if values.len() == 0 {
+                if p.required || p.location == .Path { missing.push(names[k].clone()) }
+            } else if p.location == .Path {
+                for v in values {
+                    if v == "." || v == ".." { bad.push("${names[k]} must not be . or ..") }
+                }
+                path = std.text.replace(path, "{${p.name}}", join_pct(values))
+            } else if p.location == .Query {
+                if p.explode == .Some(false) {
+                    query.push("${pct(p.name)}=${join_pct(values)}")
+                } else {
+                    for v in values { query.push("${pct(p.name)}=${pct(v)}") }
+                }
+            } else if !reserved_header(p.name) {
+                let joined = std.text.join(values, ",")
+                if has_control_byte(p.name) || has_control_byte(joined) {
+                    bad.push("${names[k]} contains a control character")
+                } else {
+                    headers.push("${p.name}: ${joined}\r\n")
+                }
+            }
+        }
+    }
+    let body = ""
+    let has_body = false
+    let wants = body_of(op)
+    if wants.len() > 0 {
+        let b = arg_cursor(args, "body")?
+        if b is .Some(c) {
+            if c.kind()? != .Null {
+                body = std.bytes.to_str(c.raw()?)?
+                has_body = true
+            }
+        }
+        if !has_body && wants[0].1 { missing.push("body") }
+    }
+    if bad.len() > 0 {
+        return .Reply(tool_error(id, modern, "Invalid argument(s): ${std.text.join(bad, ", ")}"))
+    }
+    if missing.len() > 0 {
+        return .Reply(tool_error(id, modern, "Missing required argument(s): ${std.text.join(missing, ", ")}"))
+    }
+    if has_body { headers.push("Content-Type: application/json\r\n") }
+    if forward != "" {
+        headers.push(forward)
+        if !forward.ends_with("\n") { headers.push("\r\n") }
+    }
+    let target = path.clone()
+    if query.len() > 0 { target.push("?${std.text.join(query, "&")}") }
+    .Call(CallPlan {
+        id_json: id.clone(),
+        tool: e.tool.name.clone(),
+        method: upper_method(op.method),
+        target: target,
+        headers: headers,
+        body: body,
+        modern: modern,
+    })
+}
+
+priv fn is_json_object(text: str) -> bool {
+    if text == "" { return false }
+    let bytes = std.bytes.of_str(text)
+    try {
+        let _ = std.json.Doc.parse_bytes(bytes.view_of())?
+        std.json.Cursor.new(bytes.view_of()).kind()? == .Object
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+}
+
+/// The `tools/call` result for the answer to `plan`: the body as text, `structuredContent` when it is a
+/// JSON object, `isError` for status 400 and above (the problem document stays in the text).
+pub fn finish(plan: CallPlan, status: u16, content_type: str, body: str) -> str {
+    let failed = status >= 400
+    let text = if body != "" {
+        body.clone()
+    } else if failed {
+        "HTTP ${status}"
+    } else {
+        "Done (HTTP ${status})"
+    }
+    let structured = ""
+    if !failed && (content_type == "" || content_type.contains("json")) && is_json_object(body) {
+        structured = body.clone()
+    }
+    rpc_result(plan.id_json, tool_result_json(plan.modern, text, structured, failed))
+}

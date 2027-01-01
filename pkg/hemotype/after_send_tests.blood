@@ -1,0 +1,139 @@
+namespace hemotype
+
+/// Records the order of events of the after-send tests (milliseconds of the job start and end).
+priv shareable service AsLog {
+    fn mark(s: str)
+    fn marks() -> Vec<str>
+}
+
+priv layer AsLog.Memory: AsLog {
+    let lines: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+    fn mark(s: str) { lines.with { mut v => v.push(s.clone()) } }
+    fn marks() -> Vec<str> { lines.with { v => v.clone() } }
+}
+
+priv layer AsWork: Work needs { AsLog, std.tasks.Tasks } {
+    fn run(name: str, payload: str) fails { JobFailed } {
+        if name == "slow" {
+            let _ = try std.tasks.sleep(std.time.Duration { ns: 300_000_000 })
+        }
+        AsLog.mark("job:$name:$payload")
+    }
+}
+
+/// Places an order and queues a receipt that takes 300 ms.
+@derive(http.Api)
+priv service AsOrders {
+    /// Places an order.
+    @http.post(path: "/orders", status: 201)
+    fn place() -> str
+
+    /// A request that owns a resource released after the reply.
+    @http.get(path: "/scoped/{id}")
+    fn scoped(id: u64) -> str
+}
+
+priv layer AsOrders.Impl: AsOrders needs { Jobs, AsLog } {
+    fn place() -> str {
+        let _ = Jobs.after_response("slow", "receipt")
+        AsLog.mark("handler")
+        "ok"
+    }
+    fn scoped(id: u64) -> str {
+        AsLog.mark("open:$id")
+        let _ = Jobs.after_response("release", "$id")
+        "used"
+    }
+}
+
+priv fn as_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+
+priv fn as_client(port: u16, request: str, want_marks: u64) -> str needs { std.sys.Net, std.sys.Clock, AsLog } {
+    try {
+        let fd = lv_connect(port)?
+        defer std.sys.Net.close_quiet(move fd)
+        let t0 = as_ms()
+        if !lv_send(fd, request) { return "send" }
+        let buf = std.bytes.Bytes.new()
+        if !lv_read_until(fd, mut buf, "ok") && !lv_text(buf).contains("used") { return "no answer: ${lv_text(buf)}" }
+        let took = as_ms() - t0
+        if took >= 100 { return "response waited for the job: $took ms" }
+        let early = AsLog.marks().len()
+        if early >= want_marks { return "job already ran: ${AsLog.marks().len()} marks" }
+        let tries = 0u64
+        while AsLog.marks().len() < want_marks && tries < 100 {
+            tries += 1
+            std.sys.Clock.sleep(std.time.Duration { ns: 20_000_000 })
+        }
+        if AsLog.marks().len() < want_marks { return "job never ran: ${AsLog.marks().len()}" }
+        "ok:$took"
+    } catch {
+        std.sys.IoError { .. } => "io error",
+    }
+}
+
+priv fn as_run(request: str, want_marks: u64) -> (bool, str, Vec<str>) needs { http.Exchange, http.SseHub, Jobs, AsLog, LiveSessions, WsApp, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } fails { std.sys.IoError } {
+    let listener = lv_listen()?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    scope {
+        let tok = std.tasks.scope_token()
+        let cli = fork {
+            let r = as_client(port, request, want_marks)
+            std.tasks.CancelToken.cancel(tok)
+            r
+        }
+        let workers = fork { run_jobs(JobsConfig.new().with_concurrency(2)) }
+        let once: Option<()> = try serve_live_on(listener, http.ServeOptions { drain_ms: 100 })
+        let r = std.tasks.Task.join<str, std.tasks.NoError>(move cli).ok() ?? "task-err"
+        Jobs.stop()
+        std.tasks.Task.join_ok<()>(move workers)
+        (once is .Some, r, AsLog.marks())
+    }
+}
+
+@timeout(ms: 20000)
+test "after_send: the client has the full reply before the 300 ms job runs" {
+    provide {
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Signals.Test,
+        std.tasks.Tasks = std.tasks.PoolTasks, http.SseHub.Memory(http.SseHubConfig {}),
+        AsLog.Memory, AsWork, Jobs.Pool(JobsConfig.new().with_concurrency(2)), AsOrders.Impl, AsOrders.Http.App, App(move Spec.new("As")),
+        NoStreams, NoWs, LiveInline, http.Exchange.FromApp, AfterSend,
+    } {
+        let (served, res, marks) = as_run("POST /orders HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", 2)?
+        assert served
+        assert res.starts_with("ok:")
+        assert marks == ["handler", "job:slow:receipt"]
+    }
+}
+
+@timeout(ms: 20000)
+test "after_send: a per-request resource is released after the reply" {
+    provide {
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Signals.Test,
+        std.tasks.Tasks = std.tasks.PoolTasks, http.SseHub.Memory(http.SseHubConfig {}),
+        AsLog.Memory, AsWork, Jobs.Pool(JobsConfig.new().with_concurrency(2)), AsOrders.Impl, AsOrders.Http.App, App(move Spec.new("As")),
+        NoStreams, NoWs, LiveInline, http.Exchange.FromApp, AfterSend,
+    } {
+        let (served, res, marks) = as_run("GET /scoped/5 HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", 2)?
+        assert served
+        assert res.starts_with("ok:")
+        assert marks == ["open:5", "job:release:5"]
+    }
+}
+
+test "after_send: held jobs wait for the release; drain also releases them" {
+    provide { AsLog.Memory, std.tasks.Tasks = std.tasks.PoolTasks, AsWork, Jobs.Inline(JobsConfig.new()) } {
+        Jobs.hold_after_response(true)
+        let a = Jobs.after_response("fast", "a")
+        assert Jobs.status(a) == JobStatus.Queued
+        assert !Jobs.work_once()
+        assert AsLog.marks().len() == 0
+        assert Jobs.release_after_response() == 1
+        assert Jobs.status(a) == JobStatus.Done
+        let b = Jobs.after_response("fast", "b")
+        assert Jobs.drain() == 2
+        assert Jobs.status(b) == JobStatus.Done
+        assert AsLog.marks() == ["job:fast:a", "job:fast:b"]
+    }
+}

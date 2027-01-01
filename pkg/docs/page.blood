@@ -1,0 +1,221 @@
+namespace hemotype.docs
+
+priv struct Group {
+    name: str,
+    description: str,
+    docs_url: str,
+    ops: Vec<hemotype.schema.Operation>,
+}
+
+priv fn first_tag(op: hemotype.schema.Operation) -> str {
+    if op.tags.len() > 0 { op.tags[0].clone() } else { "" }
+}
+
+priv fn group_of(doc: hemotype.schema.OpenApi, name: str) -> Group {
+    let g = Group { name: name.clone(), description: "", docs_url: "", ops: [] }
+    for t in doc.tags {
+        if t.name == name {
+            g.description = t.description.clone()
+            g.docs_url = t.docs_url.clone()
+        }
+    }
+    for op in doc.operations {
+        if first_tag(op) == name { g.ops.push(op.clone()) }
+    }
+    g
+}
+
+/// Tags in document order, then tags only operations mention (first seen), then untagged operations.
+priv fn groups(doc: hemotype.schema.OpenApi) -> Vec<Group> {
+    let names: Vec<str> = []
+    for t in doc.tags { names.push(t.name.clone()) }
+    for op in doc.operations {
+        let t = first_tag(op)
+        if t != "" && !names.contains(t.clone()) { names.push(t.clone()) }
+    }
+    let out: Vec<Group> = []
+    for n in names {
+        let g = group_of(doc, n)
+        if g.ops.len() > 0 || doc.tags.len() > 0 { out.push(g) }
+    }
+    let rest = group_of(doc, "")
+    if rest.ops.len() > 0 {
+        rest.name = "Other"
+        out.push(rest)
+    }
+    out
+}
+
+priv fn group_id(g: Group) -> str { "tag-${slug(g.name)}" }
+
+priv fn nav_label(op: hemotype.schema.Operation) -> str {
+    if op.summary != "" { op.summary.clone() } else { op.path.clone() }
+}
+
+priv fn nav_html(doc: hemotype.schema.OpenApi, cfg: DocsConfig, interactive: bool) -> str {
+    let out = "<aside class=\"side\"><p class=\"brand\">${esc(doc.info.title)}</p><p class=\"ver\">Version ${esc(doc.info.version)}</p>"
+    out.push("<div class=\"links\"><a href=\"${attr(cfg.docs_path)}\">Docs</a><a href=\"${attr(cfg.reference_path)}\">Reference</a><a href=\"${attr(cfg.openapi_path)}\">OpenAPI JSON</a></div>")
+    out.push("<nav aria-label=\"Operations\">")
+    if interactive && cfg.script {
+        out.push("<label class=\"sr\" for=\"filter\">Filter operations</label><input id=\"filter\" type=\"search\" placeholder=\"Filter operations\" autocomplete=\"off\">")
+    }
+    if doc.security_schemes.len() > 0 { out.push("<h2>Access</h2><ul><li><a href=\"#security\">Authentication</a></li></ul>") }
+    for g in groups(doc) {
+        out.push("<h2>${esc(g.name)}</h2><ul>")
+        for op in g.ops {
+            let key = std.text.ascii_lower_str("${op.method} ${op.path} ${op.summary} ${op.operation_id}")
+            out.push("<li data-filter=\"${attr(key)}\"><a href=\"#${attr(op_anchor(op))}\">${method_badge(op.method)}<span>${esc(nav_label(op))}</span></a></li>")
+        }
+        out.push("</ul>")
+    }
+    if doc.schemas.len() > 0 { out.push("<h2>Models</h2><ul><li><a href=\"#schemas\">Schemas</a></li></ul>") }
+    out.push("</nav></aside>")
+    out
+}
+
+priv fn hero_html(doc: hemotype.schema.OpenApi, cfg: DocsConfig, reference: bool) -> str {
+    let i = doc.info
+    let out = "<header class=\"hero\"><h1>${esc(cfg.title)}</h1>"
+    if i.summary != "" { out.push("<p class=\"lead\">${esc(i.summary)}</p>") }
+    if i.description != "" { out.push("<div class=\"prose\">${markdown(i.description)}</div>") }
+    out.push("<ul class=\"meta\"><li>Version <strong>${esc(i.version)}</strong></li><li>OpenAPI ${esc(doc.openapi)}</li>")
+    for s in doc.servers {
+        let d = if s.description == "" { "" } else { " &ndash; ${esc(s.description)}" }
+        out.push("<li>Server <code>${esc(s.url)}</code>${d}</li>")
+    }
+    if i.license.name != "" {
+        let url = if i.license.url != "" { i.license.url.clone() } else { "" }
+        out.push("<li>License ${if url == "" { esc(i.license.name) } else { link(url, i.license.name) }}</li>")
+    }
+    if i.contact.name != "" || i.contact.url != "" || i.contact.email != "" {
+        let label = if i.contact.name != "" { i.contact.name.clone() } else if i.contact.email != "" { i.contact.email.clone() } else { i.contact.url.clone() }
+        let target = if i.contact.url != "" { i.contact.url.clone() } else if i.contact.email != "" { "mailto:${i.contact.email}" } else { "" }
+        out.push("<li>Contact ${link(target, label)}</li>")
+    }
+    if i.terms_of_service != "" { out.push("<li>${link(i.terms_of_service, "Terms of service")}</li>") }
+    out.push("<li><a href=\"${attr(cfg.openapi_path)}\">OpenAPI JSON</a></li>")
+    if reference {
+        out.push("<li><a href=\"${attr(cfg.docs_path)}\">Interactive docs</a></li>")
+    } else {
+        out.push("<li><a href=\"${attr(cfg.reference_path)}\">Printable reference</a></li>")
+    }
+    out.push("</ul></header>")
+    out
+}
+
+priv fn scheme_words(s: hemotype.schema.SecurityScheme) -> str {
+    if s.kind == "apiKey" {
+        "API key sent in the <code>${esc(s.param_name)}</code> ${esc(s.location)}."
+    } else if s.kind == "http" && s.scheme == "bearer" {
+        let fmt = if s.bearer_format == "" { "" } else { " (${esc(s.bearer_format)})" }
+        "HTTP bearer token${fmt} in the <code>Authorization</code> header."
+    } else if s.kind == "http" && s.scheme == "basic" {
+        "HTTP Basic credentials in the <code>Authorization</code> header."
+    } else if s.kind == "http" {
+        "HTTP <code>${esc(s.scheme)}</code> authentication."
+    } else if s.kind == "oauth2" {
+        let parts: Vec<str> = []
+        for f in s.flows {
+            let sc: Vec<str> = []
+            for x in f.scopes { sc.push("${esc(x.0)} (${esc(x.1)})") }
+            let scopes = if sc.len() == 0 { "" } else { "; scopes: ${std.text.join(sc, ", ")}" }
+            let url = if f.token_url != "" { " token URL <code>${esc(f.token_url)}</code>" } else { "" }
+            parts.push("OAuth2 ${esc(f.kind)} flow,${url}${scopes}.")
+        }
+        std.text.join(parts, " ")
+    } else if s.kind == "openIdConnect" {
+        "OpenID Connect, discovery at <code>${esc(s.open_id_connect_url)}</code>."
+    } else {
+        esc(s.kind)
+    }
+}
+
+priv fn authorize_form(cfg: DocsConfig, s: hemotype.schema.SecurityScheme) -> str {
+    if s.kind == "http" && s.scheme == "digest" {
+        return "<p class=\"note\">Digest hashes every request with a fresh server nonce, so the try-it form cannot send it; use a Digest-capable client.</p>"
+    }
+    let action = "${attr(cfg.docs_path)}/authorize"
+    let pw = s.kind == "oauth2" && s.flows.len() > 0 && s.flows[0].kind == "password"
+    let basic = s.kind == "http" && s.scheme == "basic"
+    let n = attr(id_text(s.name))
+    let out = "<form class=\"authorize\" method=\"post\" action=\"${action}\"><input type=\"hidden\" name=\"scheme\" value=\"${attr(s.name)}\">"
+    if pw || basic {
+        out.push("<div class=\"field\"><label for=\"au-${n}-u\">Username</label><input id=\"au-${n}-u\" type=\"text\" name=\"username\" autocomplete=\"username\" required></div>")
+        out.push("<div class=\"field\"><label for=\"au-${n}-p\">Password</label><input id=\"au-${n}-p\" type=\"password\" name=\"password\" autocomplete=\"current-password\" required></div>")
+    } else {
+        out.push("<div class=\"field\"><label for=\"au-${n}-t\">Token or key</label><input id=\"au-${n}-t\" type=\"password\" name=\"token\" autocomplete=\"off\" required></div>")
+    }
+    out.push("<button type=\"submit\">Authorize</button></form>")
+    out
+}
+
+priv fn security_html(doc: hemotype.schema.OpenApi, cfg: DocsConfig, interactive: bool) -> str {
+    if doc.security_schemes.len() == 0 { return "" }
+    let out = "<section id=\"security\"><h2 class=\"sec-title\">Authentication</h2>"
+    if doc.security.len() > 0 {
+        let parts: Vec<str> = []
+        for r in doc.security { parts.push(requirement_words(r)) }
+        out.push("<p>Operations require ${std.text.join(parts, " or ")} unless marked public.</p>")
+    }
+    out.push("<div class=\"authz\">")
+    for s in doc.security_schemes {
+        out.push("<div class=\"card\"><h3><code>${esc(s.name)}</code></h3><p>${scheme_words(s)}</p>")
+        if s.description != "" { out.push("<div class=\"prose\">${markdown(s.description)}</div>") }
+        if interactive { out.push(authorize_form(cfg, s)) }
+        out.push("</div>")
+    }
+    out.push("</div></section>")
+    out
+}
+
+priv fn schemas_html(doc: hemotype.schema.OpenApi) -> str {
+    if doc.schemas.len() == 0 { return "" }
+    let out = "<section id=\"schemas\"><h2 class=\"sec-title\">Schemas</h2>"
+    for n in doc.schemas {
+        out.push("<section class=\"card\" id=\"schema-${attr(id_text(n.name))}\"><h3>${esc(n.name)}</h3>")
+        if n.schema.description != "" { out.push("<div class=\"prose\">${markdown(n.schema.description)}</div>") }
+        out.push("<p>Type: ${type_html(n.schema)}</p>")
+        out.push(fields_table(rows_for(doc, n.schema, false)))
+        out.push("</section>")
+    }
+    out.push("</section>")
+    out
+}
+
+priv fn operations_html(doc: hemotype.schema.OpenApi, cfg: DocsConfig, interactive: bool) -> str {
+    let out = ""
+    for g in groups(doc) {
+        out.push("<section class=\"tag\" id=\"${attr(group_id(g))}\"><h2 class=\"tag\">${esc(g.name)}</h2>")
+        if g.description != "" { out.push("<div class=\"prose\">${markdown(g.description)}</div>") }
+        if g.docs_url != "" { out.push("<p>${link(g.docs_url, "More documentation")}</p>") }
+        for op in g.ops { out.push(op_html(doc, cfg, op, interactive)) }
+        out.push("</section>")
+    }
+    out
+}
+
+priv fn head_html(title: str) -> str {
+    "<!doctype html>\n<html lang=\"en\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><meta name=\"color-scheme\" content=\"light dark\"><title>${esc(title)}</title><style>${css()}</style></head>"
+}
+
+priv fn page(doc: hemotype.schema.OpenApi, cfg: DocsConfig, interactive: bool) -> str {
+    let out = head_html("${cfg.title} - ${if interactive { "API docs" } else { "API reference" }}")
+    out.push("<body><a class=\"skip\" href=\"#content\">Skip to content</a><div class=\"layout\">")
+    out.push(nav_html(doc, cfg, interactive))
+    out.push("<main id=\"content\">")
+    out.push(hero_html(doc, cfg, !interactive))
+    out.push(security_html(doc, cfg, interactive))
+    out.push(operations_html(doc, cfg, interactive))
+    out.push(schemas_html(doc))
+    out.push("</main></div>")
+    if interactive && cfg.script { out.push("<script src=\"${attr(cfg.docs_path)}/app.js\" defer></script>") }
+    out.push("</body></html>")
+    out
+}
+
+/// The interactive docs page: tag navigation, authorize forms, every operation with samples and
+/// (when `cfg.try_it`) a request form, and the schemas. It works without JavaScript.
+pub fn render_docs(doc: hemotype.schema.OpenApi, cfg: DocsConfig) -> str { page(doc, cfg, true) }
+
+/// A single reading-oriented page with the same content and no forms, for printing.
+pub fn render_reference(doc: hemotype.schema.OpenApi, cfg: DocsConfig) -> str { page(doc, cfg, false) }

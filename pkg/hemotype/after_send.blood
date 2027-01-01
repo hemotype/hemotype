@@ -1,0 +1,27 @@
+namespace hemotype
+
+/// Runs the jobs queued with `Jobs.after_response` only after the reply of the request was written: wrap an
+/// `http.Exchange` with it (`provide { .., http.Exchange.FromApp, AfterSend }`, before [[Live]]), serve with
+/// [[run_live]] / [[serve_live_on]] and provide [[Jobs]]. At startup it tells `Jobs` to hold `after_response`
+/// jobs; pkg/http calls `Exchange.on_close` once the reply sits in the connection's output buffer (the socket
+/// flush follows in the same reactor turn), and there the held jobs are released. With [[Jobs.Pool]] the
+/// [[run_jobs]] workers (fork them next to the server) run them on their own threads, so the reply never waits
+/// for them. With [[Jobs.Inline]] they run on the reactor thread inside `on_close`, which delays the flush: use
+/// Inline only for jobs that take microseconds. Plain `enqueue` jobs are not held. The release takes every held
+/// job; on one reactor a request is handled and closed in one step, so the jobs released belong to that request;
+/// with several reactors a job may be released by a neighbouring reply, never twice. [[AfterResponse]] is the
+/// path for an `http.App`-only server (it runs the jobs before the write). The same hook releases
+/// request-scoped resources: queue a cleanup job with `Jobs.after_response`.
+layer AfterSend: http.Exchange needs { http.Exchange, Jobs } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        Jobs.hold_after_response(true)
+        http.Exchange.routes(mut b)?
+    }
+
+    fn on_close(meta: http.RequestMeta, reason: http.StreamCloseReason) {
+        http.Exchange.on_close(meta, reason)
+        let _ = Jobs.release_after_response()
+    }
+
+    ..
+}

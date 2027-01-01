@@ -1,0 +1,60 @@
+namespace hemotype
+
+priv fn rt_args(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in std.text.split(text, " ") {
+        if p.len() > 0 { out.push(p.clone()) }
+    }
+    out
+}
+
+test "parse_args: defaults and subcommands" {
+    assert parse_args(rt_args("")) == Command.Serve { host: "127.0.0.1", port: 8000, workers: 1 }
+    assert parse_args(rt_args("serve")) == Command.Serve { host: "127.0.0.1", port: 8000, workers: 1 }
+    assert parse_args(rt_args("routes")) == Command.Routes {}
+    assert parse_args(rt_args("help")) == Command.Help {}
+    assert parse_args(rt_args("--help")) == Command.Help {}
+    assert parse_args(rt_args("openapi")) == Command.OpenApi { pretty: false }
+    assert parse_args(rt_args("openapi --pretty")) == Command.OpenApi { pretty: true }
+    assert parse_args(rt_args("ts out/client")) == Command.Ts { dir: "out/client" }
+}
+
+test "parse_args: serve flags, inline values and the environment" {
+    assert parse_args(rt_args("serve --host 0.0.0.0 --port 9000 --workers 4")) == Command.Serve { host: "0.0.0.0", port: 9000, workers: 4 }
+    assert parse_args(rt_args("--port=8100 --workers=2")) == Command.Serve { host: "127.0.0.1", port: 8100, workers: 2 }
+    let env: Vec<(str, str)> = [("HEMOTYPE_HOST", "0.0.0.0"), ("HEMOTYPE_PORT", "7000"), ("HEMOTYPE_WORKERS", "3")]
+    assert parse_args_env(rt_args(""), env, 8000) == Command.Serve { host: "0.0.0.0", port: 7000, workers: 3 }
+    assert parse_args_env(rt_args("--port 1234"), env, 8000) == Command.Serve { host: "0.0.0.0", port: 1234, workers: 3 }
+    assert parse_args_env(rt_args(""), [], 5555) == Command.Serve { host: "127.0.0.1", port: 5555, workers: 1 }
+}
+
+test "parse_args: invalid input" {
+    assert parse_args(rt_args("bogus")) is .Invalid { .. }
+    assert parse_args(rt_args("serve --port nope")) is .Invalid { .. }
+    assert parse_args(rt_args("serve --port 70000")) is .Invalid { .. }
+    assert parse_args(rt_args("serve --workers 0")) is .Invalid { .. }
+    assert parse_args(rt_args("serve --workers")) is .Invalid { .. }
+    assert parse_args(rt_args("serve --nope 1")) is .Invalid { .. }
+    assert parse_args(rt_args("ts")) is .Invalid { .. }
+    assert parse_args(rt_args("openapi --x")) is .Invalid { .. }
+    let bad: Vec<(str, str)> = [("HEMOTYPE_PORT", "x")]
+    assert parse_args_env(rt_args(""), bad, 8000) is .Invalid { .. }
+}
+
+test "run: parse_host, startup line and help" {
+    assert parse_host("0.0.0.0") == .Some(http.ANY_ADDR)
+    assert parse_host("127.0.0.1") == .Some(http.LOOPBACK)
+    assert parse_host("localhost") == .Some(http.LOOPBACK)
+    assert parse_host("1.2.3") == .None
+    assert parse_host("1.2.3.999") == .None
+    assert startup_line("0.0.0.0", 8000, 2) == "{\"event\":\"startup\",\"host\":\"0.0.0.0\",\"port\":8000,\"workers\":2}"
+    assert help_text().contains("--workers")
+}
+
+test "run: ts_files renders the client from the spec" {
+    let files = ts_files(e2e_spec())?
+    let names: Vec<str> = [f.0.clone() for f in files]
+    assert names.contains("types.ts")
+    assert names.contains("client.ts")
+    assert names.contains("index.ts")
+}

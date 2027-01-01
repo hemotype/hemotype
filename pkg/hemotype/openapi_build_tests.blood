@@ -1,0 +1,155 @@
+namespace hemotype
+
+@derive(std.Json, Eq, Show, hemotype.Model)
+priv struct ObDraft {
+    @hemotype.Model(min_len: 1, max_len: 20)
+    text: str,
+    tags: Vec<str>,
+}
+
+@derive(std.Json, Eq, Show, hemotype.Model)
+priv struct ObNote { id: u64, text: str, owner: Option<ObOwner> }
+
+@derive(std.Json, Eq, Show, hemotype.Model)
+priv struct ObOwner { name: str }
+
+@derive(std.Json, Eq, Show, hemotype.Model, http.Query)
+priv struct ObFilter {
+    page: u64 = 1,
+    term: Option<str>,
+}
+
+@derive(Copy, Show, hemotype.Problem)
+@hemotype.Problem(status: 409, description: "The id is taken.")
+priv struct ObTaken { id: u64 }
+
+/// Notes for the builder tests.
+@derive(http.Api, hemotype.ApiMeta)
+@hemotype.Api(tags: "notes")
+priv service ObNotes {
+    /// Lists notes.
+    @http.get(path: "/notes")
+    @http.query_struct(f)
+    fn list(f: ObFilter) -> Vec<ObNote>
+
+    /// Adds a note.
+    @http.post(path: "/notes", status: 201)
+    @http.body(draft)
+    @hemotype.op(operation_id: "add_note", response_description: "The new note")
+    @hemotype.response(status: 409, description: "Taken!", model: "ObNote")
+    fn add(draft: ObDraft) -> ObNote fails { ObTaken }
+
+    /// Finds one note.
+    @http.get(path: "/notes/{id}")
+    @hemotype.param(id, description: "Note id", ge: 1)
+    fn get(id: u64) -> ObNote fails { std.NotFound }
+
+    @http.get(path: "/secret")
+    @hemotype.op(hidden: true)
+    fn secret() -> str
+
+    @http.get(path: "/files/*rest")
+    fn files(rest: str) -> str
+
+    @http.delete(path: "/notes/{id}")
+    fn remove(id: u64) -> ()
+}
+
+priv fn ob_spec() -> Spec {
+    Spec.new("Notes").version("2.0.0").api(ObNotes.Http.contract(), ObNotes.Api.meta()).models(ObFilter.Model.entries())
+}
+
+test "builder: operations, ids, hidden and wildcard paths" {
+    let doc = build_openapi(ob_spec())?
+    let ids: Vec<str> = [o.operation_id.clone() for o in doc.operations]
+    assert ids == ["list", "add_note", "get", "files", "remove"]
+    assert doc.find("get", "/files/{rest}") is .Some(_)
+    assert doc.find("get", "/secret") is .None
+    assert doc.info.title == "Notes"
+    assert doc.info.version == "2.0.0"
+}
+
+test "builder: success and error responses" {
+    let doc = build_openapi(ob_spec())?
+    let add = doc.find_op("add_note") ?? fail SpecError { detail: "missing" }
+    let codes: Vec<str> = [r.status.clone() for r in add.responses]
+    assert codes == ["201", "409", "422"]
+    assert add.responses[0].description == "The new note"
+    assert add.responses[1].description == "Taken!"
+    assert add.responses[1].content[0].schema.ref_name == "ObNote"
+    let get = doc.find_op("get") ?? fail SpecError { detail: "missing" }
+    let gcodes: Vec<str> = [r.status.clone() for r in get.responses]
+    assert gcodes == ["200", "404", "422"]
+    assert get.responses[1].content[0].media_type == "application/problem+json"
+    let rm = doc.find_op("remove") ?? fail SpecError { detail: "missing" }
+    assert rm.responses[0].status == "204"
+    assert rm.responses[0].content.len() == 0
+}
+
+test "builder: parameters merge metadata and query structs expand" {
+    let doc = build_openapi(ob_spec())?
+    let get = doc.find_op("get") ?? fail SpecError { detail: "missing" }
+    assert get.parameters.len() == 1
+    assert get.parameters[0].location == .Path
+    assert get.parameters[0].required
+    assert get.parameters[0].description == "Note id"
+    assert get.parameters[0].schema.minimum == "1"
+    let list = doc.find_op("list") ?? fail SpecError { detail: "missing" }
+    let names: Vec<str> = [p.name.clone() for p in list.parameters]
+    assert names == ["page", "term"]
+    assert list.parameters[1].required == false
+}
+
+test "builder: request body, components and tags" {
+    let doc = build_openapi(ob_spec())?
+    let add = doc.find_op("add_note") ?? fail SpecError { detail: "missing" }
+    assert add.request_body[0].required
+    assert add.request_body[0].content[0].schema.ref_name == "ObDraft"
+    assert doc.schema("ObNote") is .Some(_)
+    assert doc.schema("ObOwner") is .Some(_)
+    assert doc.schema("Problem") is .Some(_)
+    assert doc.schema("ValidationProblem") is .Some(_)
+    assert doc.schema("FieldError") is .Some(_)
+    assert doc.tags.len() == 1
+    assert doc.tags[0].name == "notes"
+}
+
+test "builder: spec options reach the document" {
+    let spec = ob_spec().root_path("/api").tag("notes", "All notes").tag("z", "Last").license("MIT").license_id("MIT")
+        .contact("Ann", "https://a.dev", "a@a.dev").openapi_extra("{\"x-logo\":{\"url\":\"/l.png\"}}")
+    let doc = build_openapi(spec)?
+    assert doc.servers.len() == 1
+    assert doc.servers[0].url == "/api"
+    assert doc.tags[0].description == "All notes"
+    assert doc.tags[1].name == "z"
+    assert doc.info.license.identifier == "MIT"
+    assert doc.info.contact.name == "Ann"
+    assert doc.extensions[0].0 == "x-logo"
+}
+
+test "builder: check reports a schema name conflict" {
+    let spec = ob_spec()
+    spec.meta.models.push(ModelEntry { name: "ObNote", schema_json: "{\"type\":\"string\"}" })
+    match try Spec.check(spec) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.detail.contains("ObNote"),
+    }
+    assert (try Spec.check(ob_spec())) is .Ok(_)
+}
+
+test "builder: check reports duplicate operation ids and conflicting metas" {
+    let a = ServiceMeta { name: "a", ops: [OpMeta { op: "list", operation_id: "same" }, OpMeta { op: "get", operation_id: "same" }] }
+    let spec = ob_spec()
+    spec.meta = a
+    match try Spec.check(spec) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.detail.contains("same"),
+    }
+    let b = ServiceMeta { name: "b", ops: [OpMeta { op: "list", tags: ["x"] }, OpMeta { op: "list", tags: ["y"] }] }
+    let spec2 = ob_spec()
+    spec2.meta = b
+    match try Spec.check(spec2) {
+        .Ok(_) => assert false,
+        .Err(e) => assert e.detail.contains("list"),
+    }
+}

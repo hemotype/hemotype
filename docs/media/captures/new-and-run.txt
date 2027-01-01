@@ -1,0 +1,10 @@
+$ hemotype new demo
+  created ./demo/package.blood
+  created ./demo/demo.blood
+  created ./demo/demo_tests.blood
+  created ./demo/README.md
+  created ./demo/.gitignore
+project ready: cd ./demo && hemotype dev   (coding agent? run `hemotype skill install` inside it)
+$ hemotype run --port 8000
+ok: built demo.main -> .hemotype/app
+{"event":"startup","host":"0.0.0.0","port":8000,"workers":1}

@@ -1,0 +1,192 @@
+namespace hemotype
+
+/// One rate rule: `rate_per_sec` tokens refill each second, up to `burst` tokens in the bucket.
+/// `method: .None` with pattern `*` is the default rule.
+pub struct RateRule {
+    pub method: Option<http.Method>,
+    pub pattern: str,
+    pub rate_per_sec: u64,
+    pub burst: u64,
+}
+
+/// Limits for [[RateLimit]].
+///
+/// The client key is the first header of `key_headers` (default `X-API-Key`, then `Authorization`)
+/// whose value is listed in `known_keys` (a bare credential or the part after the scheme, e.g. the
+/// token of `Bearer <token>`). Unknown or forged credentials never get their own bucket: they count
+/// against the shared anonymous bucket, split by client address only when `trust_proxy` is on (the
+/// `X-Forwarded-For` entry `trusted_proxies` hops from the right, or `X-Real-IP`). pkg/http gives
+/// handlers no peer address, so without a trusted proxy all anonymous clients share one bucket.
+/// Put `RateLimit` outside the auth guard (provide it later) so rejected requests are cheap.
+/// Rates above 1e9/s and bursts above 1e12 are clamped, so the arithmetic cannot overflow.
+pub struct RateLimitConfig {
+    pub rate_per_sec: u64,
+    pub burst: u64,
+    pub key_headers: Vec<str> = ["X-API-Key", "Authorization"],
+    pub trust_proxy: bool = false,
+    pub routes: Vec<RateRule> = [],
+    pub max_keys: u64 = 10_000,
+    pub known_keys: Vec<str> = [],
+    pub trusted_proxies: u64 = 1,
+}
+
+/// Default rule: `rate_per_sec` tokens per second with a bucket of `burst` tokens.
+pub fn RateLimitConfig.new(rate_per_sec: u64, burst: u64) -> RateLimitConfig {
+    RateLimitConfig { rate_per_sec, burst }
+}
+
+/// Overrides the limit for one route (`pattern` is the registered template, e.g. `/items/{id}`).
+pub fn RateLimitConfig.route(move c: RateLimitConfig, method: http.Method, pattern: str, rate_per_sec: u64, burst: u64) -> RateLimitConfig {
+    c.routes.push(RateRule { method: .Some(method), pattern: pattern.clone(), rate_per_sec, burst })
+    c
+}
+
+/// Replaces the ordered list of headers that identify a client.
+pub fn RateLimitConfig.with_key_headers(move c: RateLimitConfig, headers: Vec<str>) -> RateLimitConfig {
+    c.key_headers = headers.clone()
+    c
+}
+
+/// Trusts `X-Forwarded-For` / `X-Real-IP` (only behind a proxy that sets them).
+pub fn RateLimitConfig.with_trust_proxy(move c: RateLimitConfig, on: bool) -> RateLimitConfig {
+    c.trust_proxy = on
+    c
+}
+
+/// Credentials (API keys or bearer tokens) that earn their own bucket; everything else is anonymous.
+pub fn RateLimitConfig.with_known_keys(move c: RateLimitConfig, keys: Vec<str>) -> RateLimitConfig {
+    c.known_keys = keys.clone()
+    c
+}
+
+/// Number of trusted proxies that append to `X-Forwarded-For` (default 1; 0 counts as 1).
+pub fn RateLimitConfig.with_trusted_proxies(move c: RateLimitConfig, hops: u64) -> RateLimitConfig {
+    c.trusted_proxies = hops
+    c
+}
+
+/// Every rule, default first, as data (for OpenAPI documentation).
+pub fn RateLimitConfig.rules(c: RateLimitConfig) -> Vec<RateRule> {
+    let out: Vec<RateRule> = [RateRule { method: .None, pattern: "*", rate_per_sec: c.rate_per_sec, burst: c.burst }]
+    for r in c.routes { out.push(RateRule { method: r.method, pattern: r.pattern.clone(), rate_per_sec: r.rate_per_sec, burst: r.burst }) }
+    out
+}
+
+priv fn rate_known(cfg: RateLimitConfig, value: str) -> bool {
+    let v = std.text.trim(value)
+    if v.len() == 0 { return false }
+    let space = std.text.find(v, " ") ?? v.len()
+    let rest = if space < v.len() { std.text.trim(v[space + 1..v.len()]) } else { "" }
+    for k in cfg.known_keys {
+        if k.len() > 0 && (k == v || k == rest) { return true }
+    }
+    false
+}
+
+priv fn rate_client_key(cfg: RateLimitConfig, req: http.Request) -> str {
+    for name in cfg.key_headers {
+        let v = mw_req_header(req, name)
+        if rate_known(cfg, v) { return "key:${std.text.trim(v)}" }
+    }
+    if cfg.trust_proxy {
+        let fwd = mw_tokens(mw_req_header(req, "X-Forwarded-For"))
+        if fwd.len() > 0 {
+            let hops = std.num.max(cfg.trusted_proxies, 1)
+            let idx = if fwd.len() >= hops { fwd.len() - hops } else { 0 }
+            return "ip:${fwd[idx]}"
+        }
+        let real = mw_req_header(req, "X-Real-IP")
+        if real.len() > 0 { return "ip:$real" }
+    }
+    "anon"
+}
+
+priv fn rate_evict_oldest(mut m: std.Map<str, (u64, u64)>) {
+    let keys = m.keys_view()
+    let vals = m.values_view()
+    let oldest = 0u64
+    for i in 1..vals.len() {
+        if vals[i].1 < vals[oldest].1 { oldest = i }
+    }
+    if vals.len() == 0 { return }
+    let victim = keys[oldest].clone()
+    let _ = m.remove(victim)
+}
+
+/// Index of the rule for this request: 0 is the default, `i + 1` is `routes[i]`.
+priv fn rate_rule_index(cfg: RateLimitConfig, req: http.Request) -> u64 {
+    let pattern = mw_route(req)
+    for i in 0..cfg.routes.len() {
+        let r = cfg.routes[i].clone()
+        if r.method == .Some(req.head.method) && r.pattern == pattern { return i + 1 }
+    }
+    0
+}
+
+@derive(Copy)
+priv struct RateVerdict {
+    allowed: bool,
+    remaining: u64,
+    retry_secs: u64,
+    reset_secs: u64,
+}
+
+priv fn rate_ceil_secs(ms: u64) -> u64 {
+    let s = (ms + 999) / 1000
+    if s == 0 { 1 } else { s }
+}
+
+/// Takes one token from the bucket (`milli` = thousandths of a token, `last` = ns of last refill).
+priv fn rate_take(rate_raw: u64, burst_raw: u64, tokens_milli: u64, last_ns: u64, now_ns: u64) -> (RateVerdict, u64) {
+    let rate = std.num.min(rate_raw, 1_000_000_000)
+    let burst = std.num.min(burst_raw, 1_000_000_000_000)
+    let cap = burst * 1000
+    let elapsed_ms = std.num.min((now_ns - std.num.min(now_ns, last_ns)) / 1_000_000, 1_000_000_000)
+    let have = std.num.min(cap, std.num.min(tokens_milli, cap) + elapsed_ms * rate)
+    if have >= 1000 {
+        let left = have - 1000
+        let reset = if rate == 0 { 0 } else { rate_ceil_secs((cap - left) / rate) }
+        (RateVerdict { allowed: true, remaining: left / 1000, retry_secs: 0, reset_secs: reset }, left)
+    } else {
+        let wait_ms = if rate == 0 { 3_600_000 } else { (1000 - have + rate - 1) / rate }
+        let reset = if rate == 0 { 0 } else { rate_ceil_secs((cap - have) / rate) }
+        (RateVerdict { allowed: false, remaining: 0, retry_secs: rate_ceil_secs(wait_ms), reset_secs: reset }, have)
+    }
+}
+
+priv fn rate_headers(move r: http.Response, burst: u64, v: RateVerdict) -> http.Response {
+    r.with_header("RateLimit-Limit", mw_u64_str(burst))
+        .with_header("RateLimit-Remaining", mw_u64_str(v.remaining))
+        .with_header("RateLimit-Reset", mw_u64_str(v.reset_secs))
+}
+
+/// Token-bucket limiter per client key and rule. Over the limit it answers 429 problem+json with
+/// `Retry-After`; every answer carries `RateLimit-Limit`, `RateLimit-Remaining`, `RateLimit-Reset`.
+/// State is per process (one reactor stack); several processes do not share buckets.
+layer RateLimit(move cfg: RateLimitConfig): http.App needs { http.App, std.sys.Clock } {
+    let buckets: std.sync.Shared<std.sync.Mutex<std.Map<str, (u64, u64)>>> =
+        std.sync.Shared.new_mutex<std.Map<str, (u64, u64)>>(std.Map.new())
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        http.App.routes(mut b)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let idx = rate_rule_index(cfg, req)
+        let rule = cfg.rules()[idx].clone()
+        let key = "${rate_client_key(cfg, req)}|$idx"
+        let now = std.sys.Clock.now()
+        let verdict = std.sync.Shared.with_mutex(buckets, { mut m =>
+            if m.len() >= std.num.max(cfg.max_keys, 1) && !m.contains_str(key) { rate_evict_oldest(mut m) }
+            let prior = m.get_cloned_str(key) ?? (std.num.min(rule.burst, 1_000_000_000_000) * 1000, now)
+            let taken = rate_take(rule.rate_per_sec, rule.burst, prior.0, prior.1, now)
+            m.insert(key.clone(), (taken.1, now))
+            taken.0
+        })
+        if !verdict.allowed {
+            let denied = mw_problem(429, "rate limit exceeded").with_header("Retry-After", mw_u64_str(verdict.retry_secs))
+            return rate_headers(denied, rule.burst, verdict)
+        }
+        rate_headers(http.App.handle(mut req), rule.burst, verdict)
+    }
+}

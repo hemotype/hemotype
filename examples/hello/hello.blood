@@ -1,0 +1,57 @@
+namespace hemotype_example_hello
+
+/// What a client sends to the greeting endpoint.
+@derive(std.Json, Eq, Show, hemotype.Model)
+pub struct Greeting {
+    @hemotype.Model(min_len: 1, max_len: 40, description: "Who to greet")
+    pub name: str,
+}
+
+/// The answer: a greeting plus its length.
+@derive(std.Json, Eq, Show, hemotype.Model)
+pub struct Hello {
+    pub message: str,
+    pub length: u64,
+}
+
+/// The whole API: one service, two operations.
+@derive(http.Api, hemotype.ApiMeta)
+pub service Greeter {
+    /// Says hello to the world.
+    @http.get(path: "/hello")
+    fn world() -> str
+
+    /// Says hello to someone by name.
+    @http.post(path: "/hello", status: 201)
+    @http.body(greeting)
+    fn greet(greeting: Greeting) -> Hello
+}
+
+/// The behaviour of the service; tests could swap it for another layer.
+pub layer Greeter.Impl: Greeter {
+    fn world() -> str { "Hello, world" }
+
+    fn greet(greeting: Greeting) -> Hello {
+        let message = "Hello, ${greeting.name}"
+        Hello { message: message.clone(), length: message.len() }
+    }
+}
+
+/// The API description: hemotype.App turns it into /openapi.json, /docs, /health and the 422 checks.
+pub fn spec() -> hemotype.Spec {
+    hemotype.Spec.new("Hello API")
+        .version("0.1.0")
+        .api(Greeter.Http.contract(), Greeter.Api.meta())
+}
+
+/// Serve on port 8000 (override with `--port` or `HEMOTYPE_PORT`).
+pub fn main() -> u8 needs { std.sys.Host } {
+    try {
+        provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, Greeter.Impl, Greeter.Http.App, hemotype.App(move spec()) } {
+            hemotype.run_with(spec(), 8000)?
+        }
+        0
+    } catch {
+        std.sys.IoError { .. } => 1
+    }
+}

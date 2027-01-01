@@ -1,0 +1,120 @@
+namespace hemotype
+
+priv const MC_HEADERS: str = "Content-Type: application/json\r\nAccept: application/json"
+
+priv fn mc_rpc(method: str, params: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"${method}\",\"params\":${params}}"
+}
+
+/// The text of `result.content[0]` of a tools/call answer.
+priv fn mc_text(resp: http.Response) -> str {
+    mc_find(resp) ?? "<none>"
+}
+
+priv fn mc_find(resp: http.Response) -> Option<str> {
+    try {
+        let c = std.json.Cursor.new(std.bytes.of_str(ig_body(resp)).view_of())
+        let result = c.opt_field("result")? ?? return .None
+        let content = result.opt_field("content")? ?? return .None
+        let it = content
+        if it.next_elem()? is .Some(e) {
+            if e.opt_field("text")? is .Some(t) { return .Some(t.as_str()?) }
+        }
+        .None
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+priv fn mc_as(status: u16, ct: str, text: str) -> http.Response {
+    http.Response { status, content_type: ct.clone(), headers: "", body: .Text(text.clone()) }
+}
+
+priv fn mc_spec() -> Spec {
+    ig_spec().mcp(hemotype.mcp.McpConfig.new())
+}
+
+test "mcp: initialize, tools/list and tools/call succeed" {
+    provide { IgNotes.Mem, IgNotes.Http.App, App(move mc_spec()) } {
+        let init = http.call(.Post, "/mcp", MC_HEADERS, mc_rpc("initialize", "{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"t\",\"version\":\"1\"}}"))
+        assert init.status == 200
+        assert ig_body(init).contains("\"serverInfo\"")
+        let list = http.call(.Post, "/mcp", MC_HEADERS, mc_rpc("tools/list", "{}"))
+        assert ig_body(list).contains("add_note")
+        assert ig_body(list).contains("\"search\"")
+        let call = http.call(.Post, "/mcp", MC_HEADERS, mc_rpc("tools/call", "{\"name\":\"add_note\",\"arguments\":{\"body\":{\"title\":\"milk\",\"priority\":2}}}"))
+        assert call.status == 200
+        assert mc_text(call).contains("milk")
+        assert !ig_body(call).contains("\"isError\":true")
+        let note = http.call(.Post, "/mcp", "${MC_HEADERS}\r\nX-Ignored: 1", "{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}")
+        assert note.status == 202
+        assert http.call(.Get, "/mcp", MC_HEADERS).status == 405
+        assert http.call(.Delete, "/mcp", MC_HEADERS).status == 405
+    }
+}
+
+test "mcp: the same invalid input gives the same 422 errors over REST and MCP" {
+    provide { IgNotes.Mem, IgNotes.Http.App, App(move mc_spec()) } {
+        let rest = http.call(.Post, "/notes", "Content-Type: application/json", "{\"title\":\"m\",\"priority\":9}")
+        assert rest.status == 422
+        let call = http.call(.Post, "/mcp", MC_HEADERS, mc_rpc("tools/call", "{\"name\":\"add_note\",\"arguments\":{\"body\":{\"title\":\"m\",\"priority\":9}}}"))
+        assert ig_body(call).contains("\"isError\":true")
+        let via = mc_as(422, "application/problem+json", mc_text(call))
+        let a = validation_errors_of(rest)
+        let b = validation_errors_of(via)
+        assert a.len() == 2
+        assert a == b
+    }
+}
+
+test "mcp: a missing token is 401 over REST and MCP" {
+    let spec = mc_spec().security(ig_auth())
+    provide { crypto.Unaudited, std.sys.Clock.Live, IgNotes.Mem, IgNotes.Http.App, SecureApp(move spec) } {
+        let rest = http.call(.Get, "/notes/7")
+        assert rest.status == 401
+        let call = http.call(.Post, "/mcp", MC_HEADERS, mc_rpc("tools/call", "{\"name\":\"get_note\",\"arguments\":{\"id\":7}}"))
+        assert ig_body(call).contains("\"isError\":true")
+        let via = mc_as(401, "application/problem+json", mc_text(call))
+        let a = problem_of(rest) ?? ProblemView { problem_type: "x", title: "x", status: 0, detail: "x", instance: "" }
+        let b = problem_of(via) ?? ProblemView { problem_type: "y", title: "y", status: 0, detail: "y", instance: "" }
+        assert a == b
+        let t = ig_token("read")
+        let ok = http.call(.Post, "/mcp", "${MC_HEADERS}\r\nAuthorization: Bearer ${t}", mc_rpc("tools/call", "{\"name\":\"get_note\",\"arguments\":{\"id\":7}}"))
+        assert mc_text(ok).contains("seven")
+        assert !ig_body(ok).contains("\"isError\":true")
+    }
+}
+
+test "mcp: require_auth protects the endpoint and serves resource metadata" {
+    let cfg = hemotype.mcp.McpConfig.new().with_require_auth(true).with_public_url("http://api.test")
+    let spec = ig_spec().mcp(cfg).security(ig_auth())
+    provide { crypto.Unaudited, std.sys.Clock.Live, IgNotes.Mem, IgNotes.Http.App, SecureApp(move spec) } {
+        let denied = http.call(.Post, "/mcp", MC_HEADERS, mc_rpc("tools/list", "{}"))
+        assert denied.status == 401
+        assert (denied.header("WWW-Authenticate") ?? "").contains("resource_metadata=\"http://api.test/.well-known/oauth-protected-resource\"")
+        let t = ig_token("read")
+        let ok = http.call(.Post, "/mcp", "${MC_HEADERS}\r\nAuthorization: Bearer ${t}", mc_rpc("tools/list", "{}"))
+        assert ok.status == 200
+        let meta = http.call(.Get, "/.well-known/oauth-protected-resource")
+        assert meta.status == 200
+        assert ig_body(meta).contains("http://api.test/mcp")
+    }
+}
+
+priv fn mc_gate_run(deny_default: bool) -> (u16, u16) needs { crypto.Crypto, std.sys.Clock } {
+    let cfg = hemotype.mcp.McpConfig.new().with_require_auth(true).with_public_url("http://api.test")
+    let spec = ig_spec().mcp(cfg).security(ig_auth().deny_by_default(deny_default))
+    provide { IgNotes.Mem, IgNotes.Http.App, SecureApp(move spec) } {
+        let anon = http.call(.Post, "/mcp", MC_HEADERS, mc_rpc("tools/list", "{}"))
+        let t = ig_token("read")
+        let ok = http.call(.Post, "/mcp", "${MC_HEADERS}\r\nAuthorization: Bearer ${t}", mc_rpc("tools/list", "{}"))
+        (anon.status, ok.status)
+    }
+}
+
+test "mcp: require_auth rejects anonymous callers whatever deny_by_default says" {
+    provide { crypto.Unaudited, std.sys.Clock.Live } {
+        assert mc_gate_run(true) == (401u16, 200u16)
+        assert mc_gate_run(false) == (401u16, 200u16)
+    }
+}

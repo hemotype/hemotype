@@ -1,0 +1,585 @@
+namespace hemotype
+
+@derive(std.Json, Eq, Show, hemotype.Model)
+struct LvNote { id: u64, title: str }
+
+/// Notes for the live tests.
+@derive(http.Api, hemotype.ApiMeta)
+@hemotype.Api(tags: "notes")
+service LvNotes {
+    /// Reads a note.
+    @http.get(path: "/notes/{id}")
+    @hemotype.param(id, ge: 1)
+    fn get(id: u64) -> LvNote fails { std.NotFound }
+}
+
+layer LvNotes.Mem: LvNotes {
+    fn get(id: u64) -> LvNote fails { std.NotFound } {
+        if id != 7 { fail std.NotFound {} }
+        LvNote { id, title: "seven" }
+    }
+}
+
+priv fn lv_spec() -> Spec {
+    Spec.new("Live").api(LvNotes.Http.contract(), LvNotes.Api.meta())
+}
+
+@derive(Copy)
+priv struct LvPull { start_ms: u64, sent: u64, closed: u64 }
+
+priv fn lv_open(st: std.sync.Mutex<LvPull>, now_ms: u64) {
+    std.sync.Mutex.with(st) { mut s =>
+        s.start_ms = now_ms
+        s.sent = 0
+    }
+}
+
+priv fn lv_next(st: std.sync.Mutex<LvPull>, now_ms: u64, mut out: std.bytes.Bytes) -> http.PullStep {
+    std.sync.Mutex.with(st) { mut s =>
+        if s.sent >= 3 { return http.PullStep.Done }
+        if now_ms < s.start_ms + (s.sent + 1) * 150 { return http.PullStep.Wait }
+        out.push_str("{\"n\":${s.sent}}\n")
+        s.sent += 1
+        http.PullStep.More
+    }
+}
+
+priv fn lv_close(st: std.sync.Mutex<LvPull>) {
+    std.sync.Mutex.with(st) { mut s => s.closed += 1 }
+}
+
+priv fn lv_closed(st: std.sync.Mutex<LvPull>) -> u64 {
+    std.sync.Mutex.with(st) { s => s.closed }
+}
+
+/// Emits three JSON lines, 150 ms apart.
+layer LvStreamer: Streamer needs { std.sys.Clock } {
+    let st: std.sync.Mutex<LvPull> = std.sync.Mutex.new(LvPull { start_ms: 0, sent: 0, closed: 0 })
+
+    fn open(route: str, _query: str, _headers: str) -> Option<u64> {
+        if route != "ticks" { return Option.None }
+        lv_open(st, std.sys.Clock.now() / 1_000_000)
+        Option.Some(1u64)
+    }
+
+    fn next(_id: u64, mut out: std.bytes.Bytes) -> http.PullStep {
+        lv_next(st, std.sys.Clock.now() / 1_000_000, mut out)
+    }
+
+    fn close(_id: u64) { lv_close(st) }
+}
+
+layer LvWs: WsApp needs { std.sys.Net, std.sys.Clock } {
+    fn routes() -> Vec<WsRoute> { [WsRoute { path: "/ws/echo" }] }
+    fn authorize(_req: WsRequest) -> WsGate { WsGate.Accept }
+    fn serve(_req: WsRequest, mut ws: WebSocket) fails { WsClose } {
+        while true {
+            match ws.receive() {
+                WsMessage.Text(t) => ws.send_text("echo:$t"),
+                WsMessage.Bytes(b) => ws.send_bytes(b.view_of()),
+                WsMessage.Close { .. } => return,
+            }
+        }
+    }
+}
+
+priv fn lv_cfg() -> LiveConfig {
+    LiveConfig.new().sse("/events", "news").pull("/ticks", "ticks", "application/jsonl")
+}
+
+priv fn lv_listen() -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 16i32 })?
+}
+
+priv fn lv_connect(port: u16) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.connect(std.sys.SocketAddr.localhost(port), Option.None)?
+}
+
+priv fn lv_send(fd: std.os.Fd, text: str) -> bool needs { std.sys.Net } {
+    try { std.sys.Net.send(fd, text)?
+        true } catch { std.sys.IoError { .. } => false }
+}
+
+/// Reads into `buf` until it holds `needle`; false when the peer ends first.
+priv fn lv_read_until(fd: std.os.Fd, mut buf: std.bytes.Bytes, needle: str) -> bool needs { std.sys.Net } {
+    let tries = 0u64
+    while tries < 400 {
+        tries += 1
+        if std.bytes.find(buf.view_of(), 0, buf.len(), needle) < buf.len() { return true }
+        let n: u64 = std.sys.Net.recv_upto(fd, mut buf, 4096) catch { std.sys.IoError { .. } => 0u64 }
+        if n == 0 { return false }
+    }
+    false
+}
+
+priv fn lv_text(buf: std.bytes.Bytes) -> str { std.bytes.to_str(buf.view_of()) ?? "<bad utf8>" }
+
+priv fn lv_ms() -> u64 needs { std.sys.Clock } { std.sys.Clock.now() / 1_000_000 }
+
+priv fn lv_sse_client(port: u16) -> str needs { std.sys.Net, http.SseHub } {
+    try {
+        let fd = lv_connect(port)?
+        defer std.sys.Net.close_quiet(move fd)
+        if !lv_send(fd, "GET /events HTTP/1.1\r\nHost: x\r\n\r\n") { return "send" }
+        let buf = std.bytes.Bytes.new()
+        if !lv_read_until(fd, mut buf, "\r\n\r\n") { return "no head" }
+        let head = lv_text(buf)
+        if !head.contains("200 OK") || !head.contains("text/event-stream") { return "head: $head" }
+        // the stream is open: publish AFTER the client connected
+        if http.SseHub.subscriber_count("news") != 1 { return "not subscribed" }
+        let a = http.SseHub.publish("news", http.SseFrame { event: "tick", id: "1", data: "one" })
+        let b = http.SseHub.publish("news", http.SseFrame { event: "", id: "", data: "two\nlines" })
+        if a != 1 || b != 1 { return "publish count $a $b" }
+        if !lv_read_until(fd, mut buf, "data: lines\n\n") { return "events missing: ${lv_text(buf)}" }
+        let all = lv_text(buf)
+        if !all.contains("event: tick\nid: 1\ndata: one\n\n") { return "first event: $all" }
+        if !all.contains("data: two\ndata: lines\n\n") { return "second event: $all" }
+        "ok"
+    } catch {
+        std.sys.IoError { .. } => "io error",
+    }
+}
+
+priv fn lv_pull_client(port: u16) -> str needs { std.sys.Net, std.sys.Clock } {
+    try {
+        let fd = lv_connect(port)?
+        defer std.sys.Net.close_quiet(move fd)
+        if !lv_send(fd, "GET /ticks?x=1 HTTP/1.1\r\nHost: x\r\n\r\n") { return "send" }
+        let buf = std.bytes.Bytes.new()
+        if !lv_read_until(fd, mut buf, "{\"n\":0}\n") { return "no first line: ${lv_text(buf)}" }
+        let t1 = lv_ms()
+        let head = lv_text(buf)
+        if !head.contains("application/jsonl") || !head.contains("chunked") { return "head: $head" }
+        if head.contains("{\"n\":2}") { return "everything arrived at once" }
+        if !lv_read_until(fd, mut buf, "{\"n\":2}\n") { return "no last line: ${lv_text(buf)}" }
+        let t3 = lv_ms()
+        if t3 < t1 + 200 { return "lines not spread out: ${t3 - t1} ms" }
+        if !lv_read_until(fd, mut buf, "0\r\n\r\n") { return "no terminator" }
+        "ok"
+    } catch {
+        std.sys.IoError { .. } => "io error",
+    }
+}
+
+priv fn lv_rest_status(port: u16, request: str) -> str needs { std.sys.Net } {
+    try {
+        let fd = lv_connect(port)?
+        defer std.sys.Net.close_quiet(move fd)
+        if !lv_send(fd, request) { return "send" }
+        let buf = std.bytes.Bytes.new()
+        if !lv_read_until(fd, mut buf, "\r\n\r\n") { return "no head" }
+        let t = lv_text(buf)
+        let end = std.text.find(t, "\r\n") ?? t.len()
+        t[0..end].clone()
+    } catch {
+        std.sys.IoError { .. } => "io error",
+    }
+}
+
+test "live: an SSE client receives events published after it connected" {
+    provide {
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Signals.Test,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        http.SseHub.Memory(http.SseHubConfig {}),
+        LvNotes.Mem, LvNotes.Http.App, App(move lv_spec()),
+        LvStreamer, LvWs, LivePool(2), http.Exchange.FromApp, crypto.Unaudited, Live(move lv_cfg()),
+    } {
+        let listener = lv_listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let (served, res): (bool, str) = scope {
+            let tok = std.tasks.scope_token()
+            let cli = fork {
+                let r = lv_sse_client(port)
+                std.tasks.CancelToken.cancel(tok)
+                r
+            }
+            let once: Option<()> = try serve_live_on(listener, http.ServeOptions { drain_ms: 100 })
+            let r = std.tasks.Task.join<str, std.tasks.NoError>(move cli).ok() ?? "task-err"
+            (once is .Some, r)
+        }
+        assert served
+        assert res == "ok"
+    }
+}
+
+priv fn lv_ws_open(port: u16, mut rest: std.bytes.Bytes) -> Option<std.os.Fd> needs { std.sys.Net } {
+    lv_ws_open_with(port, "GET /ws/echo HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n", mut rest)
+}
+
+priv fn lv_ws_open_with(port: u16, req: str, mut rest: std.bytes.Bytes) -> Option<std.os.Fd> needs { std.sys.Net } {
+    try {
+        let fd = lv_connect(port)?
+        if !lv_send(fd, req) {
+            std.sys.Net.close_quiet(move fd)
+            return Option.None
+        }
+        if !lv_read_until(fd, mut rest, "\r\n\r\n") {
+            std.sys.Net.close_quiet(move fd)
+            return Option.None
+        }
+        if !lv_text(rest).contains("101 Switching Protocols") || !lv_text(rest).contains("Sec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=") {
+            std.sys.Net.close_quiet(move fd)
+            return Option.None
+        }
+        let at = std.bytes.find(rest.view_of(), 0, rest.len(), "\r\n\r\n") + 4
+        rest.consume(at)
+        Option.Some(move fd)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+}
+
+priv fn lv_ws_send(fd: std.os.Fd, op: u8, payload: [u8]) -> bool needs { std.sys.Net } {
+    let f = http.ws_encode_frame(true, op, payload, Option.Some([0x37u8, 0xfau8, 0x21u8, 0x3du8]))
+    try { std.sys.Net.send(fd, f.view_of())?
+        true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn lv_ws_next(fd: std.os.Fd, mut rest: std.bytes.Bytes) -> Option<http.WsFrame> needs { std.sys.Net } {
+    let tries = 0u64
+    while tries < 200 {
+        tries += 1
+        match http.ws_decode_frame(rest.view_of(), 1_048_576u64) {
+            http.WsDecoded.Frame { frame, consumed } => {
+                rest.consume(consumed)
+                return Option.Some(frame)
+            },
+            http.WsDecoded.Incomplete => {
+                let n: u64 = std.sys.Net.recv_upto(fd, mut rest, 4096) catch { std.sys.IoError { .. } => 0u64 }
+                if n == 0 { return Option.None }
+            },
+            _ => return Option.None,
+        }
+    }
+    Option.None
+}
+
+priv fn lv_ws_echo(fd: std.os.Fd, mut rest: std.bytes.Bytes, word: str) -> bool needs { std.sys.Net } {
+    if !lv_ws_send(fd, http.WS_OPCODE_TEXT, word) { return false }
+    let f = lv_ws_next(fd, mut rest) ?? return false
+    (std.bytes.to_str(f.payload.view_of()) ?? "") == "echo:$word"
+}
+
+priv fn lv_ws_close(fd: std.os.Fd, mut rest: std.bytes.Bytes) -> bool needs { std.sys.Net } {
+    let p = ws_close_payload(1000, "")
+    if !lv_ws_send(fd, http.WS_OPCODE_CLOSE, p.view_of()) { return false }
+    let f = lv_ws_next(fd, mut rest) ?? return false
+    f.opcode == http.WS_OPCODE_CLOSE
+}
+
+priv fn lv_ws_client(port: u16) -> str needs { std.sys.Net } {
+    let rest = std.bytes.Bytes.new()
+    let fd = lv_ws_open(port, mut rest) ?? return "no upgrade"
+    defer std.sys.Net.close_quiet(move fd)
+    if !lv_ws_echo(fd, mut rest, "hello") { return "echo" }
+    if !lv_ws_close(fd, mut rest) { return "close" }
+    "ok"
+}
+
+priv fn lv_mixed_client(port: u16) -> str needs { std.sys.Net } {
+    let ok = lv_rest_status(port, "GET /notes/7 HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+    if !ok.contains(" 200") { return "rest ok: $ok" }
+    let bad = lv_rest_status(port, "GET /notes/0 HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+    if !bad.contains(" 422") { return "rest validation: $bad" }
+    let gone = lv_rest_status(port, "GET /notes/9 HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+    if !gone.contains(" 404") { return "rest 404: $gone" }
+    let post = lv_rest_status(port, "POST /events HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+    if !post.contains(" 405") { return "post to sse path: $post" }
+    let nostream = lv_rest_status(port, "GET /nowhere HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+    if !nostream.contains(" 404") { return "unknown path: $nostream" }
+    let bad_ws = lv_rest_status(port, "GET /ws/echo HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 8\r\n\r\n")
+    if !bad_ws.contains(" 426") { return "ws version: $bad_ws" }
+    let w = lv_ws_client(port)
+    if w != "ok" { return "ws: $w" }
+    // REST still works after a WebSocket session ended
+    let after = lv_rest_status(port, "GET /notes/7 HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+    if !after.contains(" 200") { return "rest after ws: $after" }
+    "ok"
+}
+
+test "live: a pull stream delivers its lines incrementally" {
+    provide {
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Signals.Test,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        http.SseHub.Memory(http.SseHubConfig {}),
+        LvNotes.Mem, LvNotes.Http.App, App(move lv_spec()),
+        LvStreamer, LvWs, LivePool(2), http.Exchange.FromApp, crypto.Unaudited, Live(move lv_cfg()),
+    } {
+        let listener = lv_listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let (served, res): (bool, str) = scope {
+            let tok = std.tasks.scope_token()
+            let cli = fork {
+                let r = lv_pull_client(port)
+                std.tasks.CancelToken.cancel(tok)
+                r
+            }
+            let once: Option<()> = try serve_live_on(listener, http.ServeOptions { drain_ms: 100 })
+            let r = std.tasks.Task.join<str, std.tasks.NoError>(move cli).ok() ?? "task-err"
+            (once is .Some, r)
+        }
+        assert served
+        assert res == "ok"
+    }
+}
+
+test "live: REST through the App stack, WebSocket echo and the SSE path share one port" {
+    provide {
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Signals.Test,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        http.SseHub.Memory(http.SseHubConfig {}),
+        LvNotes.Mem, LvNotes.Http.App, App(move lv_spec()),
+        LvStreamer, LvWs, LivePool(2), http.Exchange.FromApp, crypto.Unaudited, Live(move lv_cfg()),
+    } {
+        let listener = lv_listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let (served, res): (bool, str) = scope {
+            let tok = std.tasks.scope_token()
+            let cli = fork {
+                let r = lv_mixed_client(port)
+                std.tasks.CancelToken.cancel(tok)
+                r
+            }
+            let once: Option<()> = try serve_live_on(listener, http.ServeOptions { drain_ms: 100 })
+            let r = std.tasks.Task.join<str, std.tasks.NoError>(move cli).ok() ?? "task-err"
+            (once is .Some, r)
+        }
+        assert served
+        assert res == "ok"
+    }
+}
+
+priv fn lv_two_sessions_client(port: u16) -> str needs { std.sys.Net } {
+    let ra = std.bytes.Bytes.new()
+    let a = lv_ws_open(port, mut ra) ?? return "first upgrade"
+    defer std.sys.Net.close_quiet(move a)
+    if !lv_ws_echo(a, mut ra, "a1") { return "echo a" }
+    // the first session is still open: the second one must be served at the same time
+    let rb = std.bytes.Bytes.new()
+    let b = lv_ws_open(port, mut rb) ?? return "second upgrade"
+    defer std.sys.Net.close_quiet(move b)
+    if !lv_ws_echo(b, mut rb, "b1") { return "echo b" }
+    if !lv_ws_echo(a, mut ra, "a2") { return "echo a again" }
+    // the reactor is free: REST answers while both sessions are open
+    let rest = lv_rest_status(port, "GET /notes/7 HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+    if !rest.contains(" 200") { return "rest during sessions: $rest" }
+    // the pool has two workers and both are busy: a third handshake is refused with 503
+    let third = lv_rest_status(port, "GET /ws/echo HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n")
+    if !third.contains(" 503") { return "third session: $third" }
+    if !lv_ws_close(a, mut ra) { return "close a" }
+    if !lv_ws_close(b, mut rb) { return "close b" }
+    "ok"
+}
+
+@timeout(ms: 20000)
+test "live: two WebSocket sessions run at once and the reactor stays free" {
+    provide {
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Signals.Test,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        http.SseHub.Memory(http.SseHubConfig {}),
+        LvNotes.Mem, LvNotes.Http.App, App(move lv_spec()),
+        LvStreamer, LvWs, LivePool(2), http.Exchange.FromApp, crypto.Unaudited, Live(move lv_cfg()),
+    } {
+        let listener = lv_listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let (served, res): (bool, str) = scope {
+            let tok = std.tasks.scope_token()
+            let cli = fork {
+                let r = lv_two_sessions_client(port)
+                std.tasks.CancelToken.cancel(tok)
+                r
+            }
+            let once: Option<()> = try serve_live_on(listener, http.ServeOptions { drain_ms: 100 })
+            let r = std.tasks.Task.join<str, std.tasks.NoError>(move cli).ok() ?? "task-err"
+            (once is .Some, r)
+        }
+        assert served
+        assert res == "ok"
+    }
+}
+
+priv fn lv_shutdown_client(port: u16) -> str needs { std.sys.Net, std.sys.Signals.TestControl } {
+    try {
+        let sse = lv_connect(port)?
+        defer std.sys.Net.close_quiet(move sse)
+        if !lv_send(sse, "GET /events HTTP/1.1\r\nHost: x\r\n\r\n") { return "send" }
+        let sb = std.bytes.Bytes.new()
+        if !lv_read_until(sse, mut sb, "\r\n\r\n") { return "no sse head" }
+        let rest = std.bytes.Bytes.new()
+        let ws = lv_ws_open(port, mut rest) ?? return "no upgrade"
+        defer std.sys.Net.close_quiet(move ws)
+        if !lv_ws_echo(ws, mut rest, "x") { return "echo" }
+        std.sys.Signals.Test.inject(std.sys.Signal.Term)
+        // the server drains: the SSE stream is closed by the server (end of stream, no more events)
+        if lv_read_until(sse, mut sb, "NEVER-SENT") { return "stream was not closed" }
+        "ok"
+    } catch {
+        std.sys.IoError { .. } => "io error",
+    }
+}
+
+@timeout(ms: 20000)
+test "live: SIGTERM drains the server and closes the SSE streams" {
+    provide {
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Signals.Test,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        http.SseHub.Memory(http.SseHubConfig {}),
+        LvNotes.Mem, LvNotes.Http.App, App(move lv_spec()),
+        LvStreamer, LvWs, LivePool(2), http.Exchange.FromApp, crypto.Unaudited, Live(move lv_cfg()),
+    } {
+        let listener = lv_listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let (served, res): (bool, str) = scope {
+            let cli = fork { lv_shutdown_client(port) }
+            let once: Option<()> = try serve_live_on(listener, http.ServeOptions { drain_ms: 500 })
+            let r = std.tasks.Task.join<str, std.tasks.NoError>(move cli).ok() ?? "task-err"
+            (once is .Some, r)
+        }
+        assert served
+        assert res == "ok"
+    }
+}
+
+test "live: live routes are documented in the OpenAPI document" {
+    let spec = lv_spec().document_live(lv_cfg()).document_websocket("/ws/echo", "Echo")
+    let doc = build_openapi(spec)?.to_json()
+    let j = std.json.Value.parse(doc)?
+    let sse = j.get("paths")?.get("/events")?.get("get")?
+    assert sse.get("operationId")?.as_str() == .Some("sse_events")
+    assert sse.get("responses")?.get("200")?.get("content")?.get("text/event-stream")?.kind() == std.json.Kind.Object
+    let pull = j.get("paths")?.get("/ticks")?.get("get")?
+    assert pull.get("responses")?.get("200")?.get("content")?.get("application/jsonl")?.kind() == std.json.Kind.Object
+    let ws = j.get("paths")?.get("/ws/echo")?.get("get")?
+    assert ws.get("x-websocket")?.encode() == "true"
+    assert ws.get("responses")?.get("101")?.kind() == std.json.Kind.Object
+    // the derived REST route stays documented
+    assert j.get("paths")?.get("/notes/{id}")?.kind() == std.json.Kind.Object
+}
+
+@timeout(ms: 20000)
+test "live: with LiveInline a session runs on the reactor and still echoes" {
+    provide {
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Signals.Test,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        http.SseHub.Memory(http.SseHubConfig {}),
+        LvNotes.Mem, LvNotes.Http.App, App(move lv_spec()),
+        LvStreamer, LvWs, LiveInline, http.Exchange.FromApp, crypto.Unaudited, Live(move lv_cfg()),
+    } {
+        let listener = lv_listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let (served, res): (bool, str) = scope {
+            let tok = std.tasks.scope_token()
+            let cli = fork {
+                let r = lv_ws_client(port)
+                std.tasks.CancelToken.cancel(tok)
+                r
+            }
+            let once: Option<()> = try serve_live_on(listener, http.ServeOptions { drain_ms: 100 })
+            let r = std.tasks.Task.join<str, std.tasks.NoError>(move cli).ok() ?? "task-err"
+            (once is .Some, r)
+        }
+        assert served
+        assert res == "ok"
+    }
+}
+
+priv fn lv_pending_item(key: u64) -> (u64, WsRequest, str, u64, u64) {
+    (key, WsRequest { route: 0u32, pattern: "/ws/echo", params: [], query: "", headers: [] }, "", 1024u64, 1000u64)
+}
+
+test "live: a pending WebSocket slot is purged by connection id" {
+    let pending = ws_pending_max(2)
+    std.sync.Shared.with_mutex(pending, |mut p: WsPending| { p.conns.push(lv_pending_item(11u64)) })
+    std.sync.Shared.with_mutex(pending, |mut p: WsPending| { p.conns.push(lv_pending_item(12u64)) })
+    ws_purge_pending(pending, (3u64 << 32) | 11u64)
+    let left = std.sync.Shared.with_mutex(pending, |mut p: WsPending| -> u64 { p.conns.len() })
+    assert left == 1
+    ws_purge_pending(pending, 11u64)
+    let still = std.sync.Shared.with_mutex(pending, |mut p: WsPending| -> u64 { p.conns.len() })
+    assert still == 1
+    std.sync.Shared.release_mutex(move pending)
+}
+
+/// Sends the upgrade request and resets the connection without reading the 101.
+priv fn lv_ws_reset(port: u16) -> bool needs { std.sys.Net } {
+    try {
+        let fd = lv_connect(port)?
+        let req = "GET /ws/echo HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        let _ = lv_send(fd, req)
+        std.sys.Net.close_quiet(move fd)
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn lv_reset_client(port: u16) -> str needs { std.sys.Net, std.sys.Clock } {
+    for _i in 0..6 { let _ = lv_ws_reset(port) }
+    std.sys.Clock.sleep(std.time.Duration { ns: 300_000_000 })
+    let w = lv_ws_client(port)
+    if w != "ok" { return "good handshake after resets: $w" }
+    "ok"
+}
+
+@timeout(ms: 20000)
+test "live: handshakes that reset before the 101 do not leak slots past max_sessions" {
+    provide {
+        crypto.Unaudited,
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Signals.Test,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        http.SseHub.Memory(http.SseHubConfig {}),
+        LvNotes.Mem, LvNotes.Http.App, App(move lv_spec()),
+        LvStreamer, LvWs, LivePool(2), http.Exchange.FromApp, Live(move lv_cfg().pending_ms(200)),
+    } {
+        let listener = lv_listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let (served, res): (bool, str) = scope {
+            let tok = std.tasks.scope_token()
+            let cli = fork {
+                let r = lv_reset_client(port)
+                std.tasks.CancelToken.cancel(tok)
+                r
+            }
+            let once: Option<()> = try serve_live_on(listener, http.ServeOptions { drain_ms: 100 })
+            let r = std.tasks.Task.join<str, std.tasks.NoError>(move cli).ok() ?? "task-err"
+            (once is .Some, r)
+        }
+        assert served
+        assert res == "ok"
+    }
+}
+
+priv fn lv_job(pending: std.sync.Shared<std.sync.Mutex<WsPending>>) -> LiveJob needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = lv_listen()?
+    LiveJob { item: lv_pending_item(1u64), fd: move fd, buffered: std.bytes.Bytes.new(), pending: pending.share() }
+}
+
+/// True when the pool queued `job`; a job it gives back is closed.
+priv fn lv_queued(move job: LiveJob) -> bool needs { LiveSessions, std.sys.Net } {
+    match LiveSessions.submit(move job) {
+        .Some(back) => {
+            live_drop_job(move back)
+            false
+        },
+        .None => true,
+    }
+}
+
+test "live: the LivePool queue is bounded to the pool size and a full queue gives the job back" {
+    provide { std.sys.Net.Live, LivePool(2) } {
+        let pending = ws_pending_max(2)
+        defer std.sync.Shared.release_mutex(move pending)
+        // no worker is waiting: both jobs fit in the queue (a rendezvous queue refused the first one)
+        assert lv_queued(lv_job(pending)?)
+        assert lv_queued(lv_job(pending)?)
+        assert !lv_queued(lv_job(pending)?)
+        LiveSessions.close()
+    }
+}

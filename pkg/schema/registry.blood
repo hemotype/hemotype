@@ -1,0 +1,70 @@
+namespace hemotype.schema
+
+/// Two different schemas were registered under the same name.
+@derive(Eq, Show)
+pub struct SchemaConflict {
+    pub name: str,
+}
+
+/// Named component schemas, in insertion order. `$ref` nodes resolve through it.
+@derive(Eq, Show)
+pub struct Registry {
+    pub schemas: Vec<Named>,
+}
+
+/// An empty registry.
+pub fn Registry.new() -> Registry {
+    Registry { schemas: [] }
+}
+
+priv fn registry_ref_loops(r: Registry, start: str) -> bool {
+    let cur = start.clone()
+    for _step in 0..r.schemas.len() + 1 {
+        let next = r.get(cur) ?? Schema.any()
+        if next.ref_name.len() == 0 {
+            return false
+        }
+        if next.ref_name == start {
+            return true
+        }
+        cur = next.ref_name.clone()
+    }
+    true
+}
+
+/// Register `schema` as `name`. The same schema again is a no-op; a different one fails.
+/// A schema that would close a pure `$ref` cycle (`A -> A`, `A -> B -> A`) also fails.
+pub fn Registry.add(mut r: Registry, name: str, move schema: Schema) fails { SchemaConflict } {
+    for n in r.schemas {
+        if n.name == name {
+            if n.schema == schema {
+                return
+            }
+            fail SchemaConflict { name: name.clone() }
+        }
+    }
+    r.schemas.push(Named { name: name.clone(), schema: move schema })
+    if registry_ref_loops(r, name) {
+        r.schemas.truncate(r.schemas.len() - 1)
+        fail SchemaConflict { name: name.clone() }
+    }
+}
+
+/// The schema registered as `name`, if any.
+pub fn Registry.get(r: Registry, name: str) -> Option<Schema> {
+    for n in r.schemas {
+        if n.name == name {
+            return .Some(n.schema.clone())
+        }
+    }
+    .None
+}
+
+/// Every registered name, in insertion order.
+pub fn Registry.names(r: Registry) -> Vec<str> {
+    let out: Vec<str> = []
+    for n in r.schemas {
+        out.push(n.name.clone())
+    }
+    out
+}

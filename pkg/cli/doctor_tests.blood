@@ -1,0 +1,159 @@
+namespace hemotype.cli
+
+priv fn doc_healthy() -> DoctorFacts {
+    DoctorFacts {
+        os: "macos",
+        arch: "arm64",
+        os_version: "15.2",
+        blood_version: .Some("0.0.28"),
+        pinned: .Some("0.0.28"),
+        clang: .Some("clang 21"),
+        cache_dir: "/home/u/.cache/blood",
+        cache_writable: true,
+        port: 8000u16,
+        port_free: true,
+        in_project: false,
+        grants_ok: true,
+        optional: [("podman", true), ("docker", false), ("uv", true), ("oha", false)],
+    }
+}
+
+priv fn doc_status(checks: Vec<Check>, id: str) -> CheckStatus {
+    for c in checks {
+        if c.id == id {
+            return c.status
+        }
+    }
+    CheckStatus.Skip
+}
+
+test "parse: doctor defaults and flags" {
+    assert parse_cli(["doctor"]) == CliCommand.Doctor { json: false, port: 8000u16 }
+    assert parse_cli(["doctor", "--json", "--port", "9100"]) == CliCommand.Doctor { json: true, port: 9100u16 }
+    assert parse_cli(["doctor", "--port", "abc"]) is .Invalid { .. }
+    assert parse_cli(["doctor", "--port", "0"]) is .Invalid { .. }
+    assert parse_cli(["doctor", "extra"]) is .Invalid { .. }
+}
+
+test "doctor: healthy macOS arm64 15 has no failure" {
+    let checks = doctor_checks(doc_healthy())
+    let ids: Vec<str> = [c.id.clone() for c in checks]
+    assert ids == ["blood", "toolchain", "platform", "build-tools", "cache", "port", "project", "optional:podman", "optional:docker", "optional:uv", "optional:oha"]
+    assert exit_code(checks) == 0u8
+    assert doc_status(checks, "optional:docker") == CheckStatus.Skip
+    assert doc_status(checks, "optional:uv") == CheckStatus.Ok
+}
+
+test "doctor: missing blood fails with the install line" {
+    let f = doc_healthy()
+    f.blood_version = .None
+    let checks = doctor_checks(f)
+    assert doc_status(checks, "blood") == CheckStatus.Fail
+    assert checks[0].fix.contains("curl -fsSL https://blood-lang.org/install.sh | sh")
+    assert exit_code(checks) == 1u8
+}
+
+test "doctor: macOS on x86_64 fails the platform check" {
+    let f = doc_healthy()
+    f.arch = "x86_64"
+    assert doc_status(doctor_checks(f), "platform") == CheckStatus.Fail
+    let g = doc_healthy()
+    g.os_version = "14.7"
+    assert doc_status(doctor_checks(g), "platform") == CheckStatus.Fail
+}
+
+test "doctor: pin mismatch warns, busy port warns, exit stays 0" {
+    let f = doc_healthy()
+    f.pinned = .Some("0.0.30")
+    f.port_free = false
+    let checks = doctor_checks(f)
+    assert doc_status(checks, "toolchain") == CheckStatus.Warn
+    assert doc_status(checks, "port") == CheckStatus.Warn
+    assert checks[1].fix == "blood toolchain install 0.0.30"
+    assert exit_code(checks) == 0u8
+}
+
+test "doctor: missing clang and grants fail" {
+    let f = doc_healthy()
+    f.clang = .None
+    f.in_project = true
+    f.grants_ok = false
+    let checks = doctor_checks(f)
+    assert doc_status(checks, "build-tools") == CheckStatus.Fail
+    assert doc_status(checks, "project") == CheckStatus.Fail
+    assert checks[3].fix == "xcode-select --install"
+    assert checks[6].fix.contains("docs/install.md#grants")
+}
+
+test "doctor_text and doctor_json: exact output" {
+    let checks: Vec<Check> = [
+        Check { id: "blood", status: .Ok, detail: "blood 0.0.28", fix: "" },
+        Check { id: "port", status: .Warn, detail: "port 8000 is busy", fix: "pass --port N" },
+    ]
+    let text = doctor_text(checks)
+    assert text == "ok   blood        blood 0.0.28\nwarn port         port 8000 is busy\n  fix: pass --port N\ndoctor: 1 ok, 1 warn, 0 fail, 0 skipped\n"
+    let json = doctor_json(checks)
+    assert json == "{\"checks\":[{\"id\":\"blood\",\"status\":\"ok\",\"detail\":\"blood 0.0.28\",\"fix\":\"\"},{\"id\":\"port\",\"status\":\"warn\",\"detail\":\"port 8000 is busy\",\"fix\":\"pass --port N\"}],\"ok\":true}"
+}
+
+test "source_from: flag beats env, empty is Auto" {
+    assert source_from("", "") == Option.Some(Source.Auto)
+    assert source_from("", "path:/x") == Option.Some(Source.Path { dir: "/x" })
+    assert source_from("workspace", "path:/x") == Option.Some(Source.Workspace)
+    assert source_from("", "ftp:x") == Option.None
+}
+
+test "resolve_source: Auto outside a workspace is the default source" {
+    assert resolve_source(.Auto, false) == default_source()
+    assert default_source() == Source.Git { url: "https://github.com/hemotype/hemotype", tag: "v0.1.0" }
+}
+
+test "grants: only Git and Path hemotype deps need grants" {
+    assert doc_grants_ok(package_text("demo", .Workspace))
+    assert doc_grants_ok(package_text("demo", .Git { url: "https://h/r", tag: "v1" }))
+    assert doc_grants_ok(package_text("demo", .Path { dir: "../h/pkg/hemotype" }))
+    assert doc_grants_ok("Package {\n    name: \"hemotype.cli\"\n    deps: []\n}\n")
+    let git = package_text("demo", .Git { url: "https://h/r", tag: "v1" })
+    let cut = git.find("    grants: [") ?? git.len()
+    assert !doc_grants_ok(git[0..cut].clone())
+    let path = package_text("demo", .Path { dir: "../h/pkg/hemotype" })
+    let pcut = path.find("    grants: [") ?? path.len()
+    assert !doc_grants_ok(path[0..pcut].clone())
+}
+
+test "json: control characters are escaped and non-ASCII is kept whole" {
+    let checks: Vec<Check> = [Check { id: "cache", status: .Ok, detail: "/home/jos\u{e9}/a\tb\r\u{1}", fix: "" }]
+    let json = doctor_json(checks)
+    assert json.contains("\"detail\":\"/home/jos\u{e9}/a\\tb\\r\\u0001\"")
+}
+
+test "cache: dir resolution and quoted fix" {
+    assert doc_cache_dir("/home/u", "") == "/home/u/.cache/blood"
+    assert doc_cache_dir("/home/u", "/x/c") == "/x/c/blood"
+    assert doc_quote("/a b/it's") == "'/a b/it'\\''s'"
+    let f = doc_healthy()
+    f.cache_writable = false
+    f.cache_dir = "/a b/it's"
+    let checks = doctor_checks(f)
+    assert checks[4].fix == "make the folder writable: chmod u+w '/a b/it'\\''s'"
+}
+
+test "platform: macOS 26.0 passes, 14.7.2 fails" {
+    let f = doc_healthy()
+    f.os_version = "26.0"
+    assert doc_status(doctor_checks(f), "platform") == CheckStatus.Ok
+    let g = doc_healthy()
+    g.os_version = "14.7.2"
+    assert doc_status(doctor_checks(g), "platform") == CheckStatus.Fail
+    let h = doc_healthy()
+    h.os_version = "15.0.1"
+    assert doc_status(doctor_checks(h), "platform") == CheckStatus.Ok
+}
+
+test "doctor_text: Fail and Skip lines exactly" {
+    let checks: Vec<Check> = [
+        Check { id: "blood", status: .Fail, detail: "blood is not on PATH", fix: "install it" },
+        Check { id: "optional:oha", status: .Skip, detail: "not found; load generator", fix: "" },
+    ]
+    assert doctor_text(checks) == "FAIL blood        blood is not on PATH\n  fix: install it\nskip optional:oha not found; load generator\ndoctor: 0 ok, 0 warn, 1 fail, 1 skipped\n"
+}

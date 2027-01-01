@@ -1,0 +1,94 @@
+namespace termshot
+
+/// Escapes `&`, `<`, `>`, `"` and `'` so `s` is safe in XML text and attribute values.
+pub fn escape_xml(s: str) -> str {
+    let out = ""
+    for c in s.chars() {
+        if c == 38 {
+            out.push("&amp;")
+        } else if c == 60 {
+            out.push("&lt;")
+        } else if c == 62 {
+            out.push("&gt;")
+        } else if c == 34 {
+            out.push("&quot;")
+        } else if c == 39 {
+            out.push("&apos;")
+        } else {
+            out.push_char(c)
+        }
+    }
+    out
+}
+
+/// Style class of a terminal line: `prompt`, `error`, `warn`, `ok` or `plain` (checked in that order).
+pub fn line_class(line: str) -> str {
+    if std.text.starts_with(line, "$ ") {
+        return "prompt"
+    }
+    if std.text.starts_with(line, "error") || std.text.starts_with(line, "rejected") {
+        return "error"
+    }
+    if std.text.starts_with(line, "warning") || std.text.starts_with(line, "WARNING") {
+        return "warn"
+    }
+    if std.text.starts_with(line, "ok") || std.text.contains(line, " passed") {
+        return "ok"
+    }
+    "plain"
+}
+
+priv fn render_lines(text: str) -> Vec<str> {
+    let clean = std.text.replace(std.text.replace(text, "\r", ""), "\t", "    ")
+    let rows: Vec<str> = []
+    for l in std.text.lines(clean) {
+        rows.push(l.clone())
+    }
+    loop (n: u64 = rows.len()) {
+        if n == 0 { break }
+        if std.text.trim(rows[n - 1]) != "" { break }
+        rows.truncate(n - 1)
+        continue(n - 1)
+    }
+    if rows.len() == 0 {
+        rows.push("")
+    }
+    rows
+}
+
+/// Renders terminal `text` as an SVG image with a title bar. Tabs become 4 spaces, trailing empty lines are
+/// dropped and at least one line is drawn. Metrics: font 14, char width 8.4, line height 20, padding 20, bar 32.
+pub fn render(text: str, title: str) -> str {
+    let rows = render_lines(text)
+    let cols: u64 = 60
+    for r in rows {
+        cols = std.num.max(cols, std.text.char_count(r))
+    }
+    let width: u64 = 40 + (cols * 84 + 9) / 10
+    let height: u64 = 32 + 40 + rows.len() * 20
+    let t = escape_xml(title)
+    let out = ""
+    out.push("<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"$width\" height=\"$height\" viewBox=\"0 0 $width $height\" role=\"img\" aria-label=\"$t\">\n")
+    out.push("<title>$t</title>\n")
+    out.push("<style>\n")
+    out.push("text { font-family: Menlo, Consolas, 'DejaVu Sans Mono', monospace; font-size: 14px; white-space: pre; }\n")
+    out.push(".plain { fill: #d4d4d4; }\n.prompt { fill: #7ec3ff; }\n.error { fill: #ff7b72; }\n")
+    out.push(".warn { fill: #e3b341; }\n.ok { fill: #56d364; }\n.ttl { fill: #9da5b4; font-size: 13px; }\n")
+    out.push("</style>\n")
+    out.push("<rect class=\"bg\" x=\"0\" y=\"0\" width=\"$width\" height=\"$height\" rx=\"8\" fill=\"#1e1e1e\"/>\n")
+    out.push("<rect class=\"bar\" x=\"0\" y=\"0\" width=\"$width\" height=\"32\" fill=\"#2d2d2d\"/>\n")
+    out.push("<circle cx=\"20\" cy=\"16\" r=\"6\" fill=\"#ff5f56\"/>\n")
+    out.push("<circle cx=\"40\" cy=\"16\" r=\"6\" fill=\"#ffbd2e\"/>\n")
+    out.push("<circle cx=\"60\" cy=\"16\" r=\"6\" fill=\"#27c93f\"/>\n")
+    out.push("<text class=\"ttl\" x=\"80\" y=\"21\" xml:space=\"preserve\">$t</text>\n")
+    let i: u64 = 0
+    for r in rows {
+        let y = 32 + 20 + i * 20 + 15
+        let cls = line_class(r)
+        let esc = escape_xml(r)
+        out.push("<text class=\"$cls\" x=\"20\" y=\"$y\" xml:space=\"preserve\">$esc</text>\n")
+        i = i + 1
+    }
+    out.push("</svg>\n")
+    out
+}

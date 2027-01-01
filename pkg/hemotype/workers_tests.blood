@@ -1,0 +1,41 @@
+namespace hemotype
+
+test "workers: auto means 0 and resolves to the pool width, capped" {
+    assert parse_args(rt_args("serve --workers auto")) == Command.Serve { host: "127.0.0.1", port: 8000, workers: 0 }
+    let env: Vec<(str, str)> = [("HEMOTYPE_WORKERS", "auto")]
+    assert parse_args_env(rt_args(""), env, 8000) == Command.Serve { host: "127.0.0.1", port: 8000, workers: 0 }
+    assert resolve_workers(0, 8) == 8
+    assert resolve_workers(0, 500) == MAX_WORKERS
+    assert resolve_workers(0, 0) == 1
+    assert resolve_workers(3, 8) == 3
+    assert parse_args(rt_args("serve --workers 65")) is .Invalid { .. }
+}
+
+priv fn wk_client(port: u16) -> str needs { std.sys.Net, std.sys.Signals.TestControl } {
+    try {
+        let c = lv_connect(port)?
+        defer std.sys.Net.close_quiet(move c)
+        if !lv_send(c, "GET /notes/1 HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n") { return "send" }
+        let b = std.bytes.Bytes.new()
+        let got = lv_read_until(c, mut b, "HTTP/1.1 ")
+        std.sys.Signals.Test.inject(std.sys.Signal.Term)
+        if got { "ok" } else { "no answer" }
+    } catch {
+        std.sys.IoError { .. } => "io error",
+    }
+}
+
+@timeout(ms: 20000)
+test "workers: 3 reactors on one listener answer and all stop on SIGTERM" {
+    provide {
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Signals.Test, std.sys.Stdio.Capture, std.tasks.Tasks = std.tasks.PoolTasks, http.WorkerHandler.None,
+        LvNotes.Mem, LvNotes.Http.App, App(move lv_spec()),
+    } {
+        let res: str = scope {
+            let cli = fork { wk_client(18471) }
+            run_listen(http.LOOPBACK, 18471, 3, 0)
+            std.tasks.Task.join<str, std.tasks.NoError>(move cli).ok() ?? "task-err"
+        }
+        assert res == "ok"
+    }
+}

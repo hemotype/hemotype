@@ -1,0 +1,40 @@
+namespace hemotype.auth.tests
+
+test "password form parses" {
+    let f = hemotype.auth.PasswordForm.parse("grant_type=password&username=ada%40x.org&password=p+w%26&scope=read+write&client_id=web&client_secret=s")?
+    assert f.username == "ada@x.org"
+    assert f.password == "p w&"
+    assert f.scopes == ["read", "write"]
+    assert f.client_id == "web"
+    assert f.client_secret == "s"
+    let g = hemotype.auth.PasswordForm.parse("grant_type=password&username=a&password=b")?
+    assert g.scopes.len() == 0
+    assert g.client_id == ""
+}
+
+test "password form rejects invalid requests" {
+    assert (try hemotype.auth.PasswordForm.parse("username=a&password=b")) is .Err(_)
+    assert (try hemotype.auth.PasswordForm.parse("grant_type=client_credentials&username=a&password=b")) is .Err(_)
+    assert (try hemotype.auth.PasswordForm.parse("grant_type=password&password=b")) is .Err(_)
+    assert (try hemotype.auth.PasswordForm.parse("grant_type=password&username=a")) is .Err(_)
+    assert (try hemotype.auth.PasswordForm.parse("")) is .Err(_)
+}
+
+test "token and error json" {
+    assert hemotype.auth.token_response_json("t\"1", 3600, ["a", "b"]) == "{\"access_token\":\"t\\\"1\",\"token_type\":\"bearer\",\"expires_in\":3600,\"scope\":\"a b\"}"
+    assert hemotype.auth.token_response_json("t", 60, []) == "{\"access_token\":\"t\",\"token_type\":\"bearer\",\"expires_in\":60}"
+    assert hemotype.auth.oauth_error_json("invalid_grant", "bad password") == "{\"error\":\"invalid_grant\",\"error_description\":\"bad password\"}"
+    assert hemotype.auth.oauth_error_json("invalid_request", "") == "{\"error\":\"invalid_request\"}"
+}
+
+test "is_json_media_type" {
+    assert hemotype.auth.is_json_media_type("application/json")
+    assert hemotype.auth.is_json_media_type("Application/JSON; charset=utf-8")
+    assert hemotype.auth.is_json_media_type("application/problem+json")
+    assert hemotype.auth.is_json_media_type(" application/vnd.api+json ;x=1")
+    assert !hemotype.auth.is_json_media_type("text/plain")
+    assert !hemotype.auth.is_json_media_type("application/+json")
+    assert !hemotype.auth.is_json_media_type("application/x-www-form-urlencoded")
+    assert !hemotype.auth.is_json_media_type("multipart/form-data; boundary=json")
+    assert !hemotype.auth.is_json_media_type("")
+}

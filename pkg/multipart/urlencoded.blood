@@ -1,0 +1,64 @@
+namespace hemotype.multipart
+
+priv fn hex_val(c: u8) -> Option<u64> {
+    let v = c.to_u64()
+    if v >= 48u64 && v <= 57u64 { return Option.Some(v - 48u64) }
+    if v >= 97u64 && v <= 102u64 { return Option.Some(v - 87u64) }
+    if v >= 65u64 && v <= 70u64 { return Option.Some(v - 55u64) }
+    Option.None
+}
+
+/// Percent-decodes `s` into bytes (`+` becomes a space when `plus`); `None` on a bad escape.
+priv fn pct_decode(s: [u8], plus: bool) -> Option<Vec<u8>> {
+    let n = s.len()
+    let out: Vec<u8> = Vec.with_capacity(n)
+    let i = 0u64
+    while i < n {
+        let c = s[i]
+        if c == 37u8 {
+            if n - i < 3u64 { return Option.None }
+            let .Some(hi) = hex_val(s[i + 1u64]) else { return Option.None }
+            let .Some(lo) = hex_val(s[i + 2u64]) else { return Option.None }
+            out.push((hi * 16u64 + lo).to_u8())
+            i += 3u64
+        } else if c == 43u8 && plus {
+            out.push(32u8)
+            i += 1u64
+        } else {
+            out.push(c)
+            i += 1u64
+        }
+    }
+    Option.Some(out)
+}
+
+priv fn decode_text(s: [u8], limits: Limits) -> str fails { FormError } {
+    let .Some(bytes) = pct_decode(s, true) else {
+        fail .BadEncoding { detail: "invalid percent escape" }
+    }
+    if bytes.len() > limits.max_part_bytes { fail .PartTooLarge { detail: "urlencoded value exceeds the per-part limit" } }
+    if !std.bytes.is_valid_utf8(bytes) { fail .BadEncoding { detail: "value is not valid UTF-8" } }
+    std.text.from_utf8_lossy(bytes)
+}
+
+/// Parses an `application/x-www-form-urlencoded` body: `&` separates pairs, `+` is a space, `%XX`
+/// is a byte, repeated keys stay in order, a pair without `=` has an empty value, empty pairs are skipped.
+pub fn parse_urlencoded(body: str, limits: Limits) -> Form fails { FormError } {
+    let bb: [u8] = body
+    let n = bb.len()
+    if n > limits.max_total_bytes { fail .BodyTooLarge { detail: "body exceeds the total limit" } }
+    let fields: Vec<Field> = []
+    let at = 0u64
+    while at <= n {
+        let amp = std.bytes.find_byte(bb, at, n, 38u8)
+        if amp > at {
+            let eq = std.bytes.find_byte(bb, at, amp, 61u8)
+            if fields.len() >= limits.max_fields { fail .TooManyFields { detail: "more fields than allowed" } }
+            let name = decode_text(bb[at..eq], limits)?
+            let value = if eq < amp { decode_text(bb[eq + 1u64..amp], limits)? } else { "" }
+            fields.push(Field { name, value })
+        }
+        at = amp + 1u64
+    }
+    Form { fields, files: [] }
+}

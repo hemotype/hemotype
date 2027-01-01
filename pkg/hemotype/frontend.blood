@@ -1,0 +1,109 @@
+namespace hemotype
+
+/// What [[Frontend]] answers when no file matches. `Index` serves `index.html` (client-side routing),
+/// `NotFoundPage` serves `404.html` with status 404, `Auto` picks `Index` when `index.html` exists and
+/// otherwise `NotFoundPage` when `404.html` exists, and `Off` serves only real files.
+@derive(Copy, Eq, Show)
+pub enum FrontendFallback { Index, NotFoundPage, Auto, Off }
+
+/// Settings for the [[Frontend]] layer: a folder with a built single-page app.
+///
+/// `url_prefix` mounts it (`""` = site root). `skip_prefixes` lists URL prefixes (for example `"/api"`) that never
+/// get a fallback page, so a missing API path stays a plain 404. Files are served with `cache_control` when set.
+pub struct FrontendConfig {
+    pub dir: str,
+    pub url_prefix: str = "",
+    pub fallback: FrontendFallback = .Auto,
+    pub skip_prefixes: Vec<str> = [],
+    pub cache_control: Option<str> = .None,
+}
+
+/// A missing frontend build: `path` is the folder or file that was not found.
+pub struct FrontendMissing { path: str }
+
+/// Serves a built single-page app. Routes of the inner app always win; the layer answers only GET and HEAD
+/// requests the inner app does not match: real files from `dir` first (`index.html` for directories), then the
+/// fallback. `Index` applies to requests that accept HTML whose last path segment has no file extension, so
+/// `/app/settings` gets the shell while `/missing.js` is a 404. Layers placed after `Frontend` guard its files too.
+layer Frontend(move cfg: FrontendConfig): http.App needs { http.App, std.sys.Fs } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        http.App.routes(mut b)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let target = static_target(cfg.url_prefix, req)
+        if target == "" { return http.App.handle(mut req) }
+        let root = std.path.OsPath.from_str(cfg.dir)
+        let opts = http.FileOptions { index: .Some("index.html"), cache_control: cfg.cache_control.clone() }
+        let r = http.serve_file(root, target, req, opts)
+        if r.status != 404 { return r }
+        match front_fallback(cfg, root, target, req, opts) {
+            .Some(page) => page,
+            .None => http.App.handle(mut req),
+        }
+    }
+}
+
+/// Checks that the frontend build exists. Returns `""` when `dir` and `dir/index.html` are present. When something
+/// is missing it returns a warning text if `dev` is true and fails with [[FrontendMissing]] otherwise.
+pub fn check_frontend(cfg: FrontendConfig, dev: bool) -> str needs { std.sys.Fs } fails { FrontendMissing } {
+    let missing = front_first_missing(cfg)
+    if missing == "" { return "" }
+    if dev { return "frontend build not found: ${missing} (run your frontend build; API routes still work)" }
+    fail FrontendMissing { path: missing }
+}
+
+priv fn front_first_missing(cfg: FrontendConfig) -> str needs { std.sys.Fs } {
+    if !front_exists(cfg.dir) { return cfg.dir.clone() }
+    let index = "${cfg.dir}/index.html"
+    if cfg.fallback != .NotFoundPage && cfg.fallback != .Off && !front_exists(index) { return index }
+    ""
+}
+
+priv fn front_exists(path: str) -> bool needs { std.sys.Fs } {
+    let st: Option<std.sys.Stat> = try { .Some(std.sys.Fs.lstat(path)?) } catch { std.sys.IoError { .. } => .None }
+    st is .Some(_)
+}
+
+priv fn front_last_segment_has_ext(path: str) -> bool {
+    let slash = std.text.rfind(path, "/") ?? 0
+    let seg = path[slash..path.len()]
+    (std.text.find(seg, ".") ?? seg.len()) < seg.len()
+}
+
+priv fn front_accepts_html(req: http.Request) -> bool {
+    let a = req.header("Accept") ?? ""
+    a == "" || a.contains("text/html") || a.contains("*/*")
+}
+
+priv fn front_skipped(cfg: FrontendConfig, target: str) -> bool {
+    for p in cfg.skip_prefixes {
+        let q = static_prefix(p)
+        if q.len() > 0 && (target == q || target.starts_with("${q}/")) { return true }
+    }
+    false
+}
+
+priv fn front_page(root: std.path.OsPath, name: str, req: http.Request, opts: http.FileOptions, status: u16) -> Option<http.Response> needs { std.sys.Fs } {
+    let r = http.serve_file(root, "/${name}", req, opts)
+    if r.status != 200 { return .None }
+    r.status = status
+    .Some(r)
+}
+
+priv fn front_mode(cfg: FrontendConfig) -> FrontendFallback needs { std.sys.Fs } {
+    if cfg.fallback != .Auto { return cfg.fallback }
+    if front_exists("${cfg.dir}/index.html") { return .Index }
+    if front_exists("${cfg.dir}/404.html") { return .NotFoundPage }
+    .Off
+}
+
+priv fn front_fallback(cfg: FrontendConfig, root: std.path.OsPath, target: str, req: http.Request, opts: http.FileOptions) -> Option<http.Response> needs { std.sys.Fs } {
+    if front_skipped(cfg, target) { return .None }
+    let mode = front_mode(cfg)
+    if mode == .Index && !front_last_segment_has_ext(target) && front_accepts_html(req) {
+        return front_page(root, "index.html", req, opts, 200)
+    }
+    if mode == .NotFoundPage { return front_page(root, "404.html", req, opts, 404) }
+    .None
+}

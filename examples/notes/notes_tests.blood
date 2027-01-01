@@ -1,0 +1,167 @@
+namespace notes
+
+priv const NT_JSON: str = "Content-Type: application/json"
+
+priv fn nt_text(r: http.Response) -> str {
+    match r.body {
+        .Text(t) => t.clone(),
+        _ => "",
+    }
+}
+
+priv fn nt_post(title: str) -> http.Response needs { http.App } {
+    http.call(.Post, "/notes", NT_JSON, "{\"title\":\"$title\",\"body\":\"b\",\"tags\":[\"a\"]}")
+}
+
+test "creates, reads, lists, replaces and deletes a note" {
+    provide { Store.Memory, Notes.Impl, Notes.Http.App, hemotype.App(move spec()) } {
+        let made = http.call(.Post, "/notes", NT_JSON, r#"{"title":"Buy milk","body":"two litres","status":"Published","tags":["home"],"author":{"name":"Ada","email":"ada@example.com"}}"#)
+        assert made.status == 201
+        let created: Note = std.json.decode<Note>(nt_text(made))?
+        assert created.id == 1
+        assert created.status == Status.Published
+        assert created.author == .Some(Author { name: "Ada", email: .Some("ada@example.com") })
+
+        let read = http.call(.Get, "/notes/1")
+        assert read.status == 200
+        assert std.json.decode<Note>(nt_text(read))? == created
+
+        let listed = http.call(.Get, "/notes?q=MILK&limit=5")
+        assert listed.status == 200
+        assert std.json.decode<Vec<Note>>(nt_text(listed))?.len() == 1
+
+        let put = http.call(.Put, "/notes/1", NT_JSON, r#"{"title":"Buy oat milk","body":"","tags":[]}"#)
+        assert put.status == 200
+        assert std.json.decode<Note>(nt_text(put))?.status == Status.Draft
+
+        assert http.call(.Delete, "/notes/1").status == 204
+        assert http.call(.Get, "/notes/1").status == 404
+        assert http.call(.Delete, "/notes/1").status == 404
+    }
+}
+
+test "answers 409 problem+json for a repeated title" {
+    provide { Store.Memory, Notes.Impl, Notes.Http.App, hemotype.App(move spec()) } {
+        assert nt_post("same").status == 201
+        let again = nt_post("same")
+        assert again.status == 409
+        assert again.content_type.starts_with("application/problem+json")
+        let other = nt_post("other")
+        let clash = http.call(.Put, "/notes/2", NT_JSON, r#"{"title":"same","body":"","tags":[]}"#)
+        assert other.status == 201
+        assert clash.status == 409
+    }
+}
+
+test "answers 404 for a missing note and for a replace of one" {
+    provide { Store.Memory, Notes.Impl, Notes.Http.App, hemotype.App(move spec()) } {
+        let miss = http.call(.Get, "/notes/42")
+        assert miss.status == 404
+        assert miss.content_type.starts_with("application/problem+json")
+        assert http.call(.Put, "/notes/42", NT_JSON, r#"{"title":"x","body":"","tags":[]}"#).status == 404
+    }
+}
+
+test "rejects invalid bodies with 422" {
+    provide { Store.Memory, Notes.Impl, Notes.Http.App, hemotype.App(move spec()) } {
+        let empty = http.call(.Post, "/notes", NT_JSON, r#"{"title":"","body":"","tags":[]}"#)
+        assert empty.status == 422
+        assert empty.content_type.starts_with("application/problem+json")
+        let many = http.call(.Post, "/notes", NT_JSON, r#"{"title":"t","body":"","tags":["a","b","c","d","e","f"]}"#)
+        assert many.status == 422
+        let nested = http.call(.Post, "/notes", NT_JSON, r#"{"title":"t","body":"","tags":[],"author":{"name":""}}"#)
+        assert nested.status == 422
+        let kind = http.call(.Post, "/notes", NT_JSON, r#"{"title":"t","body":"","tags":[],"status":"Nope"}"#)
+        assert kind.status == 422
+        let missing = http.call(.Post, "/notes", NT_JSON, r#"{"title":"t"}"#)
+        assert missing.status == 422
+        assert http.call(.Get, "/notes").status == 200
+    }
+}
+
+test "validates query parameters" {
+    provide { Store.Memory, Notes.Impl, Notes.Http.App, hemotype.App(move spec()) } {
+        assert http.call(.Get, "/notes?limit=0").status == 422
+        assert http.call(.Get, "/notes?limit=101").status == 422
+        assert http.call(.Get, "/notes?limit=100&offset=0").status == 200
+        assert http.call(.Get, "/notes?limit=abc").status == 422
+        assert http.call(.Get, "/notes/0").status == 422
+    }
+}
+
+test "paginates with limit and offset" {
+    provide { Store.Memory, Notes.Impl, Notes.Http.App, hemotype.App(move spec()) } {
+        assert nt_post("one").status == 201
+        assert nt_post("two").status == 201
+        assert nt_post("three").status == 201
+        let page = std.json.decode<Vec<Note>>(nt_text(http.call(.Get, "/notes?limit=2&offset=1")))?
+        assert page.len() == 2
+        assert page[0].title == "two"
+        let tagged = std.json.decode<Vec<Note>>(nt_text(http.call(.Get, "/notes?tag=a")))?
+        assert tagged.len() == 3
+    }
+}
+
+test "keeps the deprecated search route working" {
+    provide { Store.Memory, Notes.Impl, Notes.Http.App, hemotype.App(move spec()) } {
+        assert nt_post("findme").status == 201
+        let found = http.call(.Get, "/notes/search?q=find")
+        assert found.status == 200
+        assert std.json.decode<Vec<Note>>(nt_text(found))?.len() == 1
+    }
+}
+
+test "documents tags, the deprecated op, constraints and examples" {
+    provide { Store.Memory, Notes.Impl, Notes.Http.App, hemotype.App(move spec()) } {
+        let doc = http.call(.Get, "/openapi.json")
+        assert doc.status == 200
+        let j = std.json.Value.parse(nt_text(doc))?
+        let paths = j.get("paths")?
+        assert paths.get("/notes/search")?.get("get")?.get("deprecated")?.encode() == "true"
+        assert paths.get("/notes")?.get("get")?.get("tags")?.at(0)?.encode() == "\"notes\""
+        assert paths.get("/notes")?.get("post")?.get("responses")?.get("409")?.encode().contains("problem+json")
+        assert paths.get("/notes")?.get("post")?.get("requestBody")?.encode().contains("Buy milk")
+        let title = j.get("components")?.get("schemas")?.get("NewNote")?.get("properties")?.get("title")?
+        assert title.get("maxLength")?.encode() == "80"
+        assert title.get("examples")?.encode().contains("Buy milk")
+        let status = j.get("components")?.get("schemas")?.get("Status")?
+        assert status.get("enum")?.encode().contains("Archived")
+    }
+}
+
+test "serves the interactive docs without extra code" {
+    provide { Store.Memory, Notes.Impl, Notes.Http.App, hemotype.App(move spec()) } {
+        let docs = http.call(.Get, "/docs")
+        assert docs.status == 200
+        assert docs.content_type.starts_with("text/html")
+        assert http.call(.Get, "/reference").status == 200
+        assert http.call(.Get, "/health").status == 200
+    }
+}
+
+test "the same API runs over the SQL store" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("notes-api")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db_path = std.path.join(std.r#test.TempDir.path(dir), "notes.db")
+        provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Open(db_path, .{}) } {
+            let _ = setup_schema()?
+            provide { Store.Sql, Notes.Impl, Notes.Http.App, hemotype.App(move spec()) } {
+                assert nt_post("sql note").status == 201
+                assert nt_post("sql note").status == 409
+                let got = http.call(.Get, "/notes/1")
+                assert got.status == 200
+                assert std.json.decode<Note>(nt_text(got))?.title == "sql note"
+            }
+        }
+    }
+}
+
+test "chooses the database from DATABASE_URL" {
+    assert db_choice("") == DbChoice.Sqlite { path: "notes.db" }
+    assert db_choice("sqlite:other.db") == DbChoice.Sqlite { path: "other.db" }
+    assert db_choice("postgres://u:p@h:5432/d") == DbChoice.Postgres { url: "postgres://u:p@h:5432/d" }
+    let (name, admin) = pg_split("postgres://u:p@h:5432/hemotype_notes?sslmode=disable")
+    assert name == "hemotype_notes"
+    assert admin == "postgres://u:p@h:5432/postgres?sslmode=disable"
+}

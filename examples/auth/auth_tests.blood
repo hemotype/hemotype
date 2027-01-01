@@ -1,0 +1,121 @@
+namespace hemotype_example_auth
+
+@derive(std.Json)
+priv struct TokenBody {
+    priv access_token: str,
+}
+
+priv fn body_of(r: http.Response) -> str {
+    match r.body { .Text(t) => t.clone(), _ => "" }
+}
+
+priv fn bearer_of(login: http.Response) -> str {
+    let t: TokenBody = std.json.decode(body_of(login)) ?? TokenBody { access_token: "" }
+    "Authorization: Bearer ${t.access_token}\r\n"
+}
+
+priv fn login(user: str, scope: str) -> http.Response needs { http.App } {
+    let form = "grant_type=password&username=${user}&password=${user}-pass&scope=${scope}"
+    http.call(.Post, "/token", "Content-Type: application/x-www-form-urlencoded", form)
+}
+
+priv const JSON: str = "Content-Type: application/json\r\n"
+
+test "public ops need no credentials, everything else answers 401 with a challenge" {
+    provide { std.sys.Random.Live, crypto.Unaudited, std.sys.Clock.Live, hemotype.auth.Auth.Of(move auth_config_with(DEMO_SECRET, true)), Vault.Impl(DEMO_SECRET.clone(), 2), Vault.Http.App, hemotype.SecureApp(move spec_with(DEMO_SECRET, true)) } {
+        assert http.call(.Get, "/ping").status == 200
+        assert http.call(.Get, "/health").status == 200
+        assert http.call(.Get, "/openapi.json").status == 200
+        let r = http.call(.Get, "/notes")
+        assert r.status == 401
+        assert r.headers.contains("WWW-Authenticate: Bearer")
+        assert http.call(.Get, "/me").status == 401
+        assert http.call(.Get, "/notes", "Authorization: Bearer not.a.token").status == 401
+    }
+}
+
+test "token endpoint: 400 for a bad form, 401 for a wrong password, 200 for a good login" {
+    provide { std.sys.Random.Live, crypto.Unaudited, std.sys.Clock.Live, hemotype.auth.Auth.Of(move auth_config_with(DEMO_SECRET, true)), Vault.Impl(DEMO_SECRET.clone(), 2), Vault.Http.App, hemotype.SecureApp(move spec_with(DEMO_SECRET, true)) } {
+        assert http.call(.Post, "/token", "Content-Type: application/x-www-form-urlencoded", "grant_type=nope").status == 400
+        let bad = http.call(.Post, "/token", "Content-Type: application/x-www-form-urlencoded", "grant_type=password&username=ann&password=wrong")
+        assert bad.status == 401
+        assert body_of(bad).contains("invalid_grant")
+        let nobody = http.call(.Post, "/token", "Content-Type: application/x-www-form-urlencoded", "grant_type=password&username=zed&password=x")
+        assert nobody.status == 401
+        let ok = login("ann", "")
+        assert ok.status == 200
+        assert body_of(ok).contains("\"token_type\":\"bearer\"")
+        assert body_of(ok).contains("\"scope\":\"read\"")
+    }
+}
+
+test "scopes: ann reads (200) but cannot write (403); bob writes (201); a bad body is 422" {
+    provide { std.sys.Random.Live, crypto.Unaudited, std.sys.Clock.Live, hemotype.auth.Auth.Of(move auth_config_with(DEMO_SECRET, true)), Vault.Impl(DEMO_SECRET.clone(), 2), Vault.Http.App, hemotype.SecureApp(move spec_with(DEMO_SECRET, true)) } {
+        let ann = bearer_of(login("ann", ""))
+        assert http.call(.Get, "/notes", ann).status == 200
+        let denied = http.call(.Post, "/notes", "${ann}${JSON}", r#"{"text":"x"}"#)
+        assert denied.status == 403
+        assert denied.headers.contains("insufficient_scope")
+        let bob = bearer_of(login("bob", ""))
+        assert http.call(.Post, "/notes", "${bob}${JSON}", r#"{"text":"x"}"#).status == 201
+        assert http.call(.Post, "/notes", "${bob}${JSON}", r#"{"text":""}"#).status == 422
+    }
+}
+
+test "a login can ask for fewer scopes than the account has" {
+    provide { std.sys.Random.Live, crypto.Unaudited, std.sys.Clock.Live, hemotype.auth.Auth.Of(move auth_config_with(DEMO_SECRET, true)), Vault.Impl(DEMO_SECRET.clone(), 2), Vault.Http.App, hemotype.SecureApp(move spec_with(DEMO_SECRET, true)) } {
+        let narrow = bearer_of(login("bob", "read"))
+        assert http.call(.Get, "/notes", narrow).status == 200
+        assert http.call(.Post, "/notes", "${narrow}${JSON}", r#"{"text":"x"}"#).status == 403
+    }
+}
+
+test "the Auth service gives /me the current user" {
+    provide { std.sys.Random.Live, crypto.Unaudited, std.sys.Clock.Live, hemotype.auth.Auth.Of(move auth_config_with(DEMO_SECRET, true)), Vault.Impl(DEMO_SECRET.clone(), 2), Vault.Http.App, hemotype.SecureApp(move spec_with(DEMO_SECRET, true)) } {
+        let bob = bearer_of(login("bob", ""))
+        let me = http.call(.Get, "/me", bob)
+        assert me.status == 200
+        assert body_of(me).contains("\"subject\":\"bob\"")
+    }
+}
+
+test "the API key opens /ops/stats; a bearer token without the ops scope gets 403; a wrong key 401" {
+    provide { std.sys.Random.Live, crypto.Unaudited, std.sys.Clock.Live, hemotype.auth.Auth.Of(move auth_config_with(DEMO_SECRET, true)), Vault.Impl(DEMO_SECRET.clone(), 2), Vault.Http.App, hemotype.SecureApp(move spec_with(DEMO_SECRET, true)) } {
+        assert http.call(.Get, "/ops/stats", "X-API-Key: ops-key\r\n").status == 200
+        assert http.call(.Get, "/ops/stats", "X-API-Key: nope\r\n").status == 401
+        assert http.call(.Get, "/ops/stats").status == 401
+        let bob = bearer_of(login("bob", ""))
+        assert http.call(.Get, "/ops/stats", bob).status == 403
+    }
+}
+
+test "the OpenAPI document and /docs describe the security schemes" {
+    provide { std.sys.Random.Live, crypto.Unaudited, std.sys.Clock.Live, hemotype.auth.Auth.Of(move auth_config_with(DEMO_SECRET, true)), Vault.Impl(DEMO_SECRET.clone(), 2), Vault.Http.App, hemotype.SecureApp(move spec_with(DEMO_SECRET, true)) } {
+        let doc = body_of(http.call(.Get, "/openapi.json"))
+        assert doc.contains("securitySchemes")
+        assert doc.contains("\"password\"")
+        assert doc.contains("X-API-Key")
+        let docs = http.call(.Get, "/docs")
+        assert docs.status == 200
+        assert body_of(docs).contains("Authorize")
+    }
+}
+
+test "boot refuses a missing or short secret outside dev and marks the demo secret" {
+    assert (try boot_decision("", "")) is .Err(BootRefused { .. })
+    assert (try boot_decision("", "prod")) is .Err(BootRefused { .. })
+    assert (try boot_decision("short", "dev")) is .Err(BootRefused { .. })
+    assert (try boot_decision("0123456789abcdef0123456789abcdef", "")) is .Ok(Boot { demo_secret: false, dev: false, .. })
+    assert (try boot_decision("", "dev")) is .Ok(Boot { demo_secret: true, dev: true, .. })
+}
+
+test "the demo api key exists only in dev" {
+    provide { crypto.Unaudited } {
+        let prod = auth_config_with(DEMO_SECRET, false)
+        let dev = auth_config_with(DEMO_SECRET, true)
+        let view = hemotype.auth.RequestView { method: "GET", path: "/ops/stats", headers: "X-API-Key: ops-key\r\n", query: "" }
+        let op = hemotype.auth.OpAuth { public: false, scopes: ["ops"] }
+        assert hemotype.auth.decide(prod, op, view, 100) is .Deny(_)
+        assert hemotype.auth.decide(dev, op, view, 100) is .Allow(_)
+    }
+}

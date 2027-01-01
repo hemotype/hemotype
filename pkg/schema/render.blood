@@ -1,0 +1,98 @@
+namespace hemotype.schema
+
+priv fn kind_name(k: Kind) -> str {
+    match k {
+        .Any => "",
+        .Null => "null",
+        .Bool => "boolean",
+        .Integer => "integer",
+        .Number => "number",
+        .String => "string",
+        .Array => "array",
+        .Object => "object",
+    }
+}
+
+priv fn type_json(s: Schema) -> str {
+    let name = kind_name(s.kind)
+    if name == "" { return "" }
+    if s.nullable && s.kind != .Null {
+        "[${hemotype.schema.quote(name)},\"null\"]"
+    } else {
+        hemotype.schema.quote(name)
+    }
+}
+
+priv fn put_u64_opt(mut o: JsonObject, key: str, v: Option<u64>) {
+    if v is .Some(n) { o.put_u64(key, n) }
+}
+
+priv fn put_raw_nonempty(mut o: JsonObject, key: str, raw: str) {
+    if raw != "" { o.put_raw(key, raw) }
+}
+
+priv fn put_str_nonempty(mut o: JsonObject, key: str, v: str) {
+    if v != "" { o.put_str(key, v) }
+}
+
+priv fn schemas_json(list: Vec<Schema>) -> str {
+    let parts: Vec<str> = []
+    for s in list { parts.push(s.to_json()) }
+    hemotype.schema.json_array(parts)
+}
+
+priv fn properties_json(props: Vec<Prop>) -> str {
+    let o = JsonObject.new()
+    for p in props { o.put_raw(p.name, p.schema.to_json()) }
+    o.finish()
+}
+
+/// The JSON Schema text of `s` (compact, deterministic key order; a `ref_name` renders a `$ref`).
+pub fn Schema.to_json(s: Schema) -> str {
+    let o = JsonObject.new()
+    if s.ref_name != "" {
+        o.put_str("$$ref", "#/components/schemas/${s.ref_name}")
+        put_str_nonempty(mut o, "description", s.description)
+        return o.finish()
+    }
+    put_str_nonempty(mut o, "title", s.title)
+    put_str_nonempty(mut o, "description", s.description)
+    put_raw_nonempty(mut o, "type", type_json(s))
+    put_str_nonempty(mut o, "format", s.format)
+    if s.enum_json.len() > 0 { o.put_raw("enum", hemotype.schema.json_array(s.enum_json)) }
+    put_raw_nonempty(mut o, "const", s.const_json)
+    if s.properties.len() > 0 { o.put_raw("properties", properties_json(s.properties)) }
+    let req: Vec<str> = []
+    for p in s.properties {
+        if p.required { req.push(hemotype.schema.quote(p.name)) }
+    }
+    if req.len() > 0 { o.put_raw("required", hemotype.schema.json_array(req)) }
+    match s.extra {
+        .Allow => (),
+        .Forbid => o.put_raw("additionalProperties", "false"),
+        .Typed => {
+            if s.additional.len() > 0 { o.put_raw("additionalProperties", s.additional[0].to_json()) }
+        },
+    }
+    if s.items.len() > 0 { o.put_raw("items", s.items[0].to_json()) }
+    if s.any_of.len() > 0 { o.put_raw("anyOf", schemas_json(s.any_of)) }
+    if s.one_of.len() > 0 { o.put_raw("oneOf", schemas_json(s.one_of)) }
+    put_u64_opt(mut o, "minLength", s.min_len)
+    put_u64_opt(mut o, "maxLength", s.max_len)
+    put_str_nonempty(mut o, "pattern", s.pattern)
+    put_raw_nonempty(mut o, "minimum", s.minimum)
+    put_raw_nonempty(mut o, "exclusiveMinimum", s.exclusive_minimum)
+    put_raw_nonempty(mut o, "maximum", s.maximum)
+    put_raw_nonempty(mut o, "exclusiveMaximum", s.exclusive_maximum)
+    put_raw_nonempty(mut o, "multipleOf", s.multiple_of)
+    put_u64_opt(mut o, "minItems", s.min_items)
+    put_u64_opt(mut o, "maxItems", s.max_items)
+    if s.unique_items { o.put_bool("uniqueItems", true) }
+    put_raw_nonempty(mut o, "default", s.default_json)
+    if s.examples_json.len() > 0 { o.put_raw("examples", hemotype.schema.json_array(s.examples_json)) }
+    if s.deprecated { o.put_bool("deprecated", true) }
+    if s.read_only { o.put_bool("readOnly", true) }
+    if s.write_only { o.put_bool("writeOnly", true) }
+    for e in s.extensions { o.put_raw(e.0, e.1) }
+    o.finish()
+}

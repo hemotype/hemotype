@@ -1,0 +1,61 @@
+{
+  "schema": 1,
+  "server": "FastAPI",
+  "config": "1 worker",
+  "workers": 1,
+  "date": "2000-01-01",
+  "machine": {
+    "cpu": "Fixture CPU",
+    "cores": 14,
+    "memory_gb": 48,
+    "os": "FixtureOS 1.0",
+    "load_1m": 1.5
+  },
+  "versions": {
+    "blood": "",
+    "oha": "1.0.0",
+    "python": "3.14.0",
+    "fastapi": "0.100.0",
+    "uvicorn": "0.40.0"
+  },
+  "rounds": 3,
+  "duration_s": 10,
+  "connections": 32,
+  "results": [
+    {
+      "endpoint": "GET /health",
+      "mode": "keep-alive",
+      "rps": 11000.0,
+      "p50_ms": 2.8,
+      "p99_ms": 6.0,
+      "ok": true
+    },
+    {
+      "endpoint": "POST /hello",
+      "mode": "keep-alive",
+      "rps": 9000.0,
+      "p50_ms": 2.9,
+      "p99_ms": 6.5,
+      "ok": true
+    },
+    {
+      "endpoint": "GET /health",
+      "mode": "new-connection",
+      "rps": 10000.0,
+      "p50_ms": 3.1,
+      "p99_ms": 7.5,
+      "ok": true
+    },
+    {
+      "endpoint": "POST /hello",
+      "mode": "new-connection",
+      "rps": 8000.0,
+      "p50_ms": 3.3000000000000003,
+      "p99_ms": 8.5,
+      "ok": false
+    }
+  ],
+  "peak_rss_kb": 70000,
+  "startup_ms": 400.0,
+  "artifact_bytes": 0
+}

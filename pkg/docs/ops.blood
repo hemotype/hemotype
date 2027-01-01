@@ -1,0 +1,220 @@
+namespace hemotype.docs
+
+priv fn requirement_words(r: hemotype.schema.SecurityRequirement) -> str {
+    if r.scopes.len() == 0 { "<code>${esc(r.scheme)}</code>" } else { "<code>${esc(r.scheme)}</code> (scopes: ${esc(std.text.join(r.scopes, ", "))})" }
+}
+
+priv fn security_line(doc: hemotype.schema.OpenApi, op: hemotype.schema.Operation) -> str {
+    let reqs = effective_security(doc, op)
+    if reqs.len() == 0 { return "<p class=\"sec\"><span class=\"badge pub\">public</span> No credentials needed.</p>" }
+    let parts: Vec<str> = []
+    for r in reqs { parts.push(requirement_words(r)) }
+    "<p class=\"sec\"><span class=\"badge lock\">secured</span> Requires ${std.text.join(parts, " or ")}.</p>"
+}
+
+priv fn param_example(p: hemotype.schema.Parameter) -> str {
+    if p.examples.len() > 0 && p.examples[0].value_json != "" { return unquote(p.examples[0].value_json) }
+    if p.schema.examples_json.len() > 0 { return unquote(p.schema.examples_json[0]) }
+    ""
+}
+
+priv fn params_table(op: hemotype.schema.Operation) -> str {
+    if op.parameters.len() == 0 { return "" }
+    let out = "<h4>Parameters</h4><div class=\"tw\"><table><thead><tr><th>Name</th><th>In</th><th>Type</th><th>Required</th><th>Constraints</th><th>Description</th><th>Example</th></tr></thead><tbody>"
+    for p in op.parameters {
+        let dep = if p.deprecated { " <span class=\"badge dep\">deprecated</span>" } else { "" }
+        let ex = param_example(p)
+        let exh = if ex == "" { "" } else { "<code>${esc(ex)}</code>" }
+        let req = if p.required || p.location == .Path { "yes" } else { "no" }
+        out.push("<tr><td><code>${esc(p.name)}</code>${dep}</td><td>${param_in_name(p.location)}</td><td>${type_html(p.schema)}</td><td>${req}</td><td>${constraint_chips(constraints(p.schema))}</td><td>${esc(p.description)}</td><td>${exh}</td></tr>")
+    }
+    out.push("</tbody></table></div>")
+    out
+}
+
+priv fn media_example(doc: hemotype.schema.OpenApi, m: hemotype.schema.Media) -> str {
+    if m.examples.len() > 0 && m.examples[0].value_json != "" { return pretty_json(m.examples[0].value_json) }
+    pretty_json(example_for(doc, m.schema, 0))
+}
+
+priv fn is_json_media(t: str) -> bool { std.text.contains(t, "json") }
+
+priv fn body_example_text(doc: hemotype.schema.OpenApi, op: hemotype.schema.Operation) -> str {
+    if op.request_body.len() == 0 { return "" }
+    for m in op.request_body[0].content {
+        if is_json_media(m.media_type) { return media_example(doc, m) }
+    }
+    ""
+}
+
+priv fn body_section(doc: hemotype.schema.OpenApi, op: hemotype.schema.Operation) -> str {
+    if op.request_body.len() == 0 { return "" }
+    let b = op.request_body[0]
+    let out = "<h4>Request body</h4>"
+    if b.description != "" { out.push("<p>${esc(b.description)}</p>") }
+    for m in b.content {
+        let req = if b.required { "required" } else { "optional" }
+        out.push("<p class=\"media\"><code>${esc(m.media_type)}</code> <span class=\"chip\">${req}</span></p>")
+        out.push(fields_table(rows_for(doc, m.schema, true)))
+        if is_json_media(m.media_type) {
+            out.push("<p class=\"cap\">Example</p>")
+            out.push(code_block("json", media_example(doc, m)))
+        }
+    }
+    out
+}
+
+priv fn problem_type(doc: hemotype.schema.OpenApi, r: hemotype.schema.ResponseDoc) -> str {
+    for m in r.content {
+        if std.text.contains(m.media_type, "problem") {
+            if resolve(doc, m.schema) is .Some(s) {
+                for p in s.properties {
+                    if p.name == "type" {
+                        if p.schema.const_json != "" { return unquote(p.schema.const_json) }
+                        if p.schema.default_json != "" { return unquote(p.schema.default_json) }
+                        if p.schema.examples_json.len() > 0 { return unquote(p.schema.examples_json[0]) }
+                    }
+                }
+            }
+        }
+    }
+    ""
+}
+
+priv fn status_class(s: str) -> str {
+    if std.text.starts_with(s, "2") { "s2" } else if std.text.starts_with(s, "3") { "s3" } else if std.text.starts_with(s, "4") { "s4" } else if std.text.starts_with(s, "5") { "s5" } else { "sx" }
+}
+
+priv fn responses_table(doc: hemotype.schema.OpenApi, op: hemotype.schema.Operation) -> str {
+    if op.responses.len() == 0 { return "" }
+    let out = "<h4>Responses</h4><div class=\"tw\"><table><thead><tr><th>Status</th><th>Description</th><th>Content</th><th>Problem type</th></tr></thead><tbody>"
+    let sample = ""
+    for r in op.responses {
+        let content = ""
+        for m in r.content { content.push("<code>${esc(m.media_type)}</code> ${type_html(m.schema)} ") }
+        let pt = problem_type(doc, r)
+        let pth = if pt == "" { "" } else { "<code>${esc(pt)}</code>" }
+        out.push("<tr><td><span class=\"st ${status_class(r.status)}\">${esc(r.status)}</span></td><td>${esc(r.description)}</td><td>${content}</td><td>${pth}</td></tr>")
+        if sample == "" && std.text.starts_with(r.status, "2") {
+            for m in r.content {
+                if sample == "" && is_json_media(m.media_type) { sample = media_example(doc, m) }
+            }
+        }
+    }
+    out.push("</tbody></table></div>")
+    if sample != "" {
+        out.push("<p class=\"cap\">Example response</p>")
+        out.push(code_block("json", sample))
+    }
+    out
+}
+
+priv fn query_hint(op: hemotype.schema.Operation) -> str {
+    let parts: Vec<str> = []
+    for p in op.parameters {
+        if p.location == .Query && p.required { parts.push("${p.name}=VALUE") }
+    }
+    if parts.len() == 0 { "" } else { "?${std.text.join(parts, "&")}" }
+}
+
+priv fn curl_sample(doc: hemotype.schema.OpenApi, cfg: DocsConfig, op: hemotype.schema.Operation) -> str {
+    let base = trim_slash(base_of(doc, cfg))
+    let url = if base == "" { "\"$$BASE_URL\"${sh_quote("${op.path}${query_hint(op)}")}" } else { sh_quote("${base}${op.path}${query_hint(op)}") }
+    let out = "curl -X ${upper(op.method)} ${url}"
+    if !is_public(doc, op) { out.push(" \\\n  -H \"Authorization: Bearer $$TOKEN\"") }
+    for p in op.parameters {
+        if p.location == .Header && p.required { out.push(" \\\n  -H ${sh_quote("${p.name}: VALUE")}") }
+    }
+    let body = body_example_text(doc, op)
+    if body != "" {
+        out.push(" \\\n  -H 'Content-Type: application/json'")
+        out.push(" \\\n  -d ${sh_quote(body)}")
+    }
+    out
+}
+
+priv fn mcp_annotations(method: str) -> str {
+    let ro = method == "get" || method == "head" || method == "options"
+    let o = hemotype.schema.JsonObject.new()
+    o.put_bool("readOnlyHint", ro)
+    o.put_bool("destructiveHint", method == "delete" || method == "put")
+    o.put_bool("idempotentHint", ro || method == "put" || method == "delete")
+    o.put_bool("openWorldHint", false)
+    o.finish()
+}
+
+priv fn mcp_input_schema(op: hemotype.schema.Operation) -> str {
+    let props = hemotype.schema.JsonObject.new()
+    let required: Vec<str> = []
+    for p in op.parameters {
+        props.put_raw(p.name, p.schema.to_json())
+        if p.required || p.location == .Path { required.push(hemotype.schema.quote(p.name)) }
+    }
+    if op.request_body.len() > 0 && op.request_body[0].content.len() > 0 {
+        props.put_raw("body", op.request_body[0].content[0].schema.to_json())
+        if op.request_body[0].required { required.push(hemotype.schema.quote("body")) }
+    }
+    let o = hemotype.schema.JsonObject.new()
+    o.put_str("type", "object")
+    o.put_raw("properties", props.finish())
+    o.put_raw("required", hemotype.schema.json_array(required))
+    o.finish()
+}
+
+priv fn mcp_panel(cfg: DocsConfig, op: hemotype.schema.Operation, open: bool) -> str {
+    if cfg.mcp_path == "" { return "" }
+    let o = hemotype.schema.JsonObject.new()
+    o.put_str("name", op.operation_id)
+    if op.summary != "" { o.put_str("description", op.summary) }
+    o.put_raw("inputSchema", mcp_input_schema(op))
+    o.put_raw("annotations", mcp_annotations(op.method))
+    "<details class=\"panel mcp\"${if open { " open" } else { "" }}><summary>MCP tool</summary><p>Tool <code>${esc(op.operation_id)}</code> at <code>${esc(cfg.mcp_path)}</code>.</p>${code_block("json", pretty_json(o.finish()))}</details>"
+}
+
+priv fn samples(doc: hemotype.schema.OpenApi, cfg: DocsConfig, op: hemotype.schema.Operation, open: bool) -> str {
+    let o = if open { " open" } else { "" }
+    let out = "<details class=\"panel\"${o}><summary>curl</summary>${code_block("shell", curl_sample(doc, cfg, op))}</details>"
+    if op.operation_id != "" {
+        out.push("<details class=\"panel\"${o}><summary>TypeScript</summary>${code_block("typescript", hemotype.schema.ts_signature(op))}</details>")
+    }
+    out.push(mcp_panel(cfg, op, open))
+    out
+}
+
+priv fn field_id(op: hemotype.schema.Operation, suffix: str) -> str { "f-${id_text(op_key(op))}-${id_text(suffix)}" }
+
+priv fn try_form(doc: hemotype.schema.OpenApi, cfg: DocsConfig, op: hemotype.schema.Operation) -> str {
+    let out = "<details class=\"panel try\"><summary>Try it</summary><form class=\"tryit\" method=\"post\" action=\"${attr(cfg.docs_path)}/try\"><input type=\"hidden\" name=\"operation\" value=\"${attr(op_key(op))}\">"
+    for p in op.parameters {
+        let nm = "p.${param_in_name(p.location)}.${p.name}"
+        let id = field_id(op, nm)
+        let req = if p.required || p.location == .Path { " required" } else { "" }
+        let hint = type_html(p.schema)
+        let ph = if p.schema.enum_json.len() > 0 { unquote(p.schema.enum_json[0]) } else { param_example(p) }
+        out.push("<div class=\"field\"><label for=\"${attr(id)}\"><code>${esc(p.name)}</code> <small>${param_in_name(p.location)}${if req == "" { "" } else { ", required" }} &middot; ${hint}</small></label><input id=\"${attr(id)}\" type=\"text\" name=\"${attr(nm)}\" placeholder=\"${attr(ph)}\"${req} autocomplete=\"off\"></div>")
+    }
+    let body = body_example_text(doc, op)
+    if op.request_body.len() > 0 {
+        let id = field_id(op, "body")
+        out.push("<div class=\"field\"><label for=\"${attr(id)}\">Body <small>JSON</small></label><textarea id=\"${attr(id)}\" name=\"body\" rows=\"8\" spellcheck=\"false\">${esc(body)}</textarea></div>")
+    }
+    out.push("<button type=\"submit\">Send request</button></form></details>")
+    out
+}
+
+priv fn op_html(doc: hemotype.schema.OpenApi, cfg: DocsConfig, op: hemotype.schema.Operation, interactive: bool) -> str {
+    let out = "<section class=\"op\" id=\"${attr(op_anchor(op))}\" data-filter=\"${attr(std.text.ascii_lower_str("${op.method} ${op.path} ${op.summary} ${op.operation_id}"))}\">"
+    out.push("<header class=\"op-head\">${method_badge(op.method)}<code class=\"path\">${esc(op.path)}</code>")
+    if op.deprecated { out.push("<span class=\"badge dep\">deprecated</span>") }
+    out.push("<a class=\"perma\" href=\"#${attr(op_anchor(op))}\" aria-label=\"Link to this operation\">#</a></header>")
+    if op.summary != "" { out.push("<h3>${esc(op.summary)}</h3>") }
+    if op.description != "" { out.push("<div class=\"prose\">${markdown(op.description)}</div>") }
+    out.push(security_line(doc, op))
+    out.push(params_table(op))
+    out.push(body_section(doc, op))
+    out.push(responses_table(doc, op))
+    out.push(samples(doc, cfg, op, !interactive))
+    if interactive && cfg.try_it { out.push(try_form(doc, cfg, op)) }
+    out.push("</section>")
+    out
+}

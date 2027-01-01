@@ -1,0 +1,21 @@
+# Build context: the repository root (the example is a member of the Hemotype workspace):
+#   podman build -f examples/notes/Containerfile -t hemotype-notes .
+FROM docker.io/library/debian:trixie AS build
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates curl clang git \
+    && rm -rf /var/lib/apt/lists/*
+# Blood 0.0.28, the version pinned in workspace.blood.
+RUN curl -fsSL https://blood-lang.org/install.sh | sh
+ENV PATH="/root/.blood/bin:${PATH}" BLOOD_TOOLCHAIN_AUTO=1
+WORKDIR /src
+COPY . .
+RUN blood build notes.main -o /out/notes
+
+FROM docker.io/library/debian:trixie-slim
+COPY --from=build /out/notes /usr/local/bin/notes
+RUN useradd --system --create-home --uid 10001 notes
+USER notes
+WORKDIR /home/notes
+ENV HEMOTYPE_HOST=0.0.0.0 HEMOTYPE_PORT=8000
+EXPOSE 8000
+ENTRYPOINT ["/usr/local/bin/notes"]

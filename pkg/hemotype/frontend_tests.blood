@@ -1,0 +1,123 @@
+namespace hemotype
+
+priv fn frt_build(base: str, with_index: bool, with_404: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("${base}/dist/assets")?
+    std.sys.Fs.write("${base}/dist/assets/app.js", std.bytes.of_str("console.log(1)"))?
+    if with_index { std.sys.Fs.write("${base}/dist/index.html", std.bytes.of_str("<div id=app></div>"))? }
+    if with_404 { std.sys.Fs.write("${base}/dist/404.html", std.bytes.of_str("<h1>gone</h1>"))? }
+}
+
+const FRT_HTML: str = "Accept: text/html,application/xhtml+xml"
+
+test "frontend: SPA fallback for client routes, 404 for missing assets" {
+    provide { std.sys.SystemFs } {
+        let td = std.r#test.TempDir.new_in("/tmp", "apc-front-")?
+        defer td.close_quiet()
+        frt_build(td.path(), true, false)?
+        let cfg = FrontendConfig { dir: "${td.path()}/dist" }
+        provide { MwBase, Frontend(move cfg) } {
+            let spa = http.call(.Get, "/app/settings", FRT_HTML)
+            assert spa.status == 200
+            assert mw_body(spa) == "<div id=app></div>"
+            assert spa.content_type.starts_with("text/html")
+            assert mw_body(http.call(.Get, "/", FRT_HTML)) == "<div id=app></div>"
+            assert mw_body(http.call(.Get, "/assets/app.js")) == "console.log(1)"
+            assert http.call(.Get, "/missing.js").status == 404
+            assert http.call(.Get, "/assets/missing.css", FRT_HTML).status == 404
+            assert http.call(.Get, "/app/settings", "Accept: application/json").status == 404
+            assert http.call(.Head, "/app/settings", FRT_HTML).status == 200
+            assert http.call(.Post, "/app/settings", FRT_HTML).status != 200
+        }
+    }
+}
+
+test "frontend: API routes win over the fallback" {
+    provide { std.sys.SystemFs } {
+        let td = std.r#test.TempDir.new_in("/tmp", "apc-front-")?
+        defer td.close_quiet()
+        frt_build(td.path(), true, false)?
+        let cfg = FrontendConfig { dir: "${td.path()}/dist", skip_prefixes: ["/api/"] }
+        provide { MwBase, Frontend(move cfg) } {
+            assert mw_body(http.call(.Get, "/hello", FRT_HTML)) == "{\"text\":\"hello\"}"
+            assert mw_body(http.call(.Get, "/items/9", FRT_HTML)) == "item"
+            assert http.call(.Get, "/api/nothing", FRT_HTML).status == 404
+        }
+    }
+}
+
+test "frontend: NotFoundPage and Off modes" {
+    provide { std.sys.SystemFs } {
+        let td = std.r#test.TempDir.new_in("/tmp", "apc-front-")?
+        defer td.close_quiet()
+        frt_build(td.path(), true, true)?
+        let nf = FrontendConfig { dir: "${td.path()}/dist", fallback: .NotFoundPage }
+        provide { MwBase, Frontend(move nf) } {
+            let r = http.call(.Get, "/nope", FRT_HTML)
+            assert r.status == 404
+            assert mw_body(r) == "<h1>gone</h1>"
+            assert http.call(.Get, "/assets/app.js").status == 200
+        }
+        let off = FrontendConfig { dir: "${td.path()}/dist", fallback: .Off }
+        provide { MwBase, Frontend(move off) } {
+            assert mw_body(http.call(.Get, "/nope", FRT_HTML)) != "<h1>gone</h1>"
+            assert http.call(.Get, "/nope", FRT_HTML).status == 404
+            assert http.call(.Get, "/assets/app.js").status == 200
+        }
+    }
+}
+
+test "frontend: Auto picks Index, then NotFoundPage, then nothing" {
+    provide { std.sys.SystemFs } {
+        let a = std.r#test.TempDir.new_in("/tmp", "apc-front-")?
+        defer a.close_quiet()
+        frt_build(a.path(), true, true)?
+        provide { MwBase, Frontend(move FrontendConfig { dir: "${a.path()}/dist" }) } {
+            assert http.call(.Get, "/x/y", FRT_HTML).status == 200
+        }
+        let b = std.r#test.TempDir.new_in("/tmp", "apc-front-")?
+        defer b.close_quiet()
+        frt_build(b.path(), false, true)?
+        provide { MwBase, Frontend(move FrontendConfig { dir: "${b.path()}/dist" }) } {
+            let r = http.call(.Get, "/x/y", FRT_HTML)
+            assert r.status == 404 && mw_body(r) == "<h1>gone</h1>"
+        }
+        let c = std.r#test.TempDir.new_in("/tmp", "apc-front-")?
+        defer c.close_quiet()
+        frt_build(c.path(), false, false)?
+        provide { MwBase, Frontend(move FrontendConfig { dir: "${c.path()}/dist" }) } {
+            let r = http.call(.Get, "/x/y", FRT_HTML)
+            assert r.status == 404 && mw_body(r) != "<h1>gone</h1>"
+        }
+    }
+}
+
+test "frontend: a layer placed after Frontend guards frontend files too" {
+    provide { std.sys.SystemFs } {
+        let td = std.r#test.TempDir.new_in("/tmp", "apc-front-")?
+        defer td.close_quiet()
+        frt_build(td.path(), true, false)?
+        provide { MwBase, Frontend(move FrontendConfig { dir: "${td.path()}/dist" }), SttGuard } {
+            assert http.call(.Get, "/app/settings", FRT_HTML).status == 401
+            assert http.call(.Get, "/assets/app.js").status == 401
+            assert http.call(.Get, "/assets/app.js", "X-Key: k").status == 200
+            assert http.call(.Get, "/app/x", "${FRT_HTML}\r\nX-Key: k").status == 200
+        }
+    }
+}
+
+test "check_frontend: warning in dev, failure otherwise" {
+    provide { std.sys.SystemFs } {
+        let td = std.r#test.TempDir.new_in("/tmp", "apc-front-")?
+        defer td.close_quiet()
+        let missing = FrontendConfig { dir: "${td.path()}/dist" }
+        let warn = hemotype.check_frontend(missing, true)?
+        assert warn.contains("frontend build not found")
+        assert (try hemotype.check_frontend(missing, false)) is .Err(_)
+        frt_build(td.path(), false, false)?
+        let noindex = hemotype.check_frontend(missing, true)?
+        assert noindex.contains("index.html")
+        assert (try hemotype.check_frontend(missing, false)) is .Err(_)
+        frt_build(td.path(), true, false)?
+        assert hemotype.check_frontend(missing, false)? == ""
+    }
+}

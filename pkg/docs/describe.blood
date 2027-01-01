@@ -1,0 +1,236 @@
+namespace hemotype.docs
+
+/// One row of a field table: a property (or a whole value) with its readable constraints.
+priv struct FieldRow {
+    name: str,
+    type_html: str,
+    required: bool,
+    constraints: Vec<str>,
+    description: str,
+}
+
+priv fn kind_name(k: hemotype.schema.Kind) -> str {
+    match k {
+        .Any => "any",
+        .Null => "null",
+        .Bool => "boolean",
+        .Integer => "integer",
+        .Number => "number",
+        .String => "string",
+        .Array => "array",
+        .Object => "object",
+    }
+}
+
+priv fn type_html(s: hemotype.schema.Schema) -> str {
+    let base = ""
+    if s.ref_name != "" {
+        base = "<a href=\"#schema-${attr(id_text(s.ref_name))}\">${esc(s.ref_name)}</a>"
+    } else if s.one_of.len() > 0 || s.any_of.len() > 0 {
+        let parts: Vec<str> = []
+        for x in s.one_of { parts.push(type_html(x)) }
+        for x in s.any_of { parts.push(type_html(x)) }
+        base = std.text.join(parts, " | ")
+    } else if s.kind == .Array {
+        base = if s.items.len() > 0 { "array of ${type_html(s.items[0])}" } else { "array" }
+    } else if s.kind == .Object && s.additional.len() > 0 {
+        base = "map of ${type_html(s.additional[0])}"
+    } else {
+        base = kind_name(s.kind)
+    }
+    if s.nullable { base.push(" | null") }
+    base
+}
+
+priv fn unquote(raw: str) -> str {
+    if raw.len() >= 2 && std.text.starts_with(raw, "\"") && std.text.ends_with(raw, "\"") {
+        raw[1..raw.len() - 1].clone()
+    } else {
+        raw.clone()
+    }
+}
+
+priv fn plural(n: u64, one: str, many: str) -> str { if n == 1 { one.clone() } else { many.clone() } }
+
+priv fn range_words(lo: Option<u64>, hi: Option<u64>, one: str, many: str) -> str {
+    match (lo, hi) {
+        (.Some(a), .Some(b)) => {
+            if a == b { "exactly $a ${plural(a, one, many)}" } else { "$a to $b $many" }
+        },
+        (.Some(a), .None) => "at least $a ${plural(a, one, many)}",
+        (.None, .Some(b)) => "at most $b ${plural(b, one, many)}",
+        (.None, .None) => "",
+    }
+}
+
+priv fn constraints(s: hemotype.schema.Schema) -> Vec<str> {
+    let out: Vec<str> = []
+    let l = range_words(s.min_len, s.max_len, "character", "characters")
+    if l != "" { out.push(l) }
+    let it = range_words(s.min_items, s.max_items, "item", "items")
+    if it != "" { out.push(it) }
+    if s.unique_items { out.push("unique items") }
+    if s.minimum != "" { out.push(">= ${s.minimum}") }
+    if s.exclusive_minimum != "" { out.push("> ${s.exclusive_minimum}") }
+    if s.maximum != "" { out.push("<= ${s.maximum}") }
+    if s.exclusive_maximum != "" { out.push("< ${s.exclusive_maximum}") }
+    if s.multiple_of != "" { out.push("multiple of ${s.multiple_of}") }
+    if s.pattern != "" { out.push("pattern ${s.pattern}") }
+    if s.format != "" { out.push("format ${s.format}") }
+    if s.enum_json.len() > 0 {
+        let vs: Vec<str> = []
+        for v in s.enum_json { vs.push(unquote(v)) }
+        out.push("one of ${std.text.join(vs, ", ")}")
+    }
+    if s.const_json != "" { out.push("always ${unquote(s.const_json)}") }
+    if s.default_json != "" { out.push("default ${unquote(s.default_json)}") }
+    if s.read_only { out.push("read only") }
+    if s.write_only { out.push("write only") }
+    if s.deprecated { out.push("deprecated") }
+    out
+}
+
+priv fn resolve(doc: hemotype.schema.OpenApi, s: hemotype.schema.Schema) -> Option<hemotype.schema.Schema> {
+    if s.ref_name == "" { return .Some(s.clone()) }
+    doc.schema(s.ref_name)
+}
+
+priv fn pad_text(base: str, min: Option<u64>) -> str {
+    if min is .Some(n) {
+        if n > base.len() {
+            let out = ""
+            for _i in 0..n { out.push("a") }
+            return out
+        }
+    }
+    base.clone()
+}
+
+priv fn string_sample(s: hemotype.schema.Schema) -> str {
+    let f = s.format
+    if f == "date-time" {
+        "2025-01-31T12:00:00Z"
+    } else if f == "date" {
+        "2025-01-31"
+    } else if f == "time" {
+        "12:00:00"
+    } else if f == "email" {
+        "user@example.com"
+    } else if f == "uuid" {
+        "3fa85f64-5717-4562-b3fc-2c963f66afa6"
+    } else if f == "uri" || f == "uri-reference" {
+        "/example"
+    } else if f == "ipv4" {
+        "192.0.2.1"
+    } else {
+        pad_text("string", s.min_len)
+    }
+}
+
+/// A JSON text sample for `s`: the declared example, default, const or first enum value, else a
+/// value built from the type. Nested references are followed up to a small depth.
+priv fn example_for(doc: hemotype.schema.OpenApi, s: hemotype.schema.Schema, depth: u64) -> str {
+    if s.examples_json.len() > 0 { return s.examples_json[0].clone() }
+    if s.default_json != "" { return s.default_json.clone() }
+    if s.const_json != "" { return s.const_json.clone() }
+    if s.enum_json.len() > 0 { return s.enum_json[0].clone() }
+    if s.ref_name != "" {
+        if depth >= 4 { return "null" }
+        if resolve(doc, s) is .Some(r) { return example_for(doc, r, depth + 1) }
+        return "null"
+    }
+    if s.one_of.len() > 0 { return example_for(doc, s.one_of[0], depth + 1) }
+    if s.any_of.len() > 0 { return example_for(doc, s.any_of[0], depth + 1) }
+    match s.kind {
+        .String => hemotype.schema.quote(string_sample(s)),
+        .Integer => if s.minimum != "" { s.minimum.clone() } else { "0" },
+        .Number => if s.minimum != "" { s.minimum.clone() } else { "0" },
+        .Bool => "true",
+        .Null => "null",
+        .Any => "null",
+        .Array => {
+            if s.items.len() > 0 && depth < 6 {
+                "[${example_for(doc, s.items[0], depth + 1)}]"
+            } else {
+                "[]"
+            }
+        },
+        .Object => {
+            let o = hemotype.schema.JsonObject.new()
+            if depth < 6 {
+                for p in s.properties { o.put_raw(p.name, example_for(doc, p.schema, depth + 1)) }
+                if s.properties.len() == 0 && s.additional.len() > 0 {
+                    o.put_raw("key", example_for(doc, s.additional[0], depth + 1))
+                }
+            }
+            o.finish()
+        },
+    }
+}
+
+priv fn pretty_json(raw: str) -> str {
+    std.json.format_pretty(raw) ?? raw
+}
+
+priv fn row_of(name: str, s: hemotype.schema.Schema, required: bool) -> FieldRow {
+    FieldRow { name: name.clone(), type_html: type_html(s), required: required, constraints: constraints(s), description: s.description.clone() }
+}
+
+priv fn has_name(stack: Vec<str>, name: str) -> bool {
+    for n in stack {
+        if n == name { return true }
+    }
+    false
+}
+
+/// Appends the rows of `s`. With `expand` references to objects are followed (cycle-safe, shallow),
+/// so a request body shows its nested fields as dotted paths.
+priv fn schema_rows(doc: hemotype.schema.OpenApi, s: hemotype.schema.Schema, prefix: str, expand: bool, depth: u64, stack: Vec<str>, mut rows: Vec<FieldRow>) {
+    let cur = s.clone()
+    let stack2 = stack.clone()
+    if cur.ref_name != "" {
+        if !expand || depth >= 4 || has_name(stack, cur.ref_name) { return }
+        stack2.push(cur.ref_name.clone())
+        if resolve(doc, cur) is .Some(r) { cur = r } else { return }
+    }
+    if cur.kind == .Array && cur.items.len() > 0 {
+        schema_rows(doc, cur.items[0], "${prefix}[]", expand, depth + 1, stack2, mut rows)
+        return
+    }
+    for p in cur.properties {
+        let path = if prefix == "" { p.name.clone() } else { "${prefix}.${p.name}" }
+        rows.push(row_of(path, p.schema, p.required))
+        schema_rows(doc, p.schema, path, expand, depth + 1, stack2, mut rows)
+    }
+    if cur.properties.len() == 0 && depth == 0 {
+        rows.push(row_of("", cur, false))
+    }
+}
+
+priv fn rows_for(doc: hemotype.schema.OpenApi, s: hemotype.schema.Schema, expand: bool) -> Vec<FieldRow> {
+    let rows: Vec<FieldRow> = []
+    let top = s.clone()
+    if top.ref_name != "" && !(resolve(doc, top) is .Some(_)) {
+        rows.push(row_of("", top, false))
+        return rows
+    }
+    schema_rows(doc, top, "", expand, 0, [], mut rows)
+    if rows.len() == 0 { rows.push(row_of("", top, false)) }
+    rows
+}
+
+priv fn constraint_chips(cs: Vec<str>) -> str {
+    let out = ""
+    for c in cs { out.push("<span class=\"chip\">${esc(c)}</span> ") }
+    out
+}
+
+priv fn fields_table(rows: Vec<FieldRow>) -> str {
+    let out = "<div class=\"tw\"><table><thead><tr><th>Field</th><th>Type</th><th>Required</th><th>Constraints</th><th>Description</th></tr></thead><tbody>"
+    for r in rows {
+        let nm = if r.name == "" { "<em>value</em>" } else { "<code>${esc(r.name)}</code>" }
+        out.push("<tr><td>${nm}</td><td>${r.type_html}</td><td>${if r.required { "yes" } else { "no" }}</td><td>${constraint_chips(r.constraints)}</td><td>${esc(r.description)}</td></tr>")
+    }
+    out.push("</tbody></table></div>")
+    out
+}

@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 400" width="760" height="400" role="img" aria-label="Peak resident memory">
+<title>Peak resident memory</title>
+<style>text{font-family:Helvetica,Arial,sans-serif;fill:#1d2733}.t{font-size:18px;font-weight:bold}.s{font-size:12px}.v{font-size:12px;text-anchor:middle}.l{font-size:12px;text-anchor:middle}.axis{stroke:#8795a6;stroke-width:1}</style>
+<rect class="bg" x="0" y="0" width="760" height="400" fill="#ffffff"/>
+<text class="t" x="70" y="32">Peak resident memory</text>
+<text class="s" x="70" y="72">MB, lower is better</text>
+<rect class="key" x="70" y="42" width="12" height="12" fill="#1f5fbf"/>
+<text class="s" x="88" y="53">Peak RSS</text>
+<line class="axis" x1="70" y1="340" x2="740" y2="340"/>
+<rect class="bar" x="80" y="339" width="77" height="1" fill="#1f5fbf"><title>Hemotype --workers 1 (1 reactor), Peak RSS: 4.8</title></rect>
+<text class="v" x="118" y="333">4.8</text>
+<text class="l" x="118" y="362">Hemotype --workers 1 (1 reactor)</text>
+<rect class="bar" x="271" y="338" width="77" height="2" fill="#1f5fbf"><title>Hemotype --workers auto, Peak RSS: 7.1</title></rect>
+<text class="v" x="309" y="332">7.1</text>
+<text class="l" x="309" y="362">Hemotype --workers auto</text>
+<rect class="bar" x="462" y="312" width="77" height="28" fill="#1f5fbf"><title>FastAPI uvicorn --workers 1, Peak RSS: 101</title></rect>
+<text class="v" x="500" y="306">101</text>
+<text class="l" x="501" y="362">FastAPI uvicorn --workers 1</text>
+<rect class="bar" x="654" y="80" width="77" height="260" fill="#1f5fbf"><title>FastAPI uvicorn --workers 14, Peak RSS: 928</title></rect>
+<text class="v" x="692" y="74">928</text>
+<text class="l" x="692" y="362">FastAPI uvicorn --workers 14</text>
+</svg>

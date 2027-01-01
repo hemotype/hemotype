@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <title>{{ title }}</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <h1>{{ title }}</h1>
+  {% if files %}
+  <ul>
+    {% for f in files %}<li><a href="{{ f.url }}">{{ f.name }}</a> ({{ f.size }} bytes): {{ f.title }}</li>
+    {% endfor %}
+  </ul>
+  {% else %}
+  <p>No files yet. Upload one with <code>POST /files</code> or open <a href="/docs">the docs</a>.</p>
+  {% endif %}
+  <p><a href="/app/">Open the single-page app</a></p>
+</body>
+</html>

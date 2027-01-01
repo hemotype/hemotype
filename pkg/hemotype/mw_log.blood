@@ -1,0 +1,77 @@
+namespace hemotype
+
+/// Where finished log lines (one JSON object per line) go. std's `std.Log` is structured and has
+/// no raw-line sink, so Hemotype keeps its own small service: [[LogSink.Stderr]] in production and
+/// [[LogSink.Memory]] in tests.
+service LogSink {
+    /// Writes one complete line (no trailing newline).
+    fn write(line: str)
+    /// Lines kept so far (empty for sinks that do not keep any).
+    fn lines() -> Vec<str>
+}
+
+/// Prints each line to stderr.
+layer LogSink.Stderr: LogSink needs { std.sys.Stdio } {
+    fn write(line: str) { std.sys.Stdio.eprintln(line) }
+    fn lines() -> Vec<str> { [] }
+}
+
+/// Keeps lines in memory; read them back with `hemotype.LogSink.lines()`.
+layer LogSink.Memory: LogSink {
+    let kept: std.sync.Shared<std.sync.Mutex<Vec<str>>> = std.sync.Shared.new_mutex<Vec<str>>([])
+
+    fn write(line: str) {
+        std.sync.Shared.with_mutex(kept, { mut ls => ls.push(line.clone()) })
+    }
+
+    fn lines() -> Vec<str> {
+        std.sync.Shared.with_mutex(kept, { ls => ls.clone() })
+    }
+}
+
+/// Settings for [[AccessLog]].
+pub struct AccessLogConfig {
+    pub skip_routes: Vec<str> = [],
+}
+
+/// Default: log every request.
+pub fn AccessLogConfig.default() -> AccessLogConfig { AccessLogConfig {} }
+
+/// Does not log requests whose route template is `pattern` (e.g. `/health`).
+pub fn AccessLogConfig.skip(move c: AccessLogConfig, pattern: str) -> AccessLogConfig {
+    c.skip_routes.push(pattern.clone())
+    c
+}
+
+/// One JSON line per request: ts, method, path, route, status, duration_ms, request_id, bytes.
+layer AccessLog(move cfg: AccessLogConfig): http.App needs { http.App, LogSink, std.sys.Clock } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        http.App.routes(mut b)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let started = std.perf.now_ns()
+        let method = http.method_name(req.head.method)
+        let path = std.bytes.to_str(req.path()) ?? ""
+        let route = mw_route(req)
+        let given = mw_req_header(req, "X-Request-Id")
+        let resp = http.App.handle(mut req)
+        for skipped in cfg.skip_routes {
+            if skipped == route { return resp }
+        }
+        let ms = (std.perf.now_ns() - started) / 1_000_000
+        let line = "{\"ts\":"
+        line.push(mw_json_str(std.time.format_rfc3339(std.sys.Clock.wall())))
+        line.push(",\"method\":")
+        line.push(mw_json_str(method))
+        line.push(",\"path\":")
+        line.push(mw_json_str(path))
+        line.push(",\"route\":")
+        line.push(if route.len() > 0 { mw_json_str(route) } else { "null" })
+        line.push(",\"status\":${resp.status},\"duration_ms\":$ms,\"request_id\":")
+        line.push(mw_json_str(resp.header("X-Request-Id") ?? given))
+        line.push(",\"bytes\":${resp.body.len()}}")
+        LogSink.write(line)
+        resp
+    }
+}

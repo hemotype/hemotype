@@ -1,0 +1,355 @@
+namespace realtime
+
+test "post publishes and list returns it (in memory)" {
+    provide { std.sys.Random.Live, http.SseHub.Memory(http.SseHubConfig {}), Board.Hub, Messages.Impl, Messages.Http.App, hemotype.App(move spec()) } {
+        let made = http.call(.Post, "/messages", "Content-Type: application/json", r#"{"text":"hi"}"#)
+        assert made.status == 201
+        assert http.call(.Get, "/messages").status == 200
+        let few = http.call(.Get, "/messages?limit=1")
+        assert few.status == 200
+        assert http.call(.Get, "/messages?limit=0").status == 422
+    }
+}
+
+test "an empty or long text is a 422" {
+    provide { std.sys.Random.Live, http.SseHub.Memory(http.SseHubConfig {}), Board.Hub, Messages.Impl, Messages.Http.App, hemotype.App(move spec()) } {
+        assert http.call(.Post, "/messages", "Content-Type: application/json", r#"{"text":""}"#).status == 422
+        assert http.call(.Post, "/messages", "Content-Type: application/json", "{}").status == 422
+        assert http.call(.Get, "/messages").status == 200
+    }
+}
+
+test "GET / serves the demo page without leaving the host" {
+    provide { std.sys.Random.Live, http.SseHub.Memory(http.SseHubConfig {}), Board.Hub, Messages.Impl, Messages.Http.App, hemotype.App(move spec()) } {
+        let r = http.call(.Get, "/")
+        assert r.status == 200
+        assert r.content_type == "text/html; charset=utf-8"
+        let body = match r.body { .Text(t) => t, _ => "" }
+        assert body.contains("new EventSource(\"/events\")")
+        assert body.contains("<title>Hemotype realtime demo</title>")
+        assert !body.contains("http://")
+        assert !body.contains("https://")
+        let doc = hemotype.build_openapi(spec())?.to_json()
+        assert doc.contains("\"/messages\":")
+        assert !doc.contains("\"/\":")
+    }
+}
+
+test "the demo page has at most 60 lines" {
+    assert PAGE.split("\n").len() <= 60
+}
+
+test "text_problem names the rule that failed" {
+    assert text_problem("ok") == ""
+    assert text_problem("") != ""
+    let long = std.text.repeat("x", 201)
+    assert text_problem(long) != ""
+}
+
+test "OpenAPI documents REST, SSE, the pull stream and the WebSocket" {
+    let doc = hemotype.build_openapi(spec())?.to_json()
+    let j = std.json.Value.parse(doc)?
+    assert j.get("paths")?.get("/messages")?.get("post")?.kind() == std.json.Kind.Object
+    assert j.get("paths")?.get("/events")?.get("get")?.get("responses")?.get("200")?.get("content")?.get("text/event-stream")?.kind() == std.json.Kind.Object
+    assert j.get("paths")?.get("/feed.jsonl")?.get("get")?.get("responses")?.get("200")?.get("content")?.get("application/jsonl")?.kind() == std.json.Kind.Object
+    let ws = j.get("paths")?.get("/chat")?.get("get")?
+    assert ws.get("x-websocket")?.encode() == "true"
+    assert ws.get("responses")?.get("101")?.kind() == std.json.Kind.Object
+}
+
+priv fn rt_listen() -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.listen(std.sys.SocketAddr.localhost(0u16), std.sys.ListenOptions { backlog: 16i32 })?
+}
+
+priv fn rt_connect(port: u16) -> std.os.Fd needs { std.sys.Net } fails { std.sys.IoError } {
+    std.sys.Net.connect(std.sys.SocketAddr.localhost(port), Option.None)?
+}
+
+priv fn rt_send(fd: std.os.Fd, text: str) -> bool needs { std.sys.Net } {
+    try { std.sys.Net.send(fd, text)?
+        true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn rt_read_until(fd: std.os.Fd, mut buf: std.bytes.Bytes, needle: str) -> bool needs { std.sys.Net } {
+    let tries = 0u64
+    while tries < 400 {
+        tries += 1
+        if std.bytes.find(buf.view_of(), 0, buf.len(), needle) < buf.len() { return true }
+        let n: u64 = std.sys.Net.recv_upto(fd, mut buf, 4096) catch { std.sys.IoError { .. } => 0u64 }
+        if n == 0 { return false }
+    }
+    false
+}
+
+priv fn rt_text(buf: std.bytes.Bytes) -> str { std.bytes.to_str(buf.view_of()) ?? "<bad utf8>" }
+
+/// One request on its own connection; returns the whole response (status line, headers, body).
+priv fn rt_http(port: u16, request: str, needle: str) -> str needs { std.sys.Net } {
+    try {
+        let fd = rt_connect(port)?
+        defer std.sys.Net.close_quiet(move fd)
+        if !rt_send(fd, request) { return "send" }
+        let buf = std.bytes.Bytes.new()
+        if !rt_read_until(fd, mut buf, needle) { return "missing '$needle' in: ${rt_text(buf)}" }
+        rt_text(buf)
+    } catch {
+        std.sys.IoError { .. } => "io error",
+    }
+}
+
+priv fn rt_post(port: u16, body: str, needle: str) -> str needs { std.sys.Net } {
+    let req = "POST /messages HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
+    rt_http(port, req, needle)
+}
+
+priv fn rt_ws_open(port: u16, mut rest: std.bytes.Bytes) -> Option<std.os.Fd> needs { std.sys.Net } {
+    try {
+        let fd = rt_connect(port)?
+        let req = "GET /chat HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        if !rt_send(fd, req) || !rt_read_until(fd, mut rest, "\r\n\r\n") || !rt_text(rest).contains("101 Switching Protocols") {
+            std.sys.Net.close_quiet(move fd)
+            return Option.None
+        }
+        let at = std.bytes.find(rest.view_of(), 0, rest.len(), "\r\n\r\n") + 4
+        rest.consume(at)
+        Option.Some(move fd)
+    } catch {
+        std.sys.IoError { .. } => Option.None,
+    }
+}
+
+priv fn rt_ws_send(fd: std.os.Fd, op: u8, payload: [u8]) -> bool needs { std.sys.Net } {
+    let f = http.ws_encode_frame(true, op, payload, Option.Some([0x37u8, 0xfau8, 0x21u8, 0x3du8]))
+    try { std.sys.Net.send(fd, f.view_of())?
+        true } catch { std.sys.IoError { .. } => false }
+}
+
+priv fn rt_ws_next(fd: std.os.Fd, mut rest: std.bytes.Bytes) -> Option<http.WsFrame> needs { std.sys.Net } {
+    let tries = 0u64
+    while tries < 200 {
+        tries += 1
+        match http.ws_decode_frame(rest.view_of(), 1_048_576u64) {
+            http.WsDecoded.Frame { frame, consumed } => {
+                rest.consume(consumed)
+                return Option.Some(frame)
+            },
+            http.WsDecoded.Incomplete => {
+                let n: u64 = std.sys.Net.recv_upto(fd, mut rest, 4096) catch { std.sys.IoError { .. } => 0u64 }
+                if n == 0 { return Option.None }
+            },
+            _ => return Option.None,
+        }
+    }
+    Option.None
+}
+
+priv fn rt_ws_say(fd: std.os.Fd, mut rest: std.bytes.Bytes, word: str) -> str needs { std.sys.Net } {
+    if !rt_ws_send(fd, http.WS_OPCODE_TEXT, word) { return "send" }
+    let f = rt_ws_next(fd, mut rest) ?? return "no reply"
+    std.bytes.to_str(f.payload.view_of()) ?? "<bad utf8>"
+}
+
+priv fn rt_ws_close(fd: std.os.Fd, mut rest: std.bytes.Bytes) -> bool needs { std.sys.Net } {
+    let p: Vec<u8> = [0x03u8, 0xe8u8]
+    if !rt_ws_send(fd, http.WS_OPCODE_CLOSE, p.view_of()) { return false }
+    let f = rt_ws_next(fd, mut rest) ?? return false
+    f.opcode == http.WS_OPCODE_CLOSE
+}
+
+/// Opens `/events`, then posts over REST and over the WebSocket and expects both on the stream.
+priv fn rt_sse_client(port: u16) -> str needs { std.sys.Net, http.SseHub } {
+    try {
+        let fd = rt_connect(port)?
+        defer std.sys.Net.close_quiet(move fd)
+        if !rt_send(fd, "GET /events HTTP/1.1\r\nHost: x\r\n\r\n") { return "send" }
+        let buf = std.bytes.Bytes.new()
+        if !rt_read_until(fd, mut buf, "\r\n\r\n") { return "no head" }
+        if !rt_text(buf).contains("text/event-stream") { return "head: ${rt_text(buf)}" }
+        if http.SseHub.subscriber_count("messages") != 1 { return "not subscribed" }
+        let posted = rt_post(port, r#"{"text":"via rest"}"#, "\"id\"")
+        if !posted.contains(" 201") { return "post: $posted" }
+        if !rt_read_until(fd, mut buf, "via rest\"}\n\n") { return "rest event missing: ${rt_text(buf)}" }
+        let rest = std.bytes.Bytes.new()
+        let ws = rt_ws_open(port, mut rest) ?? return "no upgrade"
+        defer std.sys.Net.close_quiet(move ws)
+        let ack = rt_ws_say(ws, mut rest, "via ws")
+        if ack != "{\"ack\":2}" { return "ack: $ack" }
+        if !rt_read_until(fd, mut buf, "via ws\"}\n\n") { return "ws event missing: ${rt_text(buf)}" }
+        let all = rt_text(buf)
+        if !all.contains("event: message\nid: 1\ndata: {\"id\":1,\"text\":\"via rest\"}\n\n") { return "first event: $all" }
+        if !rt_ws_close(ws, mut rest) { return "close" }
+        "ok"
+    } catch {
+        std.sys.IoError { .. } => "io error",
+    }
+}
+
+priv fn rt_feed_client(port: u16) -> str needs { std.sys.Net } {
+    let a = rt_post(port, r#"{"text":"one"}"#, "\"id\"")
+    let b = rt_post(port, r#"{"text":"two"}"#, "\"id\"")
+    if !a.contains(" 201") || !b.contains(" 201") { return "posts: $a $b" }
+    let feed = rt_http(port, "GET /feed.jsonl HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", "0\r\n\r\n")
+    if !feed.contains("application/jsonl") { return "type: $feed" }
+    if !feed.contains("{\"id\":1,\"text\":\"one\"}\n") || !feed.contains("{\"id\":2,\"text\":\"two\"}\n") { return "lines: $feed" }
+    "ok"
+}
+
+priv fn rt_chat_client(port: u16) -> str needs { std.sys.Net } {
+    let bad = rt_post(port, r#"{"text":""}"#, "\r\n\r\n")
+    if !bad.contains(" 422") { return "rest 422: $bad" }
+    let rest = std.bytes.Bytes.new()
+    let ws = rt_ws_open(port, mut rest) ?? return "no upgrade"
+    defer std.sys.Net.close_quiet(move ws)
+    let empty = rt_ws_say(ws, mut rest, "")
+    if !empty.contains("\"error\"") { return "empty text: $empty" }
+    let ok = rt_ws_say(ws, mut rest, "hello")
+    if ok != "{\"ack\":1}" { return "ack: $ok" }
+    let list = rt_http(port, "GET /messages HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n", "hello")
+    if !list.contains(" 200") { return "list: $list" }
+    if !rt_ws_close(ws, mut rest) { return "close" }
+    "ok"
+}
+
+@timeout(ms: 20000)
+test "live: SSE subscribers see messages posted over REST and WebSocket" {
+    provide {
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Signals.Test,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        http.SseHub.Memory(http.SseHubConfig {}),
+        Board.Hub, Messages.Impl, FeedStreamer, hemotype.WsHub.Memory(64), Chat, hemotype.LivePool(2),
+        Messages.Http.App, hemotype.App(move spec()),
+        http.Exchange.FromApp, crypto.Unaudited, hemotype.Live(move live_config()),
+    } {
+        let listener = rt_listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let (served, res): (bool, str) = scope {
+            let tok = std.tasks.scope_token()
+            let cli = fork {
+                let r = rt_sse_client(port)
+                std.tasks.CancelToken.cancel(tok)
+                r
+            }
+            let once: Option<()> = try hemotype.serve_live_on(listener, http.ServeOptions { drain_ms: 100 })
+            let r = std.tasks.Task.join<str, std.tasks.NoError>(move cli).ok() ?? "task-err"
+            (once is .Some, r)
+        }
+        assert served
+        assert res == "ok"
+    }
+}
+
+@timeout(ms: 20000)
+test "live: the pull feed sends recent messages as JSON lines" {
+    provide {
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Signals.Test,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        http.SseHub.Memory(http.SseHubConfig {}),
+        Board.Hub, Messages.Impl, FeedStreamer, hemotype.WsHub.Memory(64), Chat, hemotype.LivePool(2),
+        Messages.Http.App, hemotype.App(move spec()),
+        http.Exchange.FromApp, crypto.Unaudited, hemotype.Live(move live_config()),
+    } {
+        let listener = rt_listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let (served, res): (bool, str) = scope {
+            let tok = std.tasks.scope_token()
+            let cli = fork {
+                let r = rt_feed_client(port)
+                std.tasks.CancelToken.cancel(tok)
+                r
+            }
+            let once: Option<()> = try hemotype.serve_live_on(listener, http.ServeOptions { drain_ms: 100 })
+            let r = std.tasks.Task.join<str, std.tasks.NoError>(move cli).ok() ?? "task-err"
+            (once is .Some, r)
+        }
+        assert served
+        assert res == "ok"
+    }
+}
+
+@timeout(ms: 20000)
+test "live: WebSocket round trip, WebSocket validation and REST 422 on one port" {
+    provide {
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Signals.Test,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        http.SseHub.Memory(http.SseHubConfig {}),
+        Board.Hub, Messages.Impl, FeedStreamer, hemotype.WsHub.Memory(64), Chat, hemotype.LivePool(2),
+        Messages.Http.App, hemotype.App(move spec()),
+        http.Exchange.FromApp, crypto.Unaudited, hemotype.Live(move live_config()),
+    } {
+        let listener = rt_listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let (served, res): (bool, str) = scope {
+            let tok = std.tasks.scope_token()
+            let cli = fork {
+                let r = rt_chat_client(port)
+                std.tasks.CancelToken.cancel(tok)
+                r
+            }
+            let once: Option<()> = try hemotype.serve_live_on(listener, http.ServeOptions { drain_ms: 100 })
+            let r = std.tasks.Task.join<str, std.tasks.NoError>(move cli).ok() ?? "task-err"
+            (once is .Some, r)
+        }
+        assert served
+        assert res == "ok"
+    }
+}
+
+/// Two chat sessions: what one posts reaches the other without any request from it.
+priv fn rt_broadcast_client(port: u16) -> str needs { std.sys.Net, std.sys.Clock } {
+    let ra = std.bytes.Bytes.new()
+    let a = rt_ws_open(port, mut ra) ?? return "first upgrade"
+    defer std.sys.Net.close_quiet(move a)
+    let rb = std.bytes.Bytes.new()
+    let b = rt_ws_open(port, mut rb) ?? return "second upgrade"
+    defer std.sys.Net.close_quiet(move b)
+    // let both sessions reach their receive loops and join the room
+    std.sys.Clock.sleep(std.time.Duration { ns: 100_000_000 })
+    let t0 = std.sys.Clock.now() / 1_000_000
+    let ack = rt_ws_say(a, mut ra, "hello room")
+    if ack != "{\"ack\":1}" { return "ack: $ack" }
+    let f = rt_ws_next(b, mut rb) ?? return "second client got nothing"
+    let got = std.bytes.to_str(f.payload.view_of()) ?? ""
+    let took = std.sys.Clock.now() / 1_000_000 - t0
+    if got != "{\"id\":1,\"text\":\"hello room\"}" { return "broadcast: $got" }
+    if took > 500 { return "broadcast too slow: $took ms" }
+    // the reverse direction, and the sender does not get its own message back
+    let back = rt_ws_say(b, mut rb, "hi back")
+    if back != "{\"ack\":2}" { return "ack b: $back" }
+    let g = rt_ws_next(a, mut ra) ?? return "first client got nothing"
+    if (std.bytes.to_str(g.payload.view_of()) ?? "") != "{\"id\":2,\"text\":\"hi back\"}" { return "broadcast back" }
+    if !rt_ws_close(a, mut ra) { return "close a" }
+    if !rt_ws_close(b, mut rb) { return "close b" }
+    "ok"
+}
+
+@timeout(ms: 20000)
+test "live: a chat message reaches the other WebSocket client" {
+    provide {
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Signals.Test,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        http.SseHub.Memory(http.SseHubConfig {}),
+        Board.Hub, Messages.Impl, FeedStreamer, hemotype.WsHub.Memory(64), Chat, hemotype.LivePool(2),
+        Messages.Http.App, hemotype.App(move spec()),
+        http.Exchange.FromApp, crypto.Unaudited, hemotype.Live(move live_config()),
+    } {
+        let listener = rt_listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let (served, res): (bool, str) = scope {
+            let tok = std.tasks.scope_token()
+            let cli = fork {
+                let r = rt_broadcast_client(port)
+                std.tasks.CancelToken.cancel(tok)
+                r
+            }
+            let once: Option<()> = try hemotype.serve_live_on(listener, http.ServeOptions { drain_ms: 100 })
+            let r = std.tasks.Task.join<str, std.tasks.NoError>(move cli).ok() ?? "task-err"
+            (once is .Some, r)
+        }
+        assert served
+        assert res == "ok"
+    }
+}

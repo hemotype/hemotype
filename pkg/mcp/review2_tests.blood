@@ -1,0 +1,83 @@
+namespace hemotype.mcp
+
+priv fn r2_ctl_doc() -> hemotype.schema.OpenApi {
+    let doc = hemotype.schema.OpenApi.new(hemotype.schema.Info.new("Odd API", "1"))
+    let op = hemotype.schema.Operation.new("post", "/items/{id}")
+    op.operation_id = "oddOp"
+    let id = hemotype.schema.Parameter.new("id", .Path, hemotype.schema.Schema.string())
+    id.required = false
+    op.parameters.push(id)
+    op.parameters.push(hemotype.schema.Parameter.new("body", .Query, hemotype.schema.Schema.string()))
+    op.parameters.push(hemotype.schema.Parameter.new("X-Id", .Header, hemotype.schema.Schema.string()))
+    op.parameters.push(hemotype.schema.Parameter.new("X-Id", .Query, hemotype.schema.Schema.string()))
+    let rb = hemotype.schema.RequestBody.new()
+    rb.content.push(hemotype.schema.Media.new("application/json", hemotype.schema.Schema.object()))
+    op.request_body.push(rb)
+    doc.operations.push(op)
+    doc
+}
+
+priv fn r2_run(doc: hemotype.schema.OpenApi, body: str) -> Step {
+    handle(doc, McpConfig.new(), std.bytes.of_str(body).view_of(), "")
+}
+
+test "messages without an id answer with a null id" {
+    let a = reply_of(run("{\"jsonrpc\":\"2.0\",\"params\":{}}"))
+    assert a.starts_with("{\"jsonrpc\":\"2.0\",\"id\":null,")
+    assert parses(a)
+    let b = reply_of(run("{\"jsonrpc\":\"1.0\",\"method\":\"ping\"}"))
+    assert b.contains("\"id\":null,")
+    assert parses(b)
+    let c = reply_of(run("{\"jsonrpc\":\"2.0\"}"))
+    assert c.contains("\"id\":null,")
+    assert parses(c)
+}
+
+test "hostile nesting gets -32600 without a trap" {
+    let body = "{\"jsonrpc\":\"2.0\",\"id\":1,\"params\":"
+    for _i in 0..100000u64 { body.push("[") }
+    let j = reply_of(run(body))
+    assert parses(j)
+    assert j.contains("-32600")
+    assert j.contains("nesting too deep")
+}
+
+test "path parameters reject dot segments" {
+    let a = reply_of(run(call_body("getNote", "{\"id\":\"..\"}")))
+    assert a.contains("\"isError\":true")
+    let b = reply_of(run(call_body("getNote", "{\"id\":\".\"}")))
+    assert b.contains("\"isError\":true")
+    assert plan_of(run(call_body("getNote", "{\"id\":\"..a\"}"))).target == "/notes/..a"
+}
+
+test "header values reject every control byte" {
+    for ctl in ["\\u0000", "\\u0001", "\\u001f", "\\u007f", "\\r", "\\n"] {
+        let j = reply_of(run(call_body("getNote", "{\"id\":1,\"X-Trace\":\"a${ctl}b\"}")))
+        assert j.contains("\"isError\":true")
+    }
+    assert plan_of(run(call_body("getNote", "{\"id\":1,\"X-Trace\":\"a\\tb\"}"))).headers == "X-Trace: a\tb\r\n"
+}
+
+test "path parameters are required even when the document says otherwise" {
+    let j = reply_of(r2_run(r2_ctl_doc(), call_body("oddOp", "{}")))
+    assert j.contains("Missing required argument(s): id")
+}
+
+test "a parameter named body or repeated in two locations keeps its own property" {
+    let tl = tools(r2_ctl_doc(), McpConfig.new().with_search_tool(false))
+    let schema = tl[0].input_schema_json
+    assert schema.contains("\"id\"")
+    assert schema.contains("\"body_query\"")
+    assert schema.contains("\"X-Id\"")
+    assert schema.contains("\"X-Id_query\"")
+    assert schema.contains("\"body\":{")
+    let p = plan_of(r2_run(r2_ctl_doc(), call_body("oddOp", "{\"id\":\"1\",\"body_query\":\"q\",\"X-Id\":\"h\",\"X-Id_query\":\"v\",\"body\":{\"a\":1}}")))
+    assert p.target == "/items/1?body=q&X-Id=v"
+    assert p.headers.contains("X-Id: h")
+    assert p.body == "{\"a\":1}"
+}
+
+test "search with only non-ascii words matches nothing" {
+    let j = reply_of(run(call_body("search", "{\"query\":\"\u{e9}\u{e9}\"}")))
+    assert j.contains("No operation matches")
+}

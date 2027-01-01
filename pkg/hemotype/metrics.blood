@@ -1,0 +1,166 @@
+namespace hemotype
+
+/// Settings and shared state for [[Metrics]]. The state is linear: [[Metrics]] releases its own handle;
+/// keep another one with [[MetricsConfig.share]] to read it, and free it with [[MetricsConfig.release]].
+pub struct MetricsConfig {
+    pub path: str,
+    priv state: std.sync.Shared<std.sync.Mutex<MetricsState>>,
+}
+
+/// Default: Prometheus text at `/metrics`.
+pub fn MetricsConfig.default() -> MetricsConfig {
+    MetricsConfig {
+        path: "/metrics",
+        state: std.sync.Shared.new_mutex<MetricsState>(MetricsState { rows: [], active: 0 }),
+    }
+}
+
+/// Serves the metrics at `path` instead of `/metrics`.
+pub fn MetricsConfig.with_path(move c: MetricsConfig, path: str) -> MetricsConfig {
+    c.path = path.clone()
+    c
+}
+
+/// Another handle on the same state.
+pub fn MetricsConfig.share(c: MetricsConfig) -> MetricsConfig {
+    MetricsConfig { path: c.path.clone(), state: std.sync.Shared.share<std.sync.Mutex<MetricsState>>(c.state) }
+}
+
+/// Requests being handled right now (the `http_server_active_requests` gauge).
+pub fn MetricsConfig.active_requests(c: MetricsConfig) -> u64 {
+    std.sync.Shared.with_mutex(c.state, { st => st.active })
+}
+
+/// Releases one handle; the state is freed with the last one.
+pub fn MetricsConfig.release(move c: MetricsConfig) {
+    let MetricsConfig { path: _, state } = move c
+    metrics_release(move state)
+}
+
+/// Upper bounds (ms) of the duration histogram buckets; one more `+Inf` bucket follows.
+pub const METRICS_BOUNDS_MS: [u64; 11] = [1, 5, 10, 25, 50, 100, 250, 500, 1000, 2500, 5000]
+
+struct MetricsRow {
+    method: str,
+    route: str,
+    status: u64,
+    count: u64,
+    sum_us: u64,
+    buckets: Vec<u64>,
+}
+
+struct MetricsState { rows: Vec<MetricsRow>, active: u64 }
+
+priv fn metrics_bucket_of(us: u64) -> u64 {
+    for i in 0..METRICS_BOUNDS_MS.len() {
+        if us <= METRICS_BOUNDS_MS[i] * 1000 { return i }
+    }
+    METRICS_BOUNDS_MS.len()
+}
+
+priv fn metrics_record(mut st: MetricsState, method: str, route: str, status: u64, us: u64) {
+    let slot = METRICS_BOUNDS_MS.len() + 1
+    let at = st.rows.len()
+    for i in 0..st.rows.len() {
+        let r = st.rows[i]
+        if r.status == status && r.method == method && r.route == route { at = i }
+    }
+    if at == st.rows.len() {
+        let zero: Vec<u64> = []
+        for _k in 0..slot { zero.push(0) }
+        st.rows.push(MetricsRow { method: method.clone(), route: route.clone(), status, count: 0, sum_us: 0, buckets: zero })
+    }
+    st.rows[at].count = st.rows[at].count + 1
+    st.rows[at].sum_us = st.rows[at].sum_us + us
+    let b = metrics_bucket_of(us)
+    st.rows[at].buckets[b] = st.rows[at].buckets[b] + 1
+}
+
+priv fn metrics_escape(s: str) -> str {
+    let a = std.text.replace(s, "\\", "\\\\")
+    let b = std.text.replace(a, "\"", "\\\"")
+    std.text.replace(b, "\n", "\\n")
+}
+
+priv fn metrics_labels(r: MetricsRow, extra: str) -> str {
+    let s = "{method=\""
+    s.push(metrics_escape(r.method))
+    s.push("\",route=\"")
+    s.push(metrics_escape(r.route))
+    s.push("\",status=\"${r.status}\"")
+    s.push(extra)
+    s.push("}")
+    s
+}
+
+/// Microseconds as milliseconds with three decimals.
+priv fn metrics_ms(us: u64) -> str {
+    let frac = us % 1000
+    let pad = if frac < 10 { "00" } else if frac < 100 { "0" } else { "" }
+    "${us / 1000}.$pad$frac"
+}
+
+priv fn metrics_render(st: MetricsState) -> str {
+    let out = "# HELP http_server_active_requests Requests being handled right now.\n"
+    out.push("# TYPE http_server_active_requests gauge\n")
+    out.push("http_server_active_requests ${st.active}\n")
+    out.push("# HELP http_requests_total Requests served, by method, route and status.\n")
+    out.push("# TYPE http_requests_total counter\n")
+    for r in st.rows {
+        out.push("http_requests_total${metrics_labels(r, "")} ${r.count}\n")
+    }
+    out.push("# HELP http_request_duration_ms Request duration in milliseconds.\n")
+    out.push("# TYPE http_request_duration_ms histogram\n")
+    for r in st.rows {
+        let acc: u64 = 0
+        for i in 0..r.buckets.len() {
+            acc = acc + r.buckets[i]
+            let le = if i < METRICS_BOUNDS_MS.len() { "${METRICS_BOUNDS_MS[i]}" } else { "+Inf" }
+            out.push("http_request_duration_ms_bucket${metrics_labels(r, ",le=\"$le\"")} $acc\n")
+        }
+        out.push("http_request_duration_ms_sum${metrics_labels(r, "")} ${metrics_ms(r.sum_us)}\n")
+        out.push("http_request_duration_ms_count${metrics_labels(r, "")} ${r.count}\n")
+    }
+    out
+}
+
+priv fn metrics_state_of(c: MetricsConfig) -> std.sync.Shared<std.sync.Mutex<MetricsState>> {
+    std.sync.Shared.share<std.sync.Mutex<MetricsState>>(c.state)
+}
+
+priv fn metrics_path_of(c: MetricsConfig) -> str { c.path.clone() }
+
+priv fn metrics_release(move s: std.sync.Shared<std.sync.Mutex<MetricsState>>) {
+    std.sync.Shared.release_mutex<MetricsState>(move s)
+}
+
+/// Counts requests and times them per `method`, `route` (the pattern, `unmatched` when none) and
+/// `status`, and serves them in Prometheus text format at `cfg.path`. State lives in this process.
+layer Metrics(move cfg: MetricsConfig): http.App needs { http.App } {
+    let state: std.sync.Shared<std.sync.Mutex<MetricsState>> = metrics_state_of(cfg)
+    let scrape_path: str = metrics_path_of(cfg)
+    defer metrics_release(move state)
+    defer MetricsConfig.release(move cfg)
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        http.App.routes(mut b)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let path = std.bytes.to_str(req.path()) ?? ""
+        if path == scrape_path && req.head.method == .Get {
+            let text = std.sync.Shared.with_mutex(state, { st => metrics_render(st) })
+            return http.Response.text(200, text).with_content_type("text/plain; version=0.0.4; charset=utf-8")
+        }
+        let method = http.method_name(req.head.method)
+        let route = mw_route(req)
+        let started = std.perf.now_ns()
+        std.sync.Shared.with_mutex(state, { mut st => st.active = st.active + 1 })
+        let resp = http.App.handle(mut req)
+        std.sync.Shared.with_mutex(state, { mut st => st.active = st.active - 1 })
+        let us = (std.perf.now_ns() - started) / 1000
+        let label = if route.len() > 0 { route.clone() } else { "unmatched" }
+        std.sync.Shared.with_mutex(state, { mut st => metrics_record(mut st, method, label, resp.status.to_u64(), us) })
+        resp
+    }
+}

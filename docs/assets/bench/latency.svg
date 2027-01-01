@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 400" width="760" height="400" role="img" aria-label="GET /health latency, keep-alive">
+<title>GET /health latency, keep-alive</title>
+<style>text{font-family:Helvetica,Arial,sans-serif;fill:#1d2733}.t{font-size:18px;font-weight:bold}.s{font-size:12px}.v{font-size:12px;text-anchor:middle}.l{font-size:12px;text-anchor:middle}.axis{stroke:#8795a6;stroke-width:1}</style>
+<rect class="bg" x="0" y="0" width="760" height="400" fill="#ffffff"/>
+<text class="t" x="70" y="32">GET /health latency, keep-alive</text>
+<text class="s" x="70" y="72">milliseconds, lower is better</text>
+<rect class="key" x="70" y="42" width="12" height="12" fill="#1f5fbf"/>
+<text class="s" x="88" y="53">p50</text>
+<rect class="key" x="131" y="42" width="12" height="12" fill="#d9822b"/>
+<text class="s" x="149" y="53">p99</text>
+<line class="axis" x1="70" y1="340" x2="740" y2="340"/>
+<rect class="bar" x="76" y="315" width="49" height="25" fill="#1f5fbf"><title>Hemotype --workers 1 (1 reactor), p50: 0.7</title></rect>
+<text class="v" x="100" y="309">0.7</text>
+<rect class="bar" x="137" y="287" width="49" height="53" fill="#d9822b"><title>Hemotype --workers 1 (1 reactor), p99: 1.5</title></rect>
+<text class="v" x="161" y="281">1.5</text>
+<text class="l" x="131" y="362">Hemotype --workers 1 (1 reactor)</text>
+<rect class="bar" x="259" y="322" width="49" height="18" fill="#1f5fbf"><title>Hemotype --workers auto, p50: 0.5</title></rect>
+<text class="v" x="283" y="316">0.5</text>
+<rect class="bar" x="320" y="318" width="49" height="22" fill="#d9822b"><title>Hemotype --workers auto, p99: 0.6</title></rect>
+<text class="v" x="344" y="312">0.6</text>
+<text class="l" x="314" y="362">Hemotype --workers auto</text>
+<rect class="bar" x="442" y="233" width="49" height="107" fill="#1f5fbf"><title>FastAPI uvicorn --workers 1, p50: 3.1</title></rect>
+<text class="v" x="466" y="227">3.1</text>
+<rect class="bar" x="502" y="129" width="49" height="211" fill="#d9822b"><title>FastAPI uvicorn --workers 1, p99: 6.1</title></rect>
+<text class="v" x="526" y="123">6.1</text>
+<text class="l" x="496" y="362">FastAPI uvicorn --workers 1</text>
+<rect class="bar" x="624" y="327" width="49" height="13" fill="#1f5fbf"><title>FastAPI uvicorn --workers 14, p50: 0.4</title></rect>
+<text class="v" x="648" y="321">0.4</text>
+<rect class="bar" x="685" y="80" width="49" height="260" fill="#d9822b"><title>FastAPI uvicorn --workers 14, p99: 7.6</title></rect>
+<text class="v" x="709" y="74">7.6</text>
+<text class="l" x="679" y="362">FastAPI uvicorn --workers 14</text>
+</svg>

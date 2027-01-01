@@ -1,0 +1,22 @@
+namespace files
+
+/// Static folder at `/static`, single-page app at `/app` (its `index.html` answers every client route), uploads in `FILES_UPLOADS`.
+/// `FILES_ROOT` (default `.`) holds the `static`, `web` and `templates` folders; run from the example folder or set it.
+pub fn main() -> u8 needs { std.sys.Host } {
+    try {
+        provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+            let root = std.sys.Env.var("FILES_ROOT") ?? "."
+            let uploads = std.sys.Env.var("FILES_UPLOADS") ?? "${root}/uploads"
+            std.sys.Fs.make_dir_all(uploads)?
+            let cfg = FilesConfig.new(uploads, "${root}/templates")
+            let statics = hemotype.StaticConfig { dir: "${root}/static", url_prefix: "/static", cache_control: .Some("public, max-age=60") }
+            let front = hemotype.FrontendConfig { dir: "${root}/web", url_prefix: "/app" }
+            provide { Files.Impl(move cfg), Files.Http.App, hemotype.App(move spec()), hemotype.Static(move statics), hemotype.Frontend(move front) } {
+                hemotype.run_with(spec(), 8000)?
+            }
+        }
+        0
+    } catch {
+        std.sys.IoError { .. } => 1
+    }
+}

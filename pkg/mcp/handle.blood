@@ -1,0 +1,116 @@
+namespace hemotype.mcp
+
+priv fn meta_version_key() -> str { "io.modelcontextprotocol/protocolVersion" }
+
+/// The raw JSON of `id`; `""` when the message has none, `"?"` when it is neither a string nor a number.
+priv fn read_id(root: std.json.Cursor) -> str fails { std.json.Bad, std.Malformed } {
+    if root.opt_field("id")? is .Some(c) {
+        let k = c.kind()?
+        if k == .Str || k == .Number { return std.bytes.to_str(c.raw()?)? }
+        return "?"
+    }
+    ""
+}
+
+priv fn call_tool(
+    doc: hemotype.schema.OpenApi,
+    cfg: McpConfig,
+    id: str,
+    params: Option<std.json.Cursor>,
+    forward: str,
+    modern: bool,
+) -> Step fails { std.json.Bad, std.Malformed } {
+    let name = ""
+    if params is .Some(p) { name = p.opt_str("name")? ?? "" }
+    if name == "" { return .Reply(rpc_error(id, -32602i64, "Missing tool name")) }
+    let args = arg_cursor(params, "arguments")?
+    if cfg.search_tool && name == "search" {
+        let q = ""
+        if arg_cursor(args, "query")? is .Some(c) { q = scalar_text(c)? }
+        if std.text.trim(q) == "" { return .Reply(tool_error(id, modern, "Argument `query` is required")) }
+        let limit: u64 = 5
+        if arg_cursor(args, "limit")? is .Some(c) { limit = c.as_u64()? }
+        if limit < 1 { limit = 1 }
+        if limit > 20 { limit = 20 }
+        return .Reply(rpc_result(id, tool_result_json(modern, search_text(doc, cfg, q, limit), "", false)))
+    }
+    for e in entries(doc, cfg) {
+        if e.tool.name == name { return plan_call(e, id, args, forward, modern)? }
+    }
+    .Reply(rpc_error(id, -32602i64, "Unknown tool: $name"))
+}
+
+priv fn route(
+    doc: hemotype.schema.OpenApi,
+    cfg: McpConfig,
+    root: std.json.Cursor,
+    id: str,
+    forward: str,
+) -> Step fails { std.json.Bad, std.Malformed } {
+    let shown = if id == "" { "null" } else { id.clone() }
+    let method_c = root.opt_field("method")?
+    if method_c is .None {
+        if root.opt_field("result")? is .Some(_) { return .Accepted }
+        if root.opt_field("error")? is .Some(_) { return .Accepted }
+        return .Reply(rpc_error(shown, -32600i64, "Invalid request: no method"))
+    }
+    let mc = method_c ?? root
+    if mc.kind()? != .Str { return .Reply(rpc_error(shown, -32600i64, "Invalid request: method must be a string")) }
+    let method = mc.as_str()?
+    if (root.opt_str("jsonrpc")? ?? "") != "2.0" {
+        return .Reply(rpc_error(shown, -32600i64, "Invalid request: jsonrpc must be \"2.0\""))
+    }
+    if id == "" || method.starts_with("notifications/") { return .Accepted }
+    let params = root.opt_field("params")?
+    let modern = false
+    if arg_cursor(params, "_meta")? is .Some(m) {
+        if m.opt_str(meta_version_key())? is .Some(v) {
+            if v == "2026-07-28" {
+                modern = true
+            } else if !supported_versions().contains(v.clone()) {
+                let data = "{\"supported\":${versions_json()},\"requested\":${hemotype.schema.quote(v)}}"
+                return .Reply(rpc_error_data(id, -32022i64, "Unsupported protocol version", data))
+            }
+        }
+    }
+    let result = match method {
+        "initialize" => {
+            let asked = ""
+            if params is .Some(p) { asked = p.opt_str("protocolVersion")? ?? "" }
+            initialize_result(doc, cfg, asked)
+        },
+        "ping" => "{}",
+        "server/discover" => discover_result(doc, cfg),
+        "tools/list" => list_result(doc, cfg, modern),
+        "tools/call" => return call_tool(doc, cfg, id, params, forward, modern)?,
+        _ => return .Reply(rpc_error(shown, -32601i64, "Method not found: $method")),
+    }
+    .Reply(rpc_result(shown, result))
+}
+
+/// Handles one JSON-RPC message body. Replies are complete response texts; `Call` asks the host to run
+/// an operation and report back through `finish`. Batches are rejected (-32600).
+pub fn handle(doc: hemotype.schema.OpenApi, cfg: McpConfig, body: [u8], forward_headers: str) -> Step {
+    if !hemotype.schema.json_depth_ok(body, 64) {
+        return .Reply(rpc_error("null", -32600i64, "Invalid request: nesting too deep"))
+    }
+    let valid = try {
+        let _ = std.json.Doc.parse_bytes(body)?
+        true
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    if !valid { return .Reply(rpc_error("null", -32700i64, "Parse error")) }
+    let root = std.json.Cursor.new(body)
+    let kind = try { root.kind()? } catch { std.json.Bad { .. } => .Null }
+    if kind == .Array { return .Reply(rpc_error("null", -32600i64, "Invalid request: batches are not supported")) }
+    if kind != .Object { return .Reply(rpc_error("null", -32600i64, "Invalid request: expected an object")) }
+    let id = try { read_id(root)? } catch { std.json.Bad { .. } | std.Malformed { .. } => "?" }
+    if id == "?" { return .Reply(rpc_error("null", -32600i64, "Invalid request: id must be a string or a number")) }
+    let shown = if id == "" { "null" } else { id.clone() }
+    try {
+        route(doc, cfg, root, id, forward_headers)?
+    } catch {
+        std.json.Bad { .. } | std.Malformed { .. } => .Reply(rpc_error(shown, -32602i64, "Invalid params")),
+    }
+}

@@ -1,0 +1,93 @@
+namespace hemotype
+
+/// One named model: the short type name and its JSON Schema (2020-12) as compact text.
+@derive(Eq, Show)
+pub struct ModelEntry {
+    pub name: str,
+    pub schema_json: str,
+}
+
+/// One documented error type: its HTTP status, title and description.
+@derive(Eq, Show)
+pub struct ErrorEntry {
+    pub name: str,
+    pub status: u16,
+    pub title: str,
+    pub description: str = "",
+}
+
+/// Extra documentation for one operation parameter. `schema_json` holds only the extra constraint
+/// keywords as a JSON object text (for example `{"minLength":3}`), or `""` when there are none.
+@derive(Eq, Show)
+pub struct ParamMeta {
+    pub name: str,
+    pub title: str = "",
+    pub description: str = "",
+    pub deprecated: bool = false,
+    pub hidden: bool = false,
+    pub schema_json: str = "",
+    pub examples_json: Vec<str> = [],
+}
+
+/// One extra documented response of an operation (`model` is a short model name, or `""`).
+@derive(Eq, Show)
+pub struct ResponseMeta {
+    pub status: u16,
+    pub description: str = "",
+    pub model: str = "",
+    pub media_type: str = "",
+}
+
+/// Documentation metadata of one operation, joined by name with the `http.Api` contract.
+@derive(Eq, Show)
+pub struct OpMeta {
+    pub op: str,
+    pub tags: Vec<str> = [],
+    pub summary: str = "",
+    pub description: str = "",
+    pub operation_id: str = "",
+    pub deprecated: bool = false,
+    pub hidden: bool = false,
+    pub response_description: str = "",
+    pub scopes: Vec<str> = [],
+    pub params: Vec<ParamMeta> = [],
+    pub responses: Vec<ResponseMeta> = [],
+    pub examples_json: Vec<(str, str)> = [],
+    pub extensions: Vec<(str, str)> = [],
+}
+
+/// Documentation metadata of a whole service, emitted by `@derive(hemotype.Api)`.
+@derive(Eq, Show)
+pub struct ServiceMeta {
+    pub name: str,
+    pub tags: Vec<str> = [],
+    pub description: str = "",
+    pub models: Vec<ModelEntry> = [],
+    pub errors: Vec<ErrorEntry> = [],
+    pub ops: Vec<OpMeta> = [],
+}
+
+/// Joins two service metadata values (several services mounted in one app): tags and ops are
+/// concatenated, models and errors are deduplicated by name (the first entry wins). The result
+/// keeps the name and description of `a`, falling back to `b` when `a` has none.
+pub fn ServiceMeta.merge(move a: ServiceMeta, move b: ServiceMeta) -> ServiceMeta {
+    let tags: Vec<str> = a.tags.clone()
+    for t in b.tags {
+        if !tags.contains(t) { tags.push(t.clone()) }
+    }
+    let models: Vec<ModelEntry> = a.models.clone()
+    for m in b.models {
+        let seen: bool = for x in models { if x.name == m.name { break true } } else { false }
+        if !seen { models.push(m.clone()) }
+    }
+    let errors: Vec<ErrorEntry> = a.errors.clone()
+    for e in b.errors {
+        let seen: bool = for x in errors { if x.name == e.name { break true } } else { false }
+        if !seen { errors.push(e.clone()) }
+    }
+    let ops: Vec<OpMeta> = a.ops.clone()
+    for o in b.ops { ops.push(o.clone()) }
+    let name: str = if a.name.len() > 0u64 { a.name.clone() } else { b.name.clone() }
+    let description: str = if a.description.len() > 0u64 { a.description.clone() } else { b.description.clone() }
+    ServiceMeta { name, tags, description, models, errors, ops }
+}

@@ -1,0 +1,257 @@
+namespace hemotype.mcp
+
+priv fn run(body: str) -> Step {
+    handle(sample(), McpConfig.new(), std.bytes.of_str(body).view_of(), "")
+}
+
+priv fn run_with(cfg: McpConfig, body: str, fwd: str) -> Step {
+    handle(sample(), cfg, std.bytes.of_str(body).view_of(), fwd)
+}
+
+priv fn reply_of(s: Step) -> str {
+    match s {
+        .Reply(j) => j.clone(),
+        .Accepted => "<accepted>",
+        .Call(_) => "<call>",
+    }
+}
+
+priv fn plan_of(s: Step) -> CallPlan {
+    match s {
+        .Call(p) => p.clone(),
+        _ => CallPlan { id_json: "", tool: "", method: "", target: "", headers: "", body: "", modern: false },
+    }
+}
+
+priv fn call_body(name: str, args: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"$name\",\"arguments\":$args}}"
+}
+
+test "initialize answers the client's version when supported" {
+    let j = reply_of(run("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{},\"clientInfo\":{\"name\":\"c\",\"version\":\"1\"}}}"))
+    assert parses(j)
+    assert j == "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"protocolVersion\":\"2025-06-18\",\"capabilities\":{\"tools\":{\"listChanged\":false}},\"serverInfo\":{\"name\":\"Notes API\",\"version\":\"1.2.0\"}}}"
+}
+
+test "initialize falls back to the newest initialize version for unknown ones" {
+    let j = reply_of(run("{\"jsonrpc\":\"2.0\",\"id\":\"a\",\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"1999-01-01\"}}"))
+    assert j.contains("\"id\":\"a\"")
+    assert j.contains("\"protocolVersion\":\"2025-11-25\"")
+    let none = reply_of(run("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"initialize\"}"))
+    assert none.contains("\"protocolVersion\":\"2025-11-25\"")
+}
+
+test "initialize reports config name, version and instructions" {
+    let cfg = McpConfig.new().with_name("Notes MCP").with_version("9.9").with_instructions("Use search first.")
+    let j = reply_of(run_with(cfg, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":\"2025-03-26\"}}", ""))
+    assert parses(j)
+    assert j.contains("\"protocolVersion\":\"2025-03-26\"")
+    assert j.contains("\"serverInfo\":{\"name\":\"Notes MCP\",\"version\":\"9.9\"}")
+    assert j.contains("\"instructions\":\"Use search first.\"")
+}
+
+test "notifications and responses are accepted without a body" {
+    assert run("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}") == .Accepted
+    assert run("{\"jsonrpc\":\"2.0\",\"method\":\"notifications/cancelled\",\"params\":{}}") == .Accepted
+    assert run("{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{}}") == .Accepted
+}
+
+test "ping answers an empty object" {
+    assert reply_of(run("{\"jsonrpc\":\"2.0\",\"id\":5,\"method\":\"ping\"}")) == "{\"jsonrpc\":\"2.0\",\"id\":5,\"result\":{}}"
+}
+
+test "tools/list lists every tool and ignores the cursor" {
+    let j = reply_of(run("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\",\"params\":{\"cursor\":\"x\"}}"))
+    assert parses(j)
+    assert j.starts_with("{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{\"tools\":[{\"name\":\"search\"")
+    assert j.contains("\"name\":\"getNote\"")
+    assert j.contains("\"name\":\"deleteNote\"")
+    assert j.contains("Errors: 404 Not Found, 409 Conflict")
+    assert j.contains("\"$$defs\":{\"NewNote\"")
+    assert !j.contains("internalStats")
+    assert !j.contains("resultType")
+}
+
+test "tools/list without the search tool" {
+    let j = reply_of(run_with(McpConfig.new().with_search_tool(false), "{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/list\"}", ""))
+    assert parses(j)
+    assert !j.contains("\"name\":\"search\"")
+    assert j.contains("\"name\":\"listNotes\"")
+}
+
+test "tools/call builds a plan with an encoded path and a header" {
+    let p = plan_of(run(call_body("getNote", "{\"id\":42,\"X-Trace\":\"abc\"}")))
+    assert p.id_json == "7"
+    assert p.tool == "getNote"
+    assert p.method == "GET"
+    assert p.target == "/notes/42"
+    assert p.headers == "X-Trace: abc\r\n"
+    assert p.body == ""
+    let s = plan_of(run(call_body("getNote", "{\"id\":\"a b/c?\"}")))
+    assert s.target == "/notes/a%20b%2Fc%3F"
+}
+
+test "tools/call repeats array query keys and encodes values" {
+    let p = plan_of(run(call_body("listNotes", "{\"tag\":[\"a b\",\"c&d\"],\"limit\":5}")))
+    assert p.method == "GET"
+    assert p.target == "/notes?tag=a%20b&tag=c%26d&limit=5"
+    let none = plan_of(run(call_body("listNotes", "{}")))
+    assert none.target == "/notes"
+    let bare = plan_of(run("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"listNotes\"}}"))
+    assert bare.target == "/notes"
+}
+
+test "tools/call serializes the body and sets the content type" {
+    let p = plan_of(run(call_body("createNote", "{\"body\":{\"title\":\"milk\",\"n\":[1,2]}}")))
+    assert p.method == "POST"
+    assert p.target == "/notes"
+    assert p.body == "{\"title\":\"milk\",\"n\":[1,2]}"
+    assert p.headers == "Content-Type: application/json\r\n"
+    let put = plan_of(run(call_body("replaceNote", "{\"id\":3,\"body\":{\"title\":\"x\"}}")))
+    assert put.method == "PUT"
+    assert put.target == "/notes/3"
+    let del = plan_of(run(call_body("deleteNote", "{\"id\":3}")))
+    assert del.method == "DELETE"
+    assert del.body == ""
+}
+
+test "tools/call forwards Authorization and Cookie lines" {
+    let p = plan_of(run_with(McpConfig.new(), call_body("createNote", "{\"body\":{\"title\":\"t\"}}"), "Authorization: Bearer abc\r\nCookie: sid=1"))
+    assert p.headers == "Content-Type: application/json\r\nAuthorization: Bearer abc\r\nCookie: sid=1\r\n"
+    let g = plan_of(run_with(McpConfig.new(), call_body("getNote", "{\"id\":1}"), "Authorization: Bearer abc\r\n"))
+    assert g.headers == "Authorization: Bearer abc\r\n"
+}
+
+test "tools/call refuses line breaks in header values" {
+    let j = reply_of(run(call_body("getNote", "{\"id\":1,\"X-Trace\":\"a\\r\\nX-Evil: 1\"}")))
+    assert j.contains("\"isError\":true")
+    assert j.contains("control")
+}
+
+test "tools/call with missing required arguments is a tool error" {
+    let j = reply_of(run(call_body("getNote", "{}")))
+    assert parses(j)
+    assert j.contains("\"isError\":true")
+    assert j.contains("Missing required argument(s): id")
+    let b = reply_of(run(call_body("createNote", "{}")))
+    assert b.contains("Missing required argument(s): body")
+}
+
+test "unknown tool, missing name, unknown method" {
+    assert reply_of(run(call_body("nope", "{}"))) == "{\"jsonrpc\":\"2.0\",\"id\":7,\"error\":{\"code\":-32602,\"message\":\"Unknown tool: nope\"}}"
+    let miss = reply_of(run("{\"jsonrpc\":\"2.0\",\"id\":8,\"method\":\"tools/call\",\"params\":{}}"))
+    assert miss == "{\"jsonrpc\":\"2.0\",\"id\":8,\"error\":{\"code\":-32602,\"message\":\"Missing tool name\"}}"
+    let m = reply_of(run("{\"jsonrpc\":\"2.0\",\"id\":\"z\",\"method\":\"resources/list\"}"))
+    assert m == "{\"jsonrpc\":\"2.0\",\"id\":\"z\",\"error\":{\"code\":-32601,\"message\":\"Method not found: resources/list\"}}"
+}
+
+test "a hidden or excluded operation is an unknown tool" {
+    assert reply_of(run(call_body("internalStats", "{}"))).contains("Unknown tool")
+    let cfg = McpConfig.new().with_exclude(["getNote"])
+    assert reply_of(run_with(cfg, call_body("getNote", "{\"id\":1}"), "")).contains("-32602")
+}
+
+test "malformed JSON, batches and invalid requests carry the right codes" {
+    assert reply_of(run("{not json")) == "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"Parse error\"}}"
+    assert reply_of(run("")).contains("-32700")
+    let batch = reply_of(run("[{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}]"))
+    assert parses(batch)
+    assert batch.contains("\"id\":null") && batch.contains("-32600")
+    assert reply_of(run("42")).contains("-32600")
+    let nometh = reply_of(run("{\"jsonrpc\":\"2.0\",\"id\":4}"))
+    assert nometh.contains("\"id\":4") && nometh.contains("-32600")
+    let badid = reply_of(run("{\"jsonrpc\":\"2.0\",\"id\":{},\"method\":\"ping\"}"))
+    assert badid.contains("\"id\":null") && badid.contains("-32600")
+    let ver = reply_of(run("{\"jsonrpc\":\"1.0\",\"id\":9,\"method\":\"ping\"}"))
+    assert ver.contains("\"id\":9") && ver.contains("-32600")
+    let notstr = reply_of(run("{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":5}"))
+    assert notstr.contains("-32600")
+}
+
+test "protocol 2026-07-28 requests get resultType and cache hints" {
+    let meta = "\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\"}"
+    let l = reply_of(run("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{$meta}}"))
+    assert parses(l)
+    assert l.starts_with("{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"resultType\":\"complete\",\"tools\":[")
+    assert l.ends_with("],\"ttlMs\":0,\"cacheScope\":\"public\"}}")
+    let d = reply_of(run("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"server/discover\",\"params\":{$meta}}"))
+    assert parses(d)
+    assert d.contains("\"supportedVersions\":[\"2026-07-28\",\"2025-11-25\",\"2025-06-18\",\"2025-03-26\"]")
+    assert d.contains("\"io.modelcontextprotocol/serverInfo\":{\"name\":\"Notes API\",\"version\":\"1.2.0\"}")
+    let p = plan_of(run("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"getNote\",\"arguments\":{\"id\":1},$meta}}"))
+    assert p.modern
+    let priv_cfg = McpConfig.new().with_require_auth(true)
+    let pl = reply_of(run_with(priv_cfg, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{$meta}}", ""))
+    assert pl.contains("\"cacheScope\":\"private\"")
+}
+
+test "an unsupported protocol version in _meta is rejected with the supported list" {
+    let j = reply_of(run("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/list\",\"params\":{\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2030-01-01\"}}}"))
+    assert parses(j)
+    assert j.contains("\"code\":-32022")
+    assert j.contains("\"data\":{\"supported\":[\"2026-07-28\"")
+    assert j.contains("\"requested\":\"2030-01-01\"")
+}
+
+test "finish: object body becomes structuredContent" {
+    let plan = plan_of(run(call_body("getNote", "{\"id\":1}")))
+    let j = finish(plan, 200u16, "application/json", "{\"id\":1,\"title\":\"a\"}")
+    assert parses(j)
+    assert j == "{\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"{\\\"id\\\":1,\\\"title\\\":\\\"a\\\"}\"}],\"structuredContent\":{\"id\":1,\"title\":\"a\"},\"isError\":false}}"
+}
+
+test "finish: array body has no structuredContent" {
+    let plan = plan_of(run(call_body("listNotes", "{}")))
+    let j = finish(plan, 200u16, "application/json", "[{\"id\":1}]")
+    assert parses(j)
+    assert !j.contains("structuredContent")
+    assert j.contains("\"isError\":false")
+}
+
+test "finish: a 422 problem is an error the model can read" {
+    let plan = plan_of(run(call_body("createNote", "{\"body\":{}}")))
+    let problem = "{\"type\":\"urn:hemotype:validation\",\"title\":\"Unprocessable Entity\",\"status\":422,\"errors\":[{\"loc\":[\"body\",\"title\"],\"field\":\"title\",\"rule\":\"required\",\"message\":\"missing\"}]}"
+    let j = finish(plan, 422u16, "application/problem+json", problem)
+    assert parses(j)
+    assert j.contains("\"isError\":true")
+    assert j.contains("\\\"rule\\\":\\\"required\\\"")
+    assert !j.contains("structuredContent")
+}
+
+test "finish: empty bodies and non-JSON bodies" {
+    let plan = plan_of(run(call_body("deleteNote", "{\"id\":1}")))
+    let ok = finish(plan, 204u16, "", "")
+    assert parses(ok)
+    assert ok.contains("Done (HTTP 204)") && ok.contains("\"isError\":false")
+    let gone = finish(plan, 404u16, "", "")
+    assert gone.contains("\"text\":\"HTTP 404\"") && gone.contains("\"isError\":true")
+    let html = finish(plan, 200u16, "text/html", "<p>hi</p>")
+    assert parses(html)
+    assert !html.contains("structuredContent")
+    let bad = finish(plan, 200u16, "application/json", "{oops")
+    assert parses(bad)
+    assert !bad.contains("structuredContent")
+}
+
+test "finish: protocol 2026-07-28 adds resultType" {
+    let meta = "\"_meta\":{\"io.modelcontextprotocol/protocolVersion\":\"2026-07-28\"}"
+    let plan = plan_of(run("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"tools/call\",\"params\":{\"name\":\"getNote\",\"arguments\":{\"id\":1},$meta}}"))
+    let j = finish(plan, 200u16, "application/json", "{}")
+    assert j.starts_with("{\"jsonrpc\":\"2.0\",\"id\":3,\"result\":{\"resultType\":\"complete\",")
+}
+
+test "tools/call percent-encodes UTF-8 and honors explode false" {
+    let u = plan_of(run(call_body("getNote", "{\"id\":\"caf\u{e9}\"}")))
+    assert u.target == "/notes/caf%C3%A9"
+    let doc = sample()
+    doc.operations[0].parameters[0].explode = .Some(false)
+    let s = handle(doc, McpConfig.new(), std.bytes.of_str(call_body("listNotes", "{\"tag\":[\"a b\",\"c\"]}")).view_of(), "")
+    assert plan_of(s).target == "/notes?tag=a%20b,c"
+}
+
+test "tools/call never lets a header parameter override credentials" {
+    let doc = sample()
+    doc.operations[1].parameters.push(hemotype.schema.Parameter.new("Authorization", .Header, hemotype.schema.Schema.string()))
+    let s = handle(doc, McpConfig.new(), std.bytes.of_str(call_body("getNote", "{\"id\":1,\"Authorization\":\"Bearer evil\"}")).view_of(), "Authorization: Bearer real\r\n")
+    assert plan_of(s).headers == "Authorization: Bearer real\r\n"
+}

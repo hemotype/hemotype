@@ -1,0 +1,67 @@
+namespace hemotype
+
+/// Settings for [[HttpsRedirect]].
+///
+/// With `https_host` set, redirects always go to that host. Otherwise the request `Host` is used
+/// after a character check (`host[:port]` only); put `TrustedHost` in front of this layer.
+pub struct HttpsConfig {
+    pub trust_forwarded: bool = false,
+    pub https_host: str = "",
+}
+
+/// Default: only `X-Forwarded-Proto` is trusted.
+pub fn HttpsConfig.default() -> HttpsConfig { HttpsConfig {} }
+
+/// Also trust the standard `Forwarded: proto=http` header.
+pub fn HttpsConfig.with_forwarded(move c: HttpsConfig, on: bool) -> HttpsConfig {
+    c.trust_forwarded = on
+    c
+}
+
+/// Redirect to this host (optionally `host:port`) instead of the request `Host` header.
+pub fn HttpsConfig.with_https_host(move c: HttpsConfig, host: str) -> HttpsConfig {
+    c.https_host = host.clone()
+    c
+}
+
+priv fn https_host_ok(host: str) -> bool {
+    if host.len() == 0 { return false }
+    for b in std.bytes.of_str(host).view_of() {
+        let ok = (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57)
+            || b == 46 || b == 45 || b == 58 || b == 91 || b == 93
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn https_is_plain(cfg: HttpsConfig, req: http.Request) -> bool {
+    if std.text.lower(mw_req_header(req, "X-Forwarded-Proto")) == "http" { return true }
+    if !cfg.trust_forwarded { return false }
+    for entry in mw_tokens(std.text.lower(std.text.replace(mw_req_header(req, "Forwarded"), ";", ","))) {
+        if std.text.replace(entry, " ", "") == "proto=http" { return true }
+    }
+    false
+}
+
+/// Redirects plain-HTTP requests (as reported by the proxy in front) to `https://` with 308.
+layer HttpsRedirect(move cfg: HttpsConfig): http.App needs { http.App } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        http.App.routes(mut b)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if !https_is_plain(cfg, req) { return http.App.handle(mut req) }
+        let host = if cfg.https_host.len() > 0 { cfg.https_host.clone() } else { mw_req_header(req, "Host") }
+        if host.len() == 0 { return mw_problem(400, "missing Host header") }
+        if !https_host_ok(host) { return mw_problem(400, "invalid Host header") }
+        let url = "https://"
+        url.push(host)
+        url.push(std.bytes.to_str(req.path()) ?? "/")
+        let query = std.bytes.to_str(req.query()) ?? ""
+        if query.len() > 0 {
+            url.push("?")
+            url.push(query)
+        }
+        http.Response.empty(308).with_added_header("Location", url)
+    }
+}

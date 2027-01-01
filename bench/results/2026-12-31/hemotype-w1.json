@@ -1,0 +1,61 @@
+{
+  "schema": 1,
+  "server": "Hemotype",
+  "config": "--workers 1 (1 reactor)",
+  "workers": 1,
+  "date": "2026-12-31",
+  "machine": {
+    "cpu": "Apple M4 Pro",
+    "cores": 14,
+    "memory_gb": 48,
+    "os": "Darwin 27.2.0 arm64",
+    "load_1m": 5.6
+  },
+  "versions": {
+    "blood": "0.0.28",
+    "oha": "1.17.0",
+    "python": "",
+    "fastapi": "",
+    "uvicorn": ""
+  },
+  "rounds": 3,
+  "duration_s": 10,
+  "connections": 64,
+  "peak_rss_kb": 4896,
+  "startup_ms": 31.7,
+  "artifact_bytes": 3850050,
+  "results": [
+    {
+      "endpoint": "GET /health",
+      "mode": "keep-alive",
+      "rps": 82970.6671574283,
+      "p50_ms": 0.718,
+      "p99_ms": 1.529,
+      "ok": true
+    },
+    {
+      "endpoint": "GET /health",
+      "mode": "new-connection",
+      "rps": 16984.555539674406,
+      "p50_ms": 3.463,
+      "p99_ms": 4.273,
+      "ok": true
+    },
+    {
+      "endpoint": "POST /hello",
+      "mode": "keep-alive",
+      "rps": 71344.23581854314,
+      "p50_ms": 0.841,
+      "p99_ms": 1.764,
+      "ok": true
+    },
+    {
+      "endpoint": "POST /hello",
+      "mode": "new-connection",
+      "rps": 16807.64067367569,
+      "p50_ms": 3.485,
+      "p99_ms": 4.357,
+      "ok": true
+    }
+  ]
+}

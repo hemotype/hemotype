@@ -1,0 +1,419 @@
+namespace hemotype
+
+/// Typed failure a WebSocket handler raises to close the connection with `code` and `reason`
+/// (`1008` for a policy violation such as a bad token, `1007` for an invalid payload).
+@derive(std.Eq, std.Show)
+pub struct WsClose {
+    pub code: u16,
+    pub reason: str = "",
+}
+
+/// One message read by [[WebSocket.receive]]. `Close` also reports a connection that ended
+/// without a close frame (code `1006`), a malformed frame (`1002`), or an oversized one (`1009`).
+@derive(std.Eq, std.Show)
+pub enum WsMessage {
+    Text(str),
+    Bytes(Vec<u8>),
+    Close { code: u16, reason: str },
+}
+
+/// An open WebSocket as seen by a handler: `send_*`, `receive*`, `close`. Ping frames are answered
+/// with pong and pong frames are skipped inside `receive`; fragmented messages are joined; one
+/// message is capped at `max_message` bytes. The transport is part of the value: a blocking socket
+/// ([[WebSocket.socket]], used by [[WsServer]]) or a scripted in-memory pipe ([[WebSocket.memory]],
+/// for tests). It is linear: end it with [[WebSocket.finish]].
+pub linear struct WebSocket {
+    priv rx: std.bytes.Bytes,
+    priv frag: std.bytes.Bytes,
+    priv frag_op: u8,
+    priv closed: bool,
+    priv max_message: u64,
+    pub subprotocol: str,
+    priv fd: Option<std.os.Fd>,
+    priv inbox: Vec<u8>,
+    priv in_at: u64,
+    priv chunk: u64,
+    priv outbox: std.bytes.Bytes,
+    priv idle_ms: u64,
+    priv last_rx_ms: u64,
+    priv last_ping_ms: u64,
+    priv wait_until_ms: u64,
+}
+
+/// Default cap for one message: 1 MiB.
+pub const WS_DEFAULT_MAX_MESSAGE: u64 = 1_048_576
+
+/// In-memory WebSocket for tests: `inbox` holds the raw bytes the client "sends" (masked frames),
+/// read in order and then end of stream; `chunk` limits the bytes one read returns (0 = no limit).
+/// Everything the server writes is returned by [[WebSocket.finish]].
+pub fn WebSocket.memory(max_message: u64, subprotocol: str, inbox: [u8], chunk: u64) -> WebSocket {
+    WebSocket {
+        rx: std.bytes.Bytes.new(),
+        frag: std.bytes.Bytes.new(),
+        frag_op: 0u8,
+        closed: false,
+        max_message,
+        subprotocol: subprotocol.clone(),
+        fd: Option.None,
+        inbox: inbox.to_vec(),
+        in_at: 0u64,
+        chunk,
+        outbox: std.bytes.Bytes.new(),
+        idle_ms: 0u64,
+        last_rx_ms: 0u64,
+        last_ping_ms: 0u64,
+        wait_until_ms: 0u64,
+    }
+}
+
+/// WebSocket over an upgraded blocking socket; `buffered` are bytes already read after the
+/// handshake. [[WebSocket.finish]] closes the socket.
+pub fn WebSocket.socket(max_message: u64, subprotocol: str, move fd: std.os.Fd, buffered: [u8]) -> WebSocket {
+    let rx = std.bytes.Bytes.new()
+    rx.push_bytes(buffered)
+    WebSocket {
+        rx,
+        frag: std.bytes.Bytes.new(),
+        frag_op: 0u8,
+        closed: false,
+        max_message,
+        subprotocol: subprotocol.clone(),
+        fd: Option.Some(move fd),
+        inbox: [],
+        in_at: 0u64,
+        chunk: 0u64,
+        outbox: std.bytes.Bytes.new(),
+        idle_ms: 0u64,
+        last_rx_ms: 0u64,
+        last_ping_ms: 0u64,
+        wait_until_ms: 0u64,
+    }
+}
+
+/// Closes a socket-backed WebSocket with `1001` when no frame arrives for `idle_ms` milliseconds
+/// (0 = never). A ping goes out after half the time, so a live client keeps the session open by
+/// answering it. In-memory WebSockets have no clock and ignore this.
+pub fn WebSocket.with_idle_ms(move ws: WebSocket, idle_ms: u64) -> WebSocket {
+    ws.idle_ms = idle_ms
+    ws
+}
+
+/// Ends the connection: closes a socket, and returns every byte written so far for an in-memory
+/// WebSocket (empty for a socket).
+pub fn WebSocket.finish(move ws: WebSocket) -> Vec<u8> needs { std.sys.Net } {
+    let WebSocket { fd, outbox, .. } = move ws
+    match move fd {
+        .Some(f) => {
+            std.sys.Net.close_quiet(move f)
+            []
+        },
+        .None => outbox.view_of().to_vec(),
+    }
+}
+
+/// Internal marker: `receive` answers a `Close` with this code when the wait of `receive_within` ends (never sent or received on the wire).
+priv const WS_WAIT_CODE: u16 = 0
+
+priv const WS_WOULD_BLOCK: u64 = 18446744073709551615
+
+priv fn ws_now_ms() -> u64 needs { std.sys.Clock } {
+    std.sys.Clock.now() / 1_000_000
+}
+
+priv fn ws_nap(ms: u64) needs { std.sys.Clock } {
+    std.sys.Clock.sleep(std.time.Duration { ns: (ms * 1_000_000).to_i64() })
+}
+
+/// One non-blocking read on a socket: bytes read (0 = peer closed or failed) or `WS_WOULD_BLOCK`.
+priv fn ws_try_recv(mut ws: WebSocket) -> u64 needs { std.sys.Net } {
+    if ws.fd is .Some(f) {
+        let n: u64 = try { std.sys.Net.recv_upto(f, mut ws.rx, 4096)? } catch {
+            std.sys.IoError { kind, .. } => if kind == std.sys.IoKind.WouldBlock { WS_WOULD_BLOCK } else { 0u64 },
+        }
+        return n
+    }
+    0u64
+}
+
+/// Idle housekeeping while a socket has nothing to read; `true` when the idle limit was reached.
+priv fn ws_idle_tick(mut ws: WebSocket) -> bool needs { std.sys.Net, std.sys.Clock } {
+    if ws.idle_ms == 0 { return false }
+    let now = ws_now_ms()
+    if ws.last_rx_ms == 0 { ws.last_rx_ms = now }
+    if now - ws.last_rx_ms >= ws.idle_ms {
+        ws.close(1001, "idle timeout")
+        return true
+    }
+    let half = std.num.max(ws.idle_ms / 2, 1u64)
+    if now - ws.last_rx_ms >= half && now - ws.last_ping_ms >= half {
+        ws.ping("")
+        ws.last_ping_ms = now
+    }
+    false
+}
+
+/// `0` the connection ended, `1` more bytes arrived, `2` the idle limit closed it (`1001` was sent), `3` the wait of [[WebSocket.receive_within]] ran out.
+priv fn ws_read(mut ws: WebSocket) -> u8 needs { std.sys.Net, std.sys.Clock } {
+    if ws.fd is .Some(_) {
+        if ws.last_rx_ms == 0 { ws.last_rx_ms = ws_now_ms() }
+        while true {
+            let n = ws_try_recv(mut ws)
+            if n == WS_WOULD_BLOCK {
+                if ws_idle_tick(mut ws) { return 2u8 }
+                if ws.wait_until_ms > 0 && ws_now_ms() >= ws.wait_until_ms { return 3u8 }
+                ws_nap(5u64)
+            } else {
+                return if n > 0 { 1u8 } else { 0u8 }
+            }
+        }
+    }
+    let left = ws.inbox.len() - ws.in_at
+    if left == 0 { return 0u8 }
+    let n = std.num.min(left, 4096u64)
+    let n2 = if ws.chunk > 0 { std.num.min(n, ws.chunk) } else { n }
+    ws.rx.push_bytes(ws.inbox.view_of()[ws.in_at..ws.in_at + n2])
+    ws.in_at += n2
+    1u8
+}
+
+priv fn ws_write(mut ws: WebSocket, data: [u8]) needs { std.sys.Net, std.sys.Clock } {
+    if ws.fd is .Some(f) {
+        let tx = std.bytes.Bytes.new()
+        tx.push_bytes(data)
+        let at = 0u64
+        let waits = 0u64
+        while at < tx.len() && !ws.closed {
+            let n: u64 = try { std.sys.Net.send_from(f, tx, at)? } catch {
+                std.sys.IoError { kind, .. } => if kind == std.sys.IoKind.WouldBlock { WS_WOULD_BLOCK } else { 0u64 },
+            }
+            if n == WS_WOULD_BLOCK {
+                waits += 1
+                if waits > 5000 { ws.closed = true } else { ws_nap(2u64) }
+            } else if n == 0 {
+                ws.closed = true
+            } else {
+                at += n
+            }
+        }
+    } else {
+        ws.outbox.push_bytes(data)
+    }
+}
+
+/// After a close frame went out: reads and drops what the peer still sends until its close frame
+/// arrives, it closes the connection or `ms` milliseconds pass, so the peer sees the close handshake finish.
+priv fn ws_drain(mut ws: WebSocket, ms: u64) needs { std.sys.Net, std.sys.Clock } {
+    if ws.fd is .None { return }
+    let start = ws_now_ms()
+    while ws_now_ms() - start < ms {
+        let n = ws_try_recv(mut ws)
+        if n == WS_WOULD_BLOCK {
+            ws_nap(5u64)
+        } else if n == 0 {
+            return
+        } else {
+            match http.ws_decode_frame(ws.rx.view_of(), 1024u64) {
+                http.WsDecoded.Frame { frame, consumed } => {
+                    if frame.opcode == http.WS_OPCODE_CLOSE { return }
+                    ws.rx.consume(consumed)
+                },
+                http.WsDecoded.Incomplete => (),
+                _ => return,
+            }
+        }
+    }
+}
+
+/// `true` once a close frame was sent or received (or the stream ended).
+pub fn WebSocket.is_closed(ws: WebSocket) -> bool { ws.closed }
+
+priv fn ws_send_frame(mut ws: WebSocket, opcode: u8, payload: [u8]) needs { std.sys.Net, std.sys.Clock } {
+    if ws.closed { return }
+    let frame = http.ws_encode_frame(true, opcode, payload, .None)
+    ws_write(mut ws, frame.view_of())
+}
+
+/// Sends one text message.
+pub fn WebSocket.send_text(mut ws: WebSocket, text: str) needs { std.sys.Net, std.sys.Clock } {
+    ws_send_frame(mut ws, http.WS_OPCODE_TEXT, text)
+}
+
+/// Sends one binary message.
+pub fn WebSocket.send_bytes(mut ws: WebSocket, data: [u8]) needs { std.sys.Net, std.sys.Clock } {
+    ws_send_frame(mut ws, http.WS_OPCODE_BINARY, data)
+}
+
+/// Sends `value` as one JSON text message.
+pub fn WebSocket.send_json<T: std.Json>(mut ws: WebSocket, value: T) needs { std.sys.Net, std.sys.Clock } {
+    ws.send_text(std.json.encode(value))
+}
+
+/// Sends a ping with `data` (at most 125 bytes); the peer's pong is skipped by `receive`.
+pub fn WebSocket.ping(mut ws: WebSocket, data: [u8]) needs { std.sys.Net, std.sys.Clock } {
+    if data.len() <= 125 { ws_send_frame(mut ws, http.WS_OPCODE_PING, data) }
+}
+
+priv fn ws_close_payload(code: u16, reason: str) -> std.bytes.Bytes {
+    let p = std.bytes.Bytes.new()
+    p.push_u16_be(code)
+    if reason.len() <= 123 { p.push_str(reason) }
+    p
+}
+
+/// Sends a close frame with `code` and `reason` (dropped when longer than 123 bytes) and marks the
+/// connection closed. Codes `1005`, `1006` and `1015` are never sent on the wire: they become `1000`.
+pub fn WebSocket.close(mut ws: WebSocket, code: u16, reason: str) needs { std.sys.Net, std.sys.Clock } {
+    if ws.closed { return }
+    let safe = if code == 1005 || code == 1006 || code == 1015 || code < 1000 { 1000u16 } else { code }
+    let p = ws_close_payload(safe, reason)
+    ws_send_frame(mut ws, http.WS_OPCODE_CLOSE, p.view_of())
+    ws.closed = true
+}
+
+priv fn ws_close_code_ok(code: u16) -> bool {
+    (code >= 1000u16 && code <= 1003u16) || (code >= 1007u16 && code <= 1014u16) || (code >= 3000u16 && code <= 4999u16)
+}
+
+/// `1007` when the decoder refused a frame only because its text (a text message or a close reason)
+/// is not UTF-8, `1002` for every other malformed frame (reserved bits or opcodes, bad close codes...).
+priv fn ws_malformed_code(rx: [u8]) -> u16 {
+    if rx.len() < 6 { return 1002u16 }
+    let b0 = rx[0]
+    let b1 = rx[1]
+    let op = b0 & 15u8
+    if (b0 & 0x70u8) != 0u8 || (b1 & 0x80u8) == 0u8 || (b0 & 0x80u8) == 0u8 { return 1002u16 }
+    if op != 1u8 && op != 8u8 { return 1002u16 }
+    let len7 = (b1 & 0x7fu8).to_u64()
+    if len7 > 126 { return 1002u16 }
+    let at = if len7 == 126 { 4u64 } else { 2u64 }
+    if len7 == 126 && rx.len() < 4 { return 1002u16 }
+    let plen = if len7 == 126 { (rx[2].to_u64() << 8) | rx[3].to_u64() } else { len7 }
+    if len7 == 126 && (plen < 126 || op == 8u8) { return 1002u16 }
+    if rx.len() < at + 4 + plen { return 1002u16 }
+    let payload = std.bytes.Bytes.new()
+    for i in 0..plen {
+        payload.push_byte(rx[at + 4 + i] ^ rx[at + (i % 4)])
+    }
+    let view = payload.view_of()
+    if op == 8u8 {
+        if plen < 3 { return 1002u16 }
+        let code = (view[0].to_u16() << 8) | view[1].to_u16()
+        if !ws_close_code_ok(code) { return 1002u16 }
+        return if std.bytes.is_valid_utf8(view[2..plen]) { 1002u16 } else { 1007u16 }
+    }
+    if std.bytes.is_valid_utf8(view) { 1002u16 } else { 1007u16 }
+}
+
+priv fn ws_protocol_error(mut ws: WebSocket, code: u16, reason: str) -> WsMessage needs { std.sys.Net, std.sys.Clock } {
+    ws.close(code, reason)
+    WsMessage.Close { code, reason: reason.clone() }
+}
+
+priv fn ws_finish(mut ws: WebSocket, opcode: u8, payload: std.bytes.Bytes) -> WsMessage needs { std.sys.Net, std.sys.Clock } {
+    if opcode == http.WS_OPCODE_TEXT {
+        if !std.bytes.is_valid_utf8(payload.view_of()) {
+            return ws_protocol_error(mut ws, 1007, "invalid utf-8")
+        }
+        WsMessage.Text(std.bytes.to_str(payload.view_of()) ?? "")
+    } else {
+        WsMessage.Bytes(payload.view_of().to_vec())
+    }
+}
+
+/// Reads the next message. Never fails and never traps: a malformed frame closes with `1002`, an
+/// oversized message with `1009`, invalid UTF-8 text with `1007`, an unmasked client frame with
+/// `1002`; the matching `Close` is returned. After a `Close`, `receive` keeps returning `Close`.
+pub fn WebSocket.receive(mut ws: WebSocket) -> WsMessage needs { std.sys.Net, std.sys.Clock } {
+    if ws.closed { return WsMessage.Close { code: 1006, reason: "closed" } }
+    while true {
+        let dec = http.ws_decode_frame(ws.rx.view_of(), ws.max_message)
+        match move dec {
+            http.WsDecoded.Incomplete => {
+                let got = ws_read(mut ws)
+                if got == 0u8 {
+                    ws.closed = true
+                    return WsMessage.Close { code: 1006, reason: "connection lost" }
+                }
+                if got == 2u8 { return WsMessage.Close { code: 1001, reason: "idle timeout" } }
+                if got == 3u8 { return WsMessage.Close { code: WS_WAIT_CODE, reason: "" } }
+            },
+            http.WsDecoded.TooLarge { len: _, max: _ } => {
+                return ws_protocol_error(mut ws, 1009, "message too big")
+            },
+            http.WsDecoded.Malformed => {
+                let code = ws_malformed_code(ws.rx.view_of())
+                return ws_protocol_error(mut ws, code, if code == 1007u16 { "invalid utf-8" } else { "protocol error" })
+            },
+            http.WsDecoded.Frame { frame, consumed } => {
+                ws.rx.consume(consumed)
+                if ws.fd is .Some(_) { ws.last_rx_ms = ws_now_ms() }
+                if !frame.masked { return ws_protocol_error(mut ws, 1002, "unmasked frame") }
+                let op = frame.opcode
+                if op == http.WS_OPCODE_PING {
+                    ws_send_frame(mut ws, http.WS_OPCODE_PONG, frame.payload.view_of())
+                } else if op == http.WS_OPCODE_PONG {
+                    // unsolicited or answered pong: nothing to do
+                } else if op == http.WS_OPCODE_CLOSE {
+                    let p = frame.payload.view_of()
+                    let code = if p.len() >= 2 { (p[0].to_u16() << 8) | p[1].to_u16() } else { 1005u16 }
+                    let reason = if p.len() > 2 { std.bytes.to_str(p[2..p.len()]) ?? "" } else { "" }
+                    if !ws.closed {
+                        let echo = if p.len() >= 2 { code } else { 1000u16 }
+                        ws.close(echo, "")
+                    }
+                    ws.closed = true
+                    return WsMessage.Close { code, reason }
+                } else if op == http.WS_OPCODE_CONTINUATION {
+                    if ws.frag_op == 0u8 { return ws_protocol_error(mut ws, 1002, "unexpected continuation") }
+                    if ws.frag.len() + frame.payload.len() > ws.max_message {
+                        return ws_protocol_error(mut ws, 1009, "message too big")
+                    }
+                    ws.frag.push_bytes(frame.payload.view_of())
+                    if frame.fin {
+                        let first = ws.frag_op
+                        let whole = std.mem.replace<std.bytes.Bytes>(mut ws.frag, std.bytes.Bytes.new())
+                        ws.frag_op = 0u8
+                        return ws_finish(mut ws, first, whole)
+                    }
+                } else {
+                    if ws.frag_op != 0u8 { return ws_protocol_error(mut ws, 1002, "interleaved data frame") }
+                    if frame.fin {
+                        let whole = std.bytes.Bytes.new()
+                        whole.push_bytes(frame.payload.view_of())
+                        return ws_finish(mut ws, op, whole)
+                    }
+                    ws.frag_op = op
+                    ws.frag.clear()
+                    ws.frag.push_bytes(frame.payload.view_of())
+                }
+            },
+        }
+    }
+    WsMessage.Close { code: 1006, reason: "" }
+}
+
+/// Like [[WebSocket.receive]] but gives up after `ms` milliseconds without a complete message and answers `None`
+/// (the connection stays open and partial frames are kept), so a session can look at other work, such as the
+/// queue of a [[WsHub]], between messages. A socket is polled every 5 ms; an in-memory WebSocket never waits (it
+/// ends when its script ends).
+pub fn WebSocket.receive_within(mut ws: WebSocket, ms: u64) -> Option<WsMessage> needs { std.sys.Net, std.sys.Clock } {
+    ws.wait_until_ms = ws_now_ms() + std.num.max(ms, 1u64)
+    let m = ws.receive()
+    ws.wait_until_ms = 0
+    match m {
+        WsMessage.Close { code, reason: _ } => if code == WS_WAIT_CODE { Option.None } else { Option.Some(m) },
+        _ => Option.Some(m),
+    }
+}
+
+/// Reads the next message and decodes it as JSON. Fails `WsClose { 1007 }` for invalid JSON and
+/// `WsClose` with the peer's own code when the peer closed, so a handler can just use `?`.
+pub fn WebSocket.receive_json<T: std.Json>(mut ws: WebSocket) -> T needs { std.sys.Net, std.sys.Clock } fails { WsClose } {
+    let msg = ws.receive()
+    let text: str = match move msg {
+        WsMessage.Text(t) => t,
+        WsMessage.Bytes(b) => std.bytes.to_str(b.view_of()) ?? fail WsClose { code: 1007, reason: "invalid utf-8" },
+        WsMessage.Close { code, reason } => fail WsClose { code, reason },
+    }
+    std.json.decode<T>(text) catch { std.json.Bad { .. } => fail WsClose { code: 1007, reason: "invalid json" } }
+}

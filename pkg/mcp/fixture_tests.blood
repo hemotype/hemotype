@@ -1,0 +1,97 @@
+namespace hemotype.mcp
+
+priv fn prop(name: str, s: hemotype.schema.Schema, required: bool) -> hemotype.schema.Prop {
+    hemotype.schema.Prop { name: name.clone(), schema: s.clone(), required: required }
+}
+
+priv fn json_response(status: str, text: str, s: hemotype.schema.Schema) -> hemotype.schema.ResponseDoc {
+    let r = hemotype.schema.ResponseDoc.new(status, text)
+    r.content.push(hemotype.schema.Media.new("application/json", s))
+    r
+}
+
+/// Notes API: Note (with nested Author), list/get/create/replace/delete operations.
+priv fn sample() -> hemotype.schema.OpenApi {
+    let doc = hemotype.schema.OpenApi.new(hemotype.schema.Info.new("Notes API", "1.2.0"))
+    let author = hemotype.schema.Schema.object()
+    author.properties.push(prop("name", hemotype.schema.Schema.string(), true))
+    doc.schemas.push(hemotype.schema.Named { name: "Author", schema: author })
+    let note = hemotype.schema.Schema.object()
+    note.properties.push(prop("id", hemotype.schema.Schema.integer(), true))
+    note.properties.push(prop("title", hemotype.schema.Schema.string(), true))
+    note.properties.push(prop("author", hemotype.schema.Schema.reference("Author"), false))
+    doc.schemas.push(hemotype.schema.Named { name: "Note", schema: note })
+    let draft = hemotype.schema.Schema.object()
+    draft.properties.push(prop("title", hemotype.schema.Schema.string(), true))
+    doc.schemas.push(hemotype.schema.Named { name: "NewNote", schema: draft })
+    let unused = hemotype.schema.Schema.object()
+    unused.properties.push(prop("zzz", hemotype.schema.Schema.string(), false))
+    doc.schemas.push(hemotype.schema.Named { name: "Unused", schema: unused })
+
+    let list = hemotype.schema.Operation.new("get", "/notes")
+    list.operation_id = "listNotes"
+    list.summary = "List notes"
+    list.tags.push("notes")
+    list.parameters.push(hemotype.schema.Parameter.new("tag", .Query, hemotype.schema.Schema.array(hemotype.schema.Schema.string())))
+    list.parameters.push(hemotype.schema.Parameter.new("limit", .Query, hemotype.schema.Schema.integer()))
+    list.responses.push(json_response("200", "Notes", hemotype.schema.Schema.array(hemotype.schema.Schema.reference("Note"))))
+    doc.operations.push(list)
+
+    let get = hemotype.schema.Operation.new("get", "/notes/{id}")
+    get.operation_id = "getNote"
+    get.summary = "Read one note"
+    get.description = "Returns a single note by its numeric id."
+    get.tags.push("notes")
+    get.parameters.push(hemotype.schema.Parameter.new("id", .Path, hemotype.schema.Schema.integer()))
+    get.parameters.push(hemotype.schema.Parameter.new("X-Trace", .Header, hemotype.schema.Schema.string()))
+    get.parameters.push(hemotype.schema.Parameter.new("sid", .Cookie, hemotype.schema.Schema.string()))
+    get.responses.push(json_response("200", "The note", hemotype.schema.Schema.reference("Note")))
+    get.responses.push(hemotype.schema.ResponseDoc.new("404", "Missing"))
+    get.responses.push(hemotype.schema.ResponseDoc.new("409", "Conflict"))
+    doc.operations.push(get)
+
+    let create = hemotype.schema.Operation.new("post", "/notes")
+    create.operation_id = "createNote"
+    create.summary = "Create a note"
+    let rb = hemotype.schema.RequestBody.new()
+    rb.required = true
+    rb.content.push(hemotype.schema.Media.new("application/json", hemotype.schema.Schema.reference("NewNote")))
+    create.request_body.push(rb)
+    create.responses.push(json_response("201", "Created", hemotype.schema.Schema.reference("Note")))
+    create.responses.push(hemotype.schema.ResponseDoc.new("422", "Invalid"))
+    doc.operations.push(create)
+
+    let put = hemotype.schema.Operation.new("put", "/notes/{id}")
+    put.operation_id = "replaceNote"
+    put.summary = "Replace a note"
+    put.parameters.push(hemotype.schema.Parameter.new("id", .Path, hemotype.schema.Schema.integer()))
+    let prb = hemotype.schema.RequestBody.new()
+    prb.content.push(hemotype.schema.Media.new("application/json", hemotype.schema.Schema.reference("NewNote")))
+    put.request_body.push(prb)
+    put.responses.push(json_response("200", "Replaced", hemotype.schema.Schema.reference("Note")))
+    doc.operations.push(put)
+
+    let del = hemotype.schema.Operation.new("delete", "/notes/{id}")
+    del.operation_id = "deleteNote"
+    del.summary = "Delete a note"
+    del.parameters.push(hemotype.schema.Parameter.new("id", .Path, hemotype.schema.Schema.integer()))
+    del.responses.push(hemotype.schema.ResponseDoc.new("204", "Gone"))
+    doc.operations.push(del)
+
+    let hidden = hemotype.schema.Operation.new("get", "/internal")
+    hidden.operation_id = "internalStats"
+    hidden.extensions.push(("x-mcp-hidden", "true"))
+    doc.operations.push(hidden)
+    doc
+}
+
+priv fn parses(text: str) -> bool {
+    try { let _ = std.json.Doc.parse(text)?; true } catch { std.json.Bad { .. } => false }
+}
+
+priv fn find_tool(list: Vec<Tool>, name: str) -> Tool {
+    for t in list {
+        if t.name == name { return t.clone() }
+    }
+    list[0].clone()
+}

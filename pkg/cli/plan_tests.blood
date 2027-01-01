@@ -1,0 +1,80 @@
+namespace hemotype.cli
+
+test "discover_entry: the flag wins" {
+    let text = "Package {\n    name: \"x\"\n    entry: \"x.main\"\n}\n"
+    assert discover_entry(text, "other.main")? == "other.main"
+}
+
+test "discover_entry: reads the manifest field" {
+    let text = "Package {\n    name: \"demo\"\n    entry: \"demo.main\" // runs\n    caps: []\n}\n"
+    assert discover_entry(text, "")? == "demo.main"
+}
+
+test "discover_entry: ignores a commented entry and a longer key" {
+    let text = "Package {\n    // entry: \"no.main\"\n    entry_point: \"no.main\"\n    entry: \"yes.main\"\n}\n"
+    assert discover_entry(text, "")? == "yes.main"
+}
+
+test "discover_entry: missing names both options" {
+    let r = try discover_entry("Package { name: \"x\" }", "")
+    assert r is .Err(_)
+    let e = r.err() ?? CliError { message: "" }
+    assert e.message.contains("--entry")
+    assert e.message.contains("package.blood")
+}
+
+test "discover_entry: empty manifest text" {
+    assert (try discover_entry("", "")) is .Err(_)
+}
+
+test "build_command: dev build" {
+    let c = build_command("demo.main", false)
+    assert c == ["blood", "build", "demo.main", "-o", ".hemotype/app", "--dev"]
+}
+
+test "build_command: release build" {
+    let c = build_command("demo.main", true)
+    assert c == ["blood", "build", "demo.main", "-o", ".hemotype/app", "--release"]
+}
+
+test "app_args: dev serves on the port" {
+    let a = app_args(CliCommand.Dev { port: 9000u16, entry: "" })
+    assert a == ["serve", "--port", "9000"]
+}
+
+test "app_args: run passes host, port and workers" {
+    let a = app_args(CliCommand.Run { host: "0.0.0.0", port: 80u16, workers: 4u32, entry: "" })
+    assert a == ["serve", "--host", "0.0.0.0", "--port", "80", "--workers", "4"]
+}
+
+test "app_args: openapi, routes and ts" {
+    assert app_args(CliCommand.OpenApi { out: "", pretty: true, entry: "" }) == ["openapi", "--pretty"]
+    assert app_args(CliCommand.OpenApi { out: "f.json", pretty: false, entry: "" }) == ["openapi"]
+    assert app_args(CliCommand.Routes { entry: "" }) == ["routes"]
+    assert app_args(CliCommand.GenTs { out: "./client", entry: "" }) == ["ts", "./client"]
+}
+
+test "changed: identical snapshots" {
+    let a: Vec<(str, u64)> = [("a.blood", 1u64), ("b.blood", 2u64)]
+    let b: Vec<(str, u64)> = [("b.blood", 2u64), ("a.blood", 1u64)]
+    assert !changed(a, b)
+}
+
+test "changed: added, removed and modified" {
+    let base: Vec<(str, u64)> = [("a.blood", 1u64), ("b.blood", 2u64)]
+    let added: Vec<(str, u64)> = [("a.blood", 1u64), ("b.blood", 2u64), ("c.blood", 3u64)]
+    let removed: Vec<(str, u64)> = [("a.blood", 1u64)]
+    let modified: Vec<(str, u64)> = [("a.blood", 1u64), ("b.blood", 9u64)]
+    let renamed: Vec<(str, u64)> = [("a.blood", 1u64), ("z.blood", 2u64)]
+    assert changed(base, added)
+    assert changed(base, removed)
+    assert changed(base, modified)
+    assert changed(base, renamed)
+}
+
+test "watched: only blood sources" {
+    assert watched("src/app.blood")
+    assert watched("package.blood")
+    assert !watched("README.md")
+    assert !watched("a.blood.txt")
+}

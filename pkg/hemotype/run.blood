@@ -1,0 +1,375 @@
+namespace hemotype
+
+/// What the program was asked to do (see [[parse_args]]).
+@derive(Eq, Show)
+pub enum Command {
+    /// Serve HTTP on `host:port` with `workers` reactors; `blocking` > 0 gives each reactor a pool of that many
+    /// worker tasks for routes declared `body_plan: .Worker` (`--blocking-workers`).
+    Serve { host: str, port: u16, workers: u64, blocking: u64 = 0 },
+    /// Print the OpenAPI document (indented when `pretty`).
+    OpenApi { pretty: bool },
+    /// Print `METHOD path operation_id` lines.
+    Routes,
+    /// Write the generated TypeScript client into `dir`.
+    Ts { dir: str },
+    /// Print usage.
+    Help,
+    /// The arguments could not be understood.
+    Invalid { message: str },
+}
+
+/// Highest accepted `--workers` value.
+pub const MAX_WORKERS: u64 = 64
+
+/// Highest accepted `--blocking-workers` value.
+pub const MAX_BLOCKING_WORKERS: u64 = 64
+
+priv fn run_env(env: Vec<(str, str)>, key: str) -> Option<str> {
+    for kv in env {
+        if kv.0 == key && kv.1.len() > 0 { return .Some(kv.1.clone()) }
+    }
+    .None
+}
+
+priv fn run_u64(text: str) -> Option<u64> {
+    try {
+        .Some(std.text.parse_u64(text)?)
+    } catch {
+        std.Malformed { .. } | std.Overflow { .. } => .None,
+    }
+}
+
+priv fn run_parse_port(text: str) -> Option<u16> {
+    let n = run_u64(text) ?? return .None
+    if n == 0 || n > 65535 { return .None }
+    .Some(n.to_u16())
+}
+
+priv fn run_parse_blocking(text: str) -> Option<u64> {
+    let n = run_u64(text) ?? return .None
+    if n > MAX_BLOCKING_WORKERS { return .None }
+    .Some(n)
+}
+
+priv fn run_parse_workers(text: str) -> Option<u64> {
+    if text == "auto" { return .Some(0) }
+    let n = run_u64(text) ?? return .None
+    if n == 0 || n > MAX_WORKERS { return .None }
+    .Some(n)
+}
+
+/// The reactor count to start: `requested` (1..[[MAX_WORKERS]]), or for 0 (`auto`) the pool `width`, at least 1 and at most [[MAX_WORKERS]].
+pub fn resolve_workers(requested: u64, width: u64) -> u64 {
+    if requested > 0 { return requested }
+    if width == 0 { return 1 }
+    if width > MAX_WORKERS { MAX_WORKERS } else { width }
+}
+
+/// Parses the program arguments (without the program name). The first word picks the command
+/// (`serve` is the default); `serve` takes `--host H`, `--port N`, `--workers N|auto` (also `--flag=value`; `auto` is 0 in [[Command]]).
+/// Missing flags fall back to the `HEMOTYPE_HOST` (default `127.0.0.1`), `HEMOTYPE_PORT` and
+/// `HEMOTYPE_WORKERS` (default 1) entries of `env`, then to `default_port`. `HEMOTYPE_WORKERS` also accepts `auto`.
+pub fn parse_args_env(args: Vec<str>, env: Vec<(str, str)>, default_port: u16) -> Command {
+    let first: str = if args.len() > 0 { args[0].clone() } else { "serve" }
+    if first == "help" || first == "--help" || first == "-h" { return Command.Help {} }
+    if first == "routes" { return Command.Routes {} }
+    if first == "openapi" {
+        let pretty = false
+        for i in 1..args.len() {
+            if args[i] == "--pretty" { pretty = true } else {
+                return Command.Invalid { message: "unknown option '${args[i]}' for openapi" }
+            }
+        }
+        return Command.OpenApi { pretty }
+    }
+    if first == "ts" {
+        if args.len() != 2 { return Command.Invalid { message: "usage: ts DIR" } }
+        return Command.Ts { dir: args[1].clone() }
+    }
+    let start = 0u64
+    if first == "serve" { start = 1 }
+    if start == 0 && !std.text.starts_with(first, "--") {
+        return Command.Invalid { message: "unknown command '$first'" }
+    }
+    let host: str = run_env(env, "HEMOTYPE_HOST") ?? "127.0.0.1"
+    let port: u16 = default_port
+    if run_env(env, "HEMOTYPE_PORT") is .Some(p) {
+        port = run_parse_port(p) ?? return Command.Invalid { message: "HEMOTYPE_PORT is not a valid port" }
+    }
+    let workers: u64 = 1
+    if run_env(env, "HEMOTYPE_WORKERS") is .Some(w) {
+        workers = run_parse_workers(w) ?? return Command.Invalid { message: "HEMOTYPE_WORKERS must be 1..$MAX_WORKERS" }
+    }
+    let blocking: u64 = 0
+    if run_env(env, "HEMOTYPE_BLOCKING_WORKERS") is .Some(w) {
+        blocking = run_parse_blocking(w) ?? return Command.Invalid { message: "HEMOTYPE_BLOCKING_WORKERS must be 0..$MAX_BLOCKING_WORKERS" }
+    }
+    let i = start
+    while i < args.len() {
+        let a = args[i].clone()
+        let eq = std.text.find(a, "=") ?? a.len()
+        let flag: str = a[0..eq].clone()
+        let inline: Option<str> = if eq < a.len() { .Some(a[eq + 1..a.len()].clone()) } else { .None }
+        let value: str = ""
+        if inline is .Some(v) {
+            value = v
+        } else if i + 1 < args.len() {
+            value = args[i + 1].clone()
+            i += 1
+        } else {
+            return Command.Invalid { message: "option '$flag' needs a value" }
+        }
+        if flag == "--host" {
+            host = value
+        } else if flag == "--port" {
+            port = run_parse_port(value) ?? return Command.Invalid { message: "--port must be 1..65535" }
+        } else if flag == "--workers" {
+            workers = run_parse_workers(value) ?? return Command.Invalid { message: "--workers must be 1..$MAX_WORKERS" }
+        } else if flag == "--blocking-workers" {
+            blocking = run_parse_blocking(value) ?? return Command.Invalid { message: "--blocking-workers must be 0..$MAX_BLOCKING_WORKERS" }
+        } else {
+            return Command.Invalid { message: "unknown option '$flag'" }
+        }
+        i += 1
+    }
+    Command.Serve { host, port, workers, blocking }
+}
+
+/// [[parse_args_env]] with no environment and port 8000.
+pub fn parse_args(args: Vec<str>) -> Command {
+    parse_args_env(args, [], 8000)
+}
+
+/// The usage text.
+pub fn help_text() -> str {
+    "usage: <app> [command]\n\n  serve [--host H] [--port N] [--workers N] [--blocking-workers N]   serve HTTP (default command)\n  openapi [--pretty]                          print the OpenAPI document\n  routes                                      print METHOD path operation_id\n  ts DIR                                      write the TypeScript client into DIR\n  help                                        show this text\n\nenvironment: HEMOTYPE_HOST (127.0.0.1), HEMOTYPE_PORT, HEMOTYPE_WORKERS (1), HEMOTYPE_BLOCKING_WORKERS (0)\n"
+}
+
+/// The one-line JSON message printed when the server starts.
+pub fn startup_line(host: str, port: u16, workers: u64) -> str {
+    "{\"event\":\"startup\",\"host\":${std.json.encode(host)},\"port\":$port,\"workers\":$workers}"
+}
+
+/// IPv4 text to an address in host byte order (`ANY_ADDR` is 0); `localhost` is loopback.
+pub fn parse_host(host: str) -> Option<u32> {
+    if host == "localhost" { return .Some(http.LOOPBACK) }
+    let parts: Vec<str> = []
+    for p in std.text.split(host, ".") { parts.push(p.clone()) }
+    if parts.len() != 4 { return .None }
+    let acc: u64 = 0
+    for p in parts {
+        let n = run_u64(p) ?? return .None
+        if n > 255 { return .None }
+        acc = acc * 256 + n
+    }
+    .Some(acc.to_u32())
+}
+
+/// The OpenAPI document served by the wired app, fetched in memory (compact, or indented when `pretty`).
+pub fn openapi_text(pretty: bool) -> str needs { http.App } {
+    let r = http.call(.Get, "/openapi.json")
+    let raw: str = match r.body {
+        .Text(t) => t.clone(),
+        _ => "",
+    }
+    if r.status != 200 { return "error: /openapi.json answered ${r.status}: $raw" }
+    if pretty {
+        return match try std.json.format_pretty(raw) {
+            .Ok(p) => p,
+            .Err(_) => raw,
+        }
+    }
+    raw
+}
+
+/// `METHOD path operation_id` lines (one per operation, in document order) read from the served document.
+pub fn routes_text() -> str needs { http.App } {
+    let raw = openapi_text(false)
+    let out = ""
+    let v = match try std.json.Value.parse(raw) {
+        .Ok(x) => x,
+        .Err(_) => return raw,
+    }
+    let paths = match try v.get("paths") {
+        .Ok(x) => x,
+        .Err(_) => return out,
+    }
+    let std.json.Value.Object { keys, values } = paths else { return out }
+    for i in 0..keys.len() {
+        let std.json.Value.Object { keys: mk, values: mv } = values[i] else { continue }
+        for j in 0..mk.len() {
+            let id: str = match try mv[j].get("operationId") {
+                .Ok(x) => x.as_str() ?? "",
+                .Err(_) => "",
+            }
+            out.push("${std.text.upper(mk[j])} ${keys[i]} $id\n")
+        }
+    }
+    out
+}
+
+/// Files (relative path, content) of the TypeScript client for the document `spec` describes.
+pub fn ts_files(spec: Spec) -> Vec<(str, str)> fails { SpecError } {
+    let doc = build_openapi(spec)?
+    hemotype.schema.ts_client_files(doc)
+}
+
+priv fn run_out_raw(text: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(text)?
+}
+
+priv fn run_out(text: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    std.sys.Stdio.write_out(text)?
+    std.sys.Stdio.write_out("\n")?
+}
+
+priv fn run_mkdir(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        std.sys.Fs.create_dir(path)?
+        true
+    } catch {
+        std.sys.IoError { kind: .Exists, .. } => false,
+        _ => ?,
+    }
+}
+
+priv fn run_write_ts(spec: Spec, dir: str) -> u64 needs { std.sys.Fs } fails { std.sys.IoError, SpecError } {
+    let files = ts_files(spec)?
+    let _ = run_mkdir(dir)?
+    let _ = run_mkdir("$dir/ops")?
+    for f in files { std.sys.Fs.write_atomic("$dir/${f.0}", f.1)? }
+    files.len()
+}
+
+priv fn run_reactor_blocking(l: std.os.Fd, addr: u32, blocking: u64) needs { http.App, http.WorkerHandler, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio } {
+    try {
+        provide { http.SseHub.None, NoWs, LiveInline, http.Exchange.FromApp } {
+            serve_live_blocking_on(l, http.ServeOptions { addr }, BlockingOptions.workers(blocking))?
+        }
+    } catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("{\"event\":\"error\",\"detail\":\"reactor stopped: I/O error\"}"),
+        http.RouteConflict.Duplicate { .. } | http.RouteConflict.AmbiguousParam { .. } | http.RouteConflict.AmbiguousAffix { .. } | http.RouteConflict.DuplicateRouteId { .. } | http.RouteConflict.InvalidPattern { .. } | http.RouteConflict.BacktrackLimitExceeded { .. } => std.sys.Stdio.eprintln("{\"event\":\"error\",\"detail\":\"route conflict\"}"),
+    }
+}
+
+priv fn run_reactor(l: std.os.Fd, addr: u32) needs { http.App, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio } {
+    try {
+        let signals = std.sys.Signals.open([std.sys.Signal.Term, std.sys.Signal.Int])?
+        defer { std.sys.Signals.close(move signals) ?? () }
+        http.serve_on_signals(l, signals, http.ServeOptions { addr }, |_ms: u64| -> http.TickAction { http.TickAction.Continue })?
+    } catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("{\"event\":\"error\",\"detail\":\"reactor stopped: I/O error\"}"),
+        http.RouteConflict.Duplicate { .. } | http.RouteConflict.AmbiguousParam { .. } | http.RouteConflict.AmbiguousAffix { .. } | http.RouteConflict.DuplicateRouteId { .. } | http.RouteConflict.InvalidPattern { .. } | http.RouteConflict.BacktrackLimitExceeded { .. } => std.sys.Stdio.eprintln("{\"event\":\"error\",\"detail\":\"route conflict\"}"),
+    }
+}
+
+/// Starts `n` reactors that poll the same listener: `all` halves the count until one reactor is left, so the count is a runtime value.
+priv fn run_reactors(l: std.os.Fd, addr: u32, n: u64, blocking: u64) needs { http.App, http.WorkerHandler, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio } {
+    if n <= 1 {
+        if blocking > 0 { run_reactor_blocking(l, addr, blocking) } else { run_reactor(l, addr) }
+    } else {
+        let h = n / 2
+        let _ = all { run_reactors(l, addr, h, blocking), run_reactors(l, addr, n - h, blocking) }
+    }
+}
+
+priv fn run_listen(addr: u32, port: u16, n: u64, blocking: u64) needs { http.App, http.WorkerHandler, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio } {
+    try {
+        let l = http.listen_on(addr, port)?
+        defer std.sys.Net.close_quiet(move l)
+        run_reactors(l, addr, n, blocking)
+    } catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("{\"event\":\"error\",\"detail\":\"cannot listen\"}"),
+    }
+}
+
+priv fn run_serve(host: str, port: u16, workers: u64, blocking: u64) needs { http.App, http.WorkerHandler, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio } fails { std.sys.IoError } {
+    let addr = match parse_host(host) {
+        .Some(a) => a,
+        .None => {
+            std.sys.Stdio.eprintln("{\"event\":\"error\",\"detail\":\"invalid host\"}")
+            return
+        },
+    }
+    let n = resolve_workers(workers, std.tasks.Tasks.width())
+    run_out(startup_line(host, port, n))?
+    run_listen(addr, port, n, blocking)
+}
+
+priv fn run_dispatch(cmd: Command, spec: Option<Spec>) needs { http.App, http.WorkerHandler, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    match cmd {
+        .Serve { host, port, workers, blocking } => {
+            run_log_spec(spec)
+            run_serve(host, port, workers, blocking)?
+        },
+        .OpenApi { pretty } => run_out(openapi_text(pretty))?,
+        .Routes => run_out_raw(routes_text())?,
+        .Ts { dir } => run_ts(dir, spec),
+        .Help => run_out_raw(help_text())?,
+        .Invalid { message } => std.sys.Stdio.eprintln("error: $message\n${help_text()}"),
+    }
+}
+
+priv fn run_log_spec(spec: Option<Spec>) needs { std.sys.Stdio } {
+    if spec is .Some(s) {
+        if app_startup_error(s) is .Some(line) { std.sys.Stdio.eprintln(line) }
+    }
+}
+
+priv fn run_ts(dir: str, spec: Option<Spec>) needs { std.sys.Fs, std.sys.Stdio } {
+    if spec is .Some(s) {
+        try {
+            let n = run_write_ts(s, dir)?
+            run_out("wrote $n files into $dir")?
+        } catch {
+            std.sys.IoError { .. } => std.sys.Stdio.eprintln("error: cannot write into $dir"),
+            SpecError { detail } => std.sys.Stdio.eprintln("error: $detail"),
+        }
+    } else {
+        std.sys.Stdio.eprintln("error: the ts command needs hemotype.run_with(spec, port)")
+    }
+}
+
+priv fn run_plain(cmd: Command) -> Command needs { std.sys.Stdio } {
+    match cmd {
+        .Serve { host, port, workers, blocking } => {
+            if blocking > 0 {
+                std.sys.Stdio.eprintln("{\"event\":\"warn\",\"detail\":\"--blocking-workers needs hemotype.run_blocking (or run_live_blocking) with an http.WorkerHandler layer; serving without a pool\"}")
+            }
+            Command.Serve { host: host.clone(), port, workers, blocking: 0 }
+        },
+        _ => cmd,
+    }
+}
+
+/// The entry point of a Hemotype program: reads the command line (and `HEMOTYPE_*` variables) and serves,
+/// prints the OpenAPI document or the routes. Call it inside the root `provide`, after the app layers:
+/// `provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, Notes.Impl, Notes.Http.App, hemotype.App(move spec) } { hemotype.run(8000) }`
+/// (`main` must provide the task pool: Blood lets only entry points provide capability layers).
+/// `serve` drains on SIGTERM/SIGINT; `--workers N|auto` starts N reactors in this process, all polling one listener
+/// (each with its own signal watcher). Layers you add must be `Shareable` (state in `std.sync.Shared`/`Mutex`). The `ts` command needs [[run_with]].
+/// Routes declared `body_plan: .Worker` run inline here; use [[run_blocking]] to give them a worker pool. Fails only when
+/// standard output cannot be written.
+pub fn run(default_port: u16) needs { http.App, std.tasks.Tasks, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    provide { http.WorkerHandler.None } {
+        run_dispatch(run_plain(parse_args_env(std.os.args(), std.sys.Env.vars(), default_port)), .None)?
+    }
+}
+
+/// Like [[run]] and also enables the `ts DIR` command, which needs the spec (pass a `.clone()` of the one
+/// moved into [[App]]).
+pub fn run_with(spec: Spec, default_port: u16) needs { http.App, std.tasks.Tasks, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    provide { http.WorkerHandler.None } {
+        run_dispatch(run_plain(parse_args_env(std.os.args(), std.sys.Env.vars(), default_port)), .Some(spec.clone()))?
+    }
+}
+
+/// Like [[run]] with a worker pool for blocking handlers: `--blocking-workers N` (or `HEMOTYPE_BLOCKING_WORKERS`) gives
+/// EACH reactor a pool of N worker tasks (room for 2N admitted requests; the next one is answered `503` with
+/// `Retry-After: 1`) that answers routes declared `body_plan: .Worker` (`@http.get(path: "/x", body_plan: .Worker)`)
+/// through the provided `http.WorkerHandler`, so a handler that sleeps or waits on a database never stalls the
+/// reactor. `http.WorkerHandler` is `shareable`, so its layer cannot need `http.App`: write it over the shareable
+/// services of the app and re-provide the stack inside `handle` (README recipe). Without the flag it behaves like [[run]].
+pub fn run_blocking(default_port: u16) needs { http.App, http.WorkerHandler, std.tasks.Tasks, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    run_dispatch(parse_args_env(std.os.args(), std.sys.Env.vars(), default_port), .None)?
+}

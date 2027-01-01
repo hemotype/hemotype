@@ -1,0 +1,254 @@
+namespace hemotype
+
+@derive(std.Json, Eq, Show, hemotype.Model)
+priv struct Person { name: str }
+
+@derive(Copy, std.Json, Eq, Show, hemotype.Model)
+priv enum Color { Red, Green }
+
+@derive(Copy, std.Json, Eq, Show, hemotype.Model)
+priv enum Shape { Circle { r: u64 }, Pt(u64, u64), Nothing }
+
+@derive(std.Json, Eq, Show, hemotype.Model)
+priv struct Note {
+    id: u64,
+    @hemotype.Model(min_len: 1, max_len: 280)
+    text: str,
+    @hemotype.Model(max_items: 5, unique: true)
+    tags: Vec<str>,
+    note: Option<str>,
+    author: Person,
+}
+
+const NOTE_SCHEMA: str = r##"{"type":"object","properties":{"id":{"type":"integer","minimum":0},"text":{"type":"string","minLength":1,"maxLength":280},"tags":{"type":"array","maxItems":5,"uniqueItems":true,"items":{"type":"string"}},"note":{"type":["string","null"]},"author":{"$ref":"#/components/schemas/Person"}},"required":["id","text","tags","author"]}"##
+
+test "model: names and exact schema of a struct with a nested model" {
+    assert Note.Model.name() == "Note"
+    assert Note.Model.schema() == NOTE_SCHEMA
+    assert Person.Model.schema() == r##"{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}"##
+}
+
+test "model: the trait functions match the companion functions" {
+    assert Model.schema<Note>() == Note.Model.schema()
+    assert Model.name<Note>() == "Note"
+    assert Model.entries<Note>() == Note.Model.entries()
+}
+
+test "model: entries list the type first, then nested models in field order" {
+    let es = Note.Model.entries()
+    assert es.len() == 2
+    assert es[0].name == "Note"
+    assert es[0].schema_json == NOTE_SCHEMA
+    assert es[1].name == "Person"
+    assert es[1].schema_json == Person.Model.schema()
+}
+
+test "model: std.Json wire format matches what the schema claims" {
+    let n = Note { id: 7, text: "hi", tags: ["a"], note: .None, author: Person { name: "Ann" } }
+    // property names are the field names; an absent Option is written as null (schema: nullable)
+    assert std.json.encode(n) == r##"{"id":7,"text":"hi","tags":["a"],"note":null,"author":{"name":"Ann"}}"##
+    // a missing optional key decodes to None (schema: not required)
+    let a: Note = std.json.decode(r##"{"id":7,"text":"hi","tags":["a"],"author":{"name":"Ann"}}"##)?
+    assert a == n
+    let b: Note = std.json.decode(r##"{"id":7,"text":"hi","tags":["a"],"note":null,"author":{"name":"Ann"}}"##)?
+    assert b == n
+    // a missing required key is refused by std.Json (schema: required)
+    let missing: Option<Note> = try std.json.decode(r##"{"id":7,"tags":[],"author":{"name":"Ann"}}"##)
+    assert missing is .None
+    // unknown keys are ignored by std.Json: additionalProperties stays open unless forbid_extra
+    let extra: Note = std.json.decode(r##"{"id":7,"text":"hi","tags":[],"author":{"name":"Ann"},"zzz":1}"##)?
+    assert extra.tags.len() == 0
+}
+
+test "model: unit enum is a string enum, as std.Json writes it" {
+    assert Color.Model.schema() == r##"{"type":"string","enum":["Red","Green"]}"##
+    assert std.json.encode(Color.Green) == "\"Green\""
+}
+
+test "model: payload enum is a oneOf of the externally tagged shapes std.Json writes" {
+    assert Shape.Model.schema() == r##"{"oneOf":[{"type":"object","properties":{"Circle":{"type":"object","properties":{"r":{"type":"integer","minimum":0}},"required":["r"]}},"required":["Circle"],"additionalProperties":false},{"type":"object","properties":{"Pt":{"type":"object","properties":{"0":{"type":"integer","minimum":0},"1":{"type":"integer","minimum":0}},"required":["0","1"]}},"required":["Pt"],"additionalProperties":false},{"type":"string","const":"Nothing"}]}"##
+    assert std.json.encode(Shape.Circle { r: 2 }) == r##"{"Circle":{"r":2}}"##
+    assert std.json.encode(Shape.Pt(1, 2)) == r##"{"Pt":{"0":1,"1":2}}"##
+    assert std.json.encode(Shape.Nothing) == "\"Nothing\""
+}
+
+@derive(Copy, std.Json, Eq, Show, hemotype.Model)
+priv struct Scalars {
+    a: u8,
+    b: u16,
+    c: u32,
+    d: i8,
+    e: i16,
+    f: i32,
+    g: i64,
+    h: f32,
+    i: f64,
+    j: bool,
+    k: Option<bool>,
+}
+
+test "model: scalar mapping" {
+    assert Scalars.Model.schema() == r##"{"type":"object","properties":{"a":{"type":"integer","minimum":0,"maximum":255},"b":{"type":"integer","minimum":0,"maximum":65535},"c":{"type":"integer","minimum":0,"maximum":4294967295},"d":{"type":"integer","minimum":-128,"maximum":127},"e":{"type":"integer","minimum":-32768,"maximum":32767},"f":{"type":"integer","minimum":-2147483648,"maximum":2147483647},"g":{"type":"integer"},"h":{"type":"number"},"i":{"type":"number"},"j":{"type":"boolean"},"k":{"type":["boolean","null"]}},"required":["a","b","c","d","e","f","g","h","i","j"]}"##
+}
+
+@derive(std.Json, Eq, Show, hemotype.Model)
+priv struct Shapes {
+    people: Vec<Person>,
+    maybe: Option<Person>,
+    color: Color,
+    maybe_color: Option<Color>,
+    by_name: std.Map<str, u64>,
+    maybe_tags: Option<Vec<str>>,
+    shape: Shape,
+    raw: std.json.Value,
+    blob: Vec<u8>,
+}
+
+test "model: references, collections and nullable forms" {
+    assert Shapes.Model.schema() == r##"{"type":"object","properties":{"people":{"type":"array","items":{"$ref":"#/components/schemas/Person"}},"maybe":{"anyOf":[{"$ref":"#/components/schemas/Person"},{"type":"null"}]},"color":{"$ref":"#/components/schemas/Color"},"maybe_color":{"anyOf":[{"$ref":"#/components/schemas/Color"},{"type":"null"}]},"by_name":{"type":"object","additionalProperties":{"type":"integer","minimum":0}},"maybe_tags":{"type":["array","null"],"items":{"type":"string"}},"shape":{"$ref":"#/components/schemas/Shape"},"raw":{},"blob":{"type":"array","items":{"type":"integer","minimum":0,"maximum":255}}},"required":["people","color","by_name","shape","raw","blob"]}"##
+}
+
+test "model: entries of a model with several nested types are deduplicated by name" {
+    let names: Vec<str> = [e.name.clone() for e in Shapes.Model.entries()]
+    assert names == ["Shapes", "Person", "Color", "Shape"]
+}
+
+test "model: option of a nested model and maps follow std.Json" {
+    let s = Shapes {
+        people: [],
+        maybe: .None,
+        color: .Red,
+        maybe_color: .Some(.Green),
+        by_name: std.Map.new(),
+        maybe_tags: .None,
+        shape: .Nothing,
+        raw: std.json.Value.parse("[1]")?,
+        blob: [1u8],
+    }
+    s.by_name.insert("k", 3u64)
+    let text = std.json.encode(s)
+    assert text == r##"{"people":[],"maybe":null,"color":"Red","maybe_color":"Green","by_name":{"k":3},"maybe_tags":null,"shape":"Nothing","raw":[1],"blob":[1]}"##
+    let back: Shapes = std.json.decode(text)?
+    assert back == s
+}
+
+@derive(std.Json, Eq, Show, hemotype.Model)
+priv struct Bounds {
+    @hemotype.Model(ge: -5, le: 5)
+    a: i64,
+    @hemotype.Model(gt: -10, lt: 10, multiple_of: 2)
+    b: i64,
+    @hemotype.Model(ge: 1, le: 100)
+    c: Option<u64>,
+    @hemotype.Model(min_len: 3, max_len: 9, pattern: "^[a-z]+$")
+    d: str,
+    @hemotype.Model(format: "hostname")
+    e: str,
+    @hemotype.Model(min_items: 1, max_items: 3, min_len: 2)
+    f: Vec<str>,
+    @hemotype.Model(ge: 0)
+    g: f64,
+}
+
+test "model: every constraint attribute maps to its JSON Schema keyword" {
+    assert Bounds.Model.schema() == r##"{"type":"object","properties":{"a":{"type":"integer","minimum":-5,"maximum":5},"b":{"type":"integer","exclusiveMinimum":-10,"exclusiveMaximum":10,"multipleOf":2},"c":{"type":["integer","null"],"minimum":1,"maximum":100},"d":{"type":"string","minLength":3,"maxLength":9,"pattern":"^[a-z]+$"},"e":{"type":"string","format":"hostname"},"f":{"type":"array","minItems":1,"maxItems":3,"items":{"type":"string","minLength":2}},"g":{"type":"number","minimum":0}},"required":["a","b","d","e","f","g"]}"##
+}
+
+@derive(std.Json, Eq, Show, hemotype.Model)
+priv struct Annotated {
+    /// Primary key, from the doc comment.
+    id: u64,
+    @hemotype.Model(description: "Explicit wins", title: "Name", example: "\"Ann\"", default: "\"anon\"", deprecated: true)
+    name: str,
+    @hemotype.Model(read_only: true)
+    created: u64,
+    @hemotype.Model(write_only: true, description: "say \"hi\"\n")
+    secret: str,
+}
+
+test "model: annotation attributes and doc comments" {
+    assert Annotated.Model.schema() == r##"{"type":"object","properties":{"id":{"type":"integer","description":"Primary key, from the doc comment.","minimum":0},"name":{"type":"string","title":"Name","description":"Explicit wins","default":"anon","examples":["Ann"],"deprecated":true},"created":{"type":"integer","minimum":0,"readOnly":true},"secret":{"type":"string","description":"say \"hi\"\n","writeOnly":true}},"required":["id","name","created","secret"]}"##
+}
+
+/// A documented struct.
+@derive(Copy, std.Json, Eq, Show, hemotype.Model)
+@hemotype.Model(title: "Strict", forbid_extra: true, example: r##"{"a":1}"##)
+priv struct Strict { a: u8 }
+
+@derive(Copy, std.Json, Eq, Show, hemotype.Model)
+@hemotype.Model(description: "Explicit")
+priv enum Mode { Fast, Slow }
+
+test "model: struct level attributes and doc comment" {
+    assert Strict.Model.schema() == r##"{"type":"object","title":"Strict","description":"A documented struct.","properties":{"a":{"type":"integer","minimum":0,"maximum":255}},"required":["a"],"additionalProperties":false,"examples":[{"a":1}]}"##
+    assert Mode.Model.schema() == r##"{"type":"string","description":"Explicit","enum":["Fast","Slow"]}"##
+}
+
+@derive(std.Json, Eq, Show, hemotype.Model)
+priv struct Defaulted { a: u64, b: u64 = 3, c: str = "x" }
+
+test "model: a field with a declared default is not required" {
+    assert Defaulted.Model.schema() == r##"{"type":"object","properties":{"a":{"type":"integer","minimum":0},"b":{"type":"integer","minimum":0},"c":{"type":"string"}},"required":["a"]}"##
+    let d: Defaulted = std.json.decode(r##"{"a":1}"##)?
+    assert d.b == 3
+}
+
+@derive(std.Json, Eq, Show, hemotype.Model)
+priv struct Tree { name: str, kids: Vec<Tree>, parent: Option<Person> }
+
+test "model: a self-referencing struct points at itself and does not recurse in entries" {
+    assert Tree.Model.schema() == r##"{"type":"object","properties":{"name":{"type":"string"},"kids":{"type":"array","items":{"$ref":"#/components/schemas/Tree"}},"parent":{"anyOf":[{"$ref":"#/components/schemas/Person"},{"type":"null"}]}},"required":["name","kids"]}"##
+    let names: Vec<str> = [e.name.clone() for e in Tree.Model.entries()]
+    assert names == ["Tree", "Person"]
+}
+
+@derive(std.Json, Eq, Show, hemotype.Model)
+priv struct Rich {
+    mail: Email,
+    site: Option<Url>,
+    id: Uuid,
+    born: Date,
+    seen: DateTime,
+    at: Time,
+    every: Duration,
+    price: Decimal,
+    blob: Base64,
+    @hemotype.Model(min_len: 3)
+    other: Email,
+}
+
+test "model: rich value types map to string formats" {
+    assert Rich.Model.schema() == r##"{"type":"object","properties":{"mail":{"type":"string","format":"email"},"site":{"type":["string","null"],"format":"uri"},"id":{"type":"string","format":"uuid"},"born":{"type":"string","format":"date"},"seen":{"type":"string","format":"date-time"},"at":{"type":"string","format":"time"},"every":{"type":"string","format":"duration"},"price":{"type":"string","format":"decimal"},"blob":{"type":"string","contentEncoding":"base64"},"other":{"type":"string","format":"email","minLength":3}},"required":["mail","id","born","seen","at","every","price","blob","other"]}"##
+    let names: Vec<str> = [e.name.clone() for e in Rich.Model.entries()]
+    assert names == ["Rich"]
+}
+
+@derive(std.Json, Eq, Show, hemotype.Model)
+priv enum Event { Created { who: Person, at: Option<Date> }, Tagged(Vec<Color>), Gone }
+
+test "model: nested models inside enum payloads are reached by entries" {
+    let names: Vec<str> = [e.name.clone() for e in Event.Model.entries()]
+    assert names == ["Event", "Person", "Color"]
+    assert std.json.encode(Event.Tagged([Color.Red])) == r##"{"Tagged":{"0":["Red"]}}"##
+}
+
+test "model: non-ASCII text survives in descriptions" {
+    assert Accents.Model.schema() == r##"{"type":"object","description":"Año ñandú","properties":{"e":{"type":"string","description":"Café ☃"}},"required":["e"]}"##
+}
+
+/// Año ñandú
+@derive(std.Json, Eq, Show, hemotype.Model)
+priv struct Accents {
+    @hemotype.Model(description: "Café ☃")
+    e: str,
+}
+
+@derive(std.Json, Eq, Show, hemotype.Model)
+priv struct Quoted {
+    @hemotype.Model(description: "tab\there \\ slash \u{1} ctl")
+    q: str,
+}
+
+test "model: quotes, backslashes and control characters are escaped" {
+    assert Quoted.Model.schema() == r##"{"type":"object","properties":{"q":{"type":"string","description":"tab\there \\ slash \u0001 ctl"}},"required":["q"]}"##
+}

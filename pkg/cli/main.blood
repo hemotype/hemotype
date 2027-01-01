@@ -1,0 +1,122 @@
+namespace hemotype.cli
+
+priv fn main_out(text: str) needs { std.sys.Stdio } {
+    let sent = try { std.sys.Stdio.write_out(text)? }
+    if sent is .Err(_) {
+        std.sys.Stdio.eprintln("hemotype: cannot write to stdout")
+    }
+}
+
+priv fn main_fail(e: CliError) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("hemotype: ${e.message}")
+    1u8
+}
+
+priv fn main_new(name: str, dir: str, source: Source) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let target = std.path.join(dir, name)
+    let outcome = try {
+        let parent = std.path.normalize(dir)
+        let env_value = std.sys.Env.var("HEMOTYPE_SOURCE") ?? ""
+        let chosen = if source == Source.Auto { source_from("", env_value) } else { Option.Some(source.clone()) }
+        let picked = chosen ?? fail CliError { message: "invalid HEMOTYPE_SOURCE: use workspace, git:<url>@<tag> or path:<dir>" }
+        let resolved = resolve_source(picked, inside_workspace(parent))
+        let written = write_scaffold(target, scaffold_files(name, resolved))?
+        written
+    }
+    match outcome {
+        .Ok(written) => {
+            for w in written {
+                std.sys.Stdio.eprintln("  created $w")
+            }
+            std.sys.Stdio.eprintln(new_done_message(target))
+            0u8
+        }
+        .Err(e) => main_fail(e)
+    }
+}
+
+priv fn main_skill_install(dir: str, claude: bool, force: bool) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let outcome = try { install_skill(dir, SkillOpts { claude, force })? }
+    match outcome {
+        .Ok(written) => {
+            for w in written {
+                std.sys.Stdio.eprintln("  wrote $w")
+            }
+            0u8
+        }
+        .Err(e) => main_fail(e)
+    }
+}
+
+priv fn main_entry(flag: str) -> Option<str> needs { std.sys.Fs, std.sys.Stdio } {
+    let entry = try { read_entry(flag)? }
+    match entry {
+        .Ok(e) => .Some(e)
+        .Err(err) => {
+            let _ = main_fail(err)
+            .None
+        }
+    }
+}
+
+priv fn main_inspect(cmd: CliCommand, entry_flag: str, out_file: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let entry = main_entry(entry_flag)
+    let .Some(sym) = entry else { return 1u8 }
+    if !build_app(sym, false) {
+        return 1u8
+    }
+    run_app(app_args(cmd), out_file)
+}
+
+/// Executes a parsed command and returns the process exit code.
+pub fn execute(cmd: CliCommand) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Net } {
+    match cmd {
+        .Help => {
+            main_out(usage())
+            0u8
+        }
+        .Version => {
+            main_out("hemotype $VERSION\n")
+            0u8
+        }
+        .Invalid { message } => {
+            std.sys.Stdio.eprintln("hemotype: $message\n")
+            std.sys.Stdio.eprintln(usage())
+            2u8
+        }
+        .New { name, dir, source } => main_new(name, dir, source)
+        .Dev { port, entry } => {
+            let sym = main_entry(entry)
+            let .Some(e) = sym else { return 1u8 }
+            dev_loop(e, port)
+        }
+        .Run { entry, .. } => {
+            let sym = main_entry(entry)
+            let .Some(e) = sym else { return 1u8 }
+            if !build_app(e, true) {
+                return 1u8
+            }
+            run_app(app_args(cmd), "")
+        }
+        .OpenApi { out, entry, .. } => main_inspect(cmd, entry, out)
+        .Routes { entry } => main_inspect(cmd, entry, "")
+        .GenTs { entry, .. } => main_inspect(cmd, entry, "")
+        .Doctor { json, port } => {
+            let checks = doctor_checks(gather_facts(port))
+            main_out(if json { doctor_json(checks) } else { doctor_text(checks) })
+            exit_code(checks)
+        }
+        .SkillInstall { dir, claude, force } => main_skill_install(dir, claude, force)
+        .SkillPrint => {
+            main_out(skill_files()[0].1)
+            0u8
+        }
+    }
+}
+
+/// The `hemotype` program.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        execute(parse_cli(std.os.args()))
+    }
+}

@@ -1,0 +1,13 @@
+$ hemotype doctor
+ok   blood        blood 0.0.28
+skip toolchain    no toolchain pin found in workspace.blood
+ok   platform     macos arm64 27.2.1
+ok   build-tools  Apple clang version 21.0.0 (clang-2100.4.1.1)
+ok   cache        ~/.cache/blood is writable
+ok   port         127.0.0.1:8000 is free
+skip project      no package.blood in this folder
+ok   optional:podman found
+skip optional:docker not found; runs the container demos when podman is absent
+ok   optional:uv  found
+ok   optional:oha found
+doctor: 8 ok, 0 warn, 0 fail, 3 skipped

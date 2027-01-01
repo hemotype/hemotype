@@ -1,0 +1,5 @@
+namespace hemotype
+
+test "core package sees the schema package" {
+    assert hemotype.version() == "0.1.0"
+}

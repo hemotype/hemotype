@@ -1,0 +1,84 @@
+namespace hemotype.mcp
+
+/// A request the endpoint refuses before any JSON-RPC handling: send `status`, `headers` (raw lines) and `body`.
+@derive(Eq, Show)
+pub struct Rejection {
+    pub status: u16,
+    pub headers: str,
+    pub body: str,
+}
+
+priv fn reject(status: u16, headers: str, code: i64, msg: str) -> Rejection {
+    Rejection { status: status, headers: headers.clone(), body: rpc_error("null", code, msg) }
+}
+
+/// `scheme://host[:port]` of a URL (no path), without a trailing slash.
+priv fn origin_of(url: str) -> str {
+    let u = std.text.trim_matches(url, "/")
+    let scheme_end = std.text.find(u, "://") ?? u.len()
+    if scheme_end >= u.len() { return u.clone() }
+    let rest = scheme_end + 3
+    let slash = std.text.find_from(u, "/", rest) ?? u.len()
+    u[0..slash].clone()
+}
+
+priv fn origin_allowed(cfg: McpConfig, origin: str) -> bool {
+    let o = std.text.trim_matches(origin, "/")
+    for a in cfg.allowed_origins {
+        if std.text.eq_ignore_ascii_case(std.text.trim_matches(a, "/"), o) { return true }
+    }
+    cfg.public_url != "" && std.text.eq_ignore_ascii_case(origin_of(cfg.public_url), o)
+}
+
+priv fn accepts_json(accept: str) -> bool {
+    for part in std.text.split(accept, ",") {
+        let at = std.text.find(part, ";") ?? part.len()
+        let t = std.text.lower(std.text.trim(part[0..at]))
+        if t == "application/json" || t == "application/*" || t == "*/*" { return true }
+    }
+    false
+}
+
+/// Transport checks for one HTTP request to the MCP endpoint (`headers` are raw `Name: value` lines):
+/// POST only (405 + `Allow: POST`), `Origin` allow-listed (403), a known `MCP-Protocol-Version` (400) and an
+/// `Accept` that allows `application/json` (406). `None` means the request may proceed.
+pub fn check_request(cfg: McpConfig, method: str, headers: str) -> Option<Rejection> {
+    if upper_method(method) != "POST" { return .Some(reject(405u16, "Allow: POST\r\n", -32600i64, "Method not allowed: use POST")) }
+    if header_value(headers, "Origin") is .Some(o) {
+        if !origin_allowed(cfg, o) { return .Some(reject(403u16, "", -32600i64, "Origin not allowed")) }
+    }
+    if header_value(headers, "MCP-Protocol-Version") is .Some(v) {
+        if !supported_versions().contains(v.clone()) {
+            return .Some(reject(400u16, "", -32022i64, "Unsupported protocol version: $v"))
+        }
+    }
+    if header_value(headers, "Accept") is .Some(a) {
+        if !accepts_json(a) { return .Some(reject(406u16, "", -32600i64, "Accept must allow application/json")) }
+    }
+    .None
+}
+
+priv fn metadata_url(cfg: McpConfig) -> str {
+    "${std.text.trim_matches(cfg.public_url, "/")}/.well-known/oauth-protected-resource"
+}
+
+/// The RFC 9728 protected resource metadata document for `/.well-known/oauth-protected-resource`.
+pub fn protected_resource_metadata_json(cfg: McpConfig, authorization_servers: Vec<str>, scopes: Vec<str>) -> str {
+    let o = hemotype.schema.JsonObject.new()
+    o.put_str("resource", "${std.text.trim_matches(cfg.public_url, "/")}${cfg.path}")
+    let servers: Vec<str> = []
+    for s in authorization_servers { servers.push(hemotype.schema.quote(s)) }
+    o.put_raw("authorization_servers", hemotype.schema.json_array(servers))
+    if scopes.len() > 0 {
+        let list: Vec<str> = []
+        for s in scopes { list.push(hemotype.schema.quote(s)) }
+        o.put_raw("scopes_supported", hemotype.schema.json_array(list))
+    }
+    o.put_raw("bearer_methods_supported", "[\"header\"]")
+    o.finish()
+}
+
+/// The `WWW-Authenticate` value of a 401 answer, pointing clients at the metadata document.
+pub fn www_authenticate(cfg: McpConfig) -> str {
+    "Bearer resource_metadata=\"${metadata_url(cfg)}\""
+}

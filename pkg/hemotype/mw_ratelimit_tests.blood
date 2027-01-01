@@ -1,0 +1,117 @@
+namespace hemotype
+
+test "rate limit allows the burst then answers 429 with Retry-After" {
+    let cfg = RateLimitConfig.new(1, 3)
+    provide { std.sys.Clock.Test, MwBase, RateLimit(move cfg) } {
+        let first = http.call(.Get, "/hello")
+        assert first.status == 200
+        assert first.header("RateLimit-Limit") == .Some("3")
+        assert first.header("RateLimit-Remaining") == .Some("2")
+        assert http.call(.Get, "/hello").status == 200
+        assert http.call(.Get, "/hello").status == 200
+        let over = http.call(.Get, "/hello")
+        assert over.status == 429
+        assert over.content_type == "application/problem+json"
+        assert over.header("Retry-After") == .Some("1")
+        assert over.header("RateLimit-Remaining") == .Some("0")
+    }
+}
+
+test "rate limit recovers when the clock advances" {
+    let cfg = RateLimitConfig.new(1, 1)
+    provide { std.sys.Clock.Test, MwBase, RateLimit(move cfg) } {
+        assert http.call(.Get, "/hello").status == 200
+        assert http.call(.Get, "/hello").status == 429
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 500_000_000 })
+        assert http.call(.Get, "/hello").status == 429
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 600_000_000 })
+        assert http.call(.Get, "/hello").status == 200
+    }
+}
+
+test "rate limit keeps one bucket per known api key" {
+    let cfg = RateLimitConfig.new(1, 1).with_known_keys(["a", "b"])
+    provide { std.sys.Clock.Test, MwBase, RateLimit(move cfg) } {
+        assert http.call(.Get, "/hello", "X-API-Key: a").status == 200
+        assert http.call(.Get, "/hello", "X-API-Key: a").status == 429
+        assert http.call(.Get, "/hello", "X-API-Key: b").status == 200
+    }
+}
+
+test "rate limit uses forwarded address only when the proxy is trusted" {
+    let trusted = RateLimitConfig.new(1, 1).with_trust_proxy(true)
+    provide { std.sys.Clock.Test, MwBase, RateLimit(move trusted) } {
+        assert http.call(.Get, "/hello", "X-Forwarded-For: 1.1.1.1").status == 200
+        assert http.call(.Get, "/hello", "X-Forwarded-For: 1.1.1.1").status == 429
+        assert http.call(.Get, "/hello", "X-Forwarded-For: 2.2.2.2").status == 200
+    }
+    let plain = RateLimitConfig.new(1, 1)
+    provide { std.sys.Clock.Test, MwBase, RateLimit(move plain) } {
+        assert http.call(.Get, "/hello", "X-Forwarded-For: 1.1.1.1").status == 200
+        assert http.call(.Get, "/hello", "X-Forwarded-For: 2.2.2.2").status == 429
+    }
+}
+
+test "rate limit per-route rule overrides the default" {
+    let cfg = RateLimitConfig.new(100, 100).route(.Post, "/echo", 1, 1)
+    provide { std.sys.Clock.Test, MwBase, RateLimit(move cfg) } {
+        assert http.call(.Post, "/echo").status == 200
+        assert http.call(.Post, "/echo").status == 429
+        assert http.call(.Get, "/hello").status == 200
+        assert http.call(.Get, "/hello").status == 200
+    }
+}
+
+test "rate limit rules are exposed as data" {
+    let cfg = RateLimitConfig.new(10, 20).route(.Post, "/echo", 1, 2)
+    let rules = cfg.rules()
+    assert rules.len() == 2
+    assert rules[0].burst == 20
+    assert rules[1].pattern == "/echo"
+    assert rules[1].rate_per_sec == 1
+}
+
+test "rate limit rotating fake credentials share one anonymous bucket" {
+    let cfg = RateLimitConfig.new(1, 3).with_known_keys(["real"])
+    provide { std.sys.Clock.Test, MwBase, RateLimit(move cfg) } {
+        assert http.call(.Get, "/hello", "Authorization: Bearer fake1").status == 200
+        assert http.call(.Get, "/hello", "Authorization: Bearer fake2").status == 200
+        assert http.call(.Get, "/hello", "X-API-Key: fake3").status == 200
+        assert http.call(.Get, "/hello", "Authorization: Bearer fake4").status == 429
+        assert http.call(.Get, "/hello", "X-API-Key: real").status == 200
+    }
+}
+
+test "rate limit full table evicts the oldest entry and keeps live clients" {
+    let cfg = RateLimitConfig.new(1, 1).with_trust_proxy(true)
+    cfg.max_keys = 3
+    provide { std.sys.Clock.Test, MwBase, RateLimit(move cfg) } {
+        assert http.call(.Get, "/hello", "X-Forwarded-For: 9.9.9.1").status == 200
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 1_000_000 })
+        assert http.call(.Get, "/hello", "X-Forwarded-For: 9.9.9.2").status == 200
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 1_000_000 })
+        assert http.call(.Get, "/hello", "X-Forwarded-For: 9.9.9.3").status == 200
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 1_000_000 })
+        assert http.call(.Get, "/hello", "X-Forwarded-For: 9.9.9.4").status == 200
+        assert http.call(.Get, "/hello", "X-Forwarded-For: 9.9.9.3").status == 429
+        assert http.call(.Get, "/hello", "X-Forwarded-For: 9.9.9.2").status == 429
+    }
+}
+
+test "rate limit forwarded address skips trusted proxy hops from the right" {
+    let two = RateLimitConfig.new(1, 1).with_trust_proxy(true).with_trusted_proxies(2)
+    provide { std.sys.Clock.Test, MwBase, RateLimit(move two) } {
+        assert http.call(.Get, "/hello", "X-Forwarded-For: 6.6.6.1, 1.1.1.1, 10.0.0.1").status == 200
+        assert http.call(.Get, "/hello", "X-Forwarded-For: 7.7.7.7, 1.1.1.1, 10.0.0.1").status == 429
+        assert http.call(.Get, "/hello", "X-Forwarded-For: 7.7.7.7, 2.2.2.2, 10.0.0.1").status == 200
+    }
+}
+
+test "rate limit huge rates do not overflow" {
+    let cfg = RateLimitConfig.new(std.u64.MAX, std.u64.MAX)
+    provide { std.sys.Clock.Test, MwBase, RateLimit(move cfg) } {
+        assert http.call(.Get, "/hello").status == 200
+        std.sys.Clock.Test.advance(std.time.Duration { ns: 5_000_000_000 })
+        assert http.call(.Get, "/hello").status == 200
+    }
+}

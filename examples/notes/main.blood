@@ -1,0 +1,79 @@
+namespace notes
+
+/// Where `DATABASE_URL` points.
+@derive(Eq, Show)
+pub enum DbChoice {
+    Sqlite { path: str },
+    Postgres { url: str },
+}
+
+/// Reads a `DATABASE_URL` value: unset or empty gives `notes.db`, `sqlite:PATH` a SQLite file,
+/// `postgres://...` (or `postgresql://...`) PostgreSQL.
+pub fn db_choice(url: str) -> DbChoice {
+    if std.text.starts_with(url, "postgres://") || std.text.starts_with(url, "postgresql://") {
+        DbChoice.Postgres { url: url.clone() }
+    } else if std.text.starts_with(url, "sqlite:") {
+        let rest = url[7..url.len()].clone()
+        DbChoice.Sqlite { path: if rest.len() == 0 { "notes.db" } else { rest } }
+    } else if url.len() == 0 {
+        DbChoice.Sqlite { path: "notes.db" }
+    } else {
+        DbChoice.Sqlite { path: url.clone() }
+    }
+}
+
+/// The database name of a PostgreSQL URL (the last path segment, without query) and the same URL pointing at `postgres`.
+pub fn pg_split(url: str) -> (str, str) {
+    let bytes: [u8] = url
+    let cut: u64 = bytes.len
+    let slash: u64 = 0
+    for i in 0..bytes.len {
+        if bytes[i] == 63u8 { cut = i; break }
+        if bytes[i] == 47u8 { slash = i }
+    }
+    let name = url[slash + 1..cut].clone()
+    let admin = "${url[0..slash + 1]}postgres${url[cut..url.len()]}"
+    (name, admin)
+}
+
+priv fn mn_serve() -> () needs { sql.Db, std.tasks.Tasks, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.sys.Fs } fails { sql.Error, std.sys.IoError } {
+    let _ = setup_schema()?
+    provide { Store.Sql, Notes.Impl, Notes.Http.App, hemotype.App(move spec()) } {
+        hemotype.run_with(spec(), 8000)?
+    }
+}
+
+priv fn mn_serve_sqlite(path: str) -> () needs { std.tasks.Tasks, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.sys.Fs } fails { sql.Error, std.sys.IoError } {
+    provide { sql.sqlite.Open(path, .{}) } { mn_serve()? }
+}
+
+priv fn mn_ensure_database(name: str) needs { sql.Db } fails { sql.Error } {
+    sql.validate_ident(name)?
+    let found: i64 = sql.scalar<i64>("SELECT count(*) FROM pg_database WHERE datname = ?", [sql.text(name)])?
+    if found == 0 { sql.exec_script("CREATE DATABASE ${name}")? }
+}
+
+/// Serves the API. `DATABASE_URL` picks the database layer: unset or `sqlite:PATH` is a SQLite file, `postgres://..` is PostgreSQL.
+pub fn main() -> u8 needs { std.sys.Host } {
+    try {
+        provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, crypto.Unaudited, tls.Disabled } {
+            let url = std.sys.Env.var("DATABASE_URL") ?? ""
+            match db_choice(url) {
+                .Sqlite { path } => mn_serve_sqlite(path)?,
+                .Postgres { url } => {
+                    let (name, admin) = pg_split(url)
+                    let admin_pool = sql.pg.Pool.open_url(admin)?
+                    defer admin_pool.close()
+                    provide { sql.pg.Pooled(admin_pool) } { mn_ensure_database(name)? }
+                    let pool = sql.pg.Pool.open_url(url)?
+                    defer pool.close()
+                    provide { sql.pg.Pooled(pool) } { mn_serve()? }
+                },
+            }
+        }
+        0
+    } catch {
+        sql.Error.Connection | sql.Error.Busy | sql.Error.Timeout | sql.Error.UniqueViolation | sql.Error.ForeignKeyViolation | sql.Error.Constraint | sql.Error.Syntax { .. } | sql.Error.NotFound | sql.Error.Decode | sql.Error.Transaction | sql.Error.MigrationMismatch { .. } | sql.Error.Usage | sql.Error.Internal => 1
+        std.sys.IoError { .. } => 1
+    }
+}

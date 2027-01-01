@@ -1,0 +1,66 @@
+# Hemotype
+
+> Hemotype is a web framework for building APIs in Blood, a pre-alpha language. One `service` declaration gives routes, validation, OpenAPI 3.1, a `/docs` page, MCP tools and a typed client. It is similar to FastAPI in what it offers; Blood lets the compiler check wiring, models and handler signatures. Version 0.1.0 on Blood 0.0.28 (pre-alpha). MIT license.
+
+Facts for agents:
+
+- Hemotype code is **Blood**, not Rust, Go or Python. Blood is not in most training data. Do not write it from memory: run `blood guide` (and `blood guide language`, `effects`, `traps`, `testing`) and let `blood check` decide. The compiler is pinned to 0.0.28; start a shell with `export PATH="$HOME/.blood/bin:$PATH"`.
+- Commands: `blood check`, `blood test`, `blood lint`, `blood run`; the framework CLI is `hemotype new|dev|run|openapi|routes|gen ts|skill|doctor`. `hemotype doctor` checks the setup.
+- Limits are stated plainly: Blood is pre-alpha, its crypto and TLS are unaudited (terminate TLS in nginx), a trap in a handler exits the process, rate limits and jobs live in process memory. See the honest limits in the README and the feature matrix for every partial row.
+- Repository: https://github.com/hemotype/hemotype
+
+## Docs
+
+- [README](https://github.com/hemotype/hemotype/blob/main/README.md): what Hemotype is, compile-time mistakes it catches, honest limits.
+- [Manual home](https://github.com/hemotype/hemotype/blob/main/docs/README.md): learning path and map of every page.
+- [Install](https://github.com/hemotype/hemotype/blob/main/docs/install.md): Blood 0.0.28, the `hemotype` CLI, `hemotype doctor`, capability grants.
+- [Quick start](https://github.com/hemotype/hemotype/blob/main/docs/quickstart.md): a first API running in a few minutes.
+- [Troubleshooting](https://github.com/hemotype/hemotype/blob/main/docs/troubleshooting.md): common errors and their fixes.
+- [Architecture](https://github.com/hemotype/hemotype/blob/main/docs/architecture.md): how a request travels and how the packages fit.
+- [FAQ](https://github.com/hemotype/hemotype/blob/main/docs/faq.md): short answers with links.
+
+## Guide
+
+- [Guide index](https://github.com/hemotype/hemotype/blob/main/docs/guide/index.md): reading order of the guide.
+- [Tutorial](https://github.com/hemotype/hemotype/blob/main/docs/guide/tutorial.md): parameters, bodies, validation, errors, services, testing, docs, MCP, auth.
+- [Coming from FastAPI](https://github.com/hemotype/hemotype/blob/main/docs/guide/coming-from-fastapi.md): one row per FastAPI idea and its Hemotype counterpart.
+
+## Recipes
+
+- [Testing](https://github.com/hemotype/hemotype/blob/main/docs/guide/recipes/testing.md): call the app in memory and swap dependencies.
+- [Auth](https://github.com/hemotype/hemotype/blob/main/docs/guide/recipes/auth.md): API keys, JWT, sessions, scopes (unaudited crypto).
+- [MCP](https://github.com/hemotype/hemotype/blob/main/docs/guide/recipes/mcp.md): expose operations as tools.
+- [Observability](https://github.com/hemotype/hemotype/blob/main/docs/guide/recipes/observability.md): logs, metrics, tracing.
+- [Realtime](https://github.com/hemotype/hemotype/blob/main/docs/guide/recipes/realtime.md): SSE and WebSockets.
+- [Jobs](https://github.com/hemotype/hemotype/blob/main/docs/guide/recipes/jobs.md): background jobs, `AfterResponse` and `AfterSend`.
+- [Deployment](https://github.com/hemotype/hemotype/blob/main/docs/guide/recipes/deployment.md): entry points, workers, one binary behind nginx.
+
+## Reference
+
+- [Feature matrix](https://github.com/hemotype/hemotype/blob/main/docs/feature-matrix.md): every compared feature, its status and its test.
+- [Performance](https://github.com/hemotype/hemotype/blob/main/docs/performance.md): benchmark results and method.
+- [Core package](https://github.com/hemotype/hemotype/blob/main/pkg/hemotype/README.md): `hemotype` API: App, Spec, errors, middleware, jobs, live.
+- [Schema package](https://github.com/hemotype/hemotype/blob/main/pkg/schema/README.md): JSON Schema, validation, OpenAPI 3.1, TypeScript.
+- [Docs package](https://github.com/hemotype/hemotype/blob/main/pkg/docs/README.md): the `/docs` and `/reference` pages.
+- [MCP package](https://github.com/hemotype/hemotype/blob/main/pkg/mcp/README.md): the `/mcp` endpoint.
+- [Auth package](https://github.com/hemotype/hemotype/blob/main/pkg/auth/README.md): API key, bearer, basic, JWT, sessions.
+- [Multipart package](https://github.com/hemotype/hemotype/blob/main/pkg/multipart/README.md): multipart and urlencoded bodies with limits.
+- [CLI package](https://github.com/hemotype/hemotype/blob/main/pkg/cli/README.md): the `hemotype` command.
+
+## Examples
+
+- [hello](https://github.com/hemotype/hemotype/blob/main/examples/hello/README.md): the smallest API.
+- [notes](https://github.com/hemotype/hemotype/blob/main/examples/notes/README.md): CRUD notes API with validation, typed errors, a swappable database and a container recipe.
+- [files](https://github.com/hemotype/hemotype/blob/main/examples/files/README.md): uploads, static files, templates.
+- [auth](https://github.com/hemotype/hemotype/blob/main/examples/auth/README.md): authentication schemes.
+- [agent](https://github.com/hemotype/hemotype/blob/main/examples/agent/README.md): a small ticket tracker whose operations are also MCP tools.
+- [realtime](https://github.com/hemotype/hemotype/blob/main/examples/realtime/README.md): SSE and WebSockets.
+
+## Optional
+
+- [Full text of README, manual and package references](https://github.com/hemotype/hemotype/blob/main/llms-full.txt): one file for agents.
+- [Agent guide](https://github.com/hemotype/hemotype/blob/main/AGENTS.md): rules and verified Blood facts for working in this repository.
+- [Contributing](https://github.com/hemotype/hemotype/blob/main/CONTRIBUTING.md): setup, gates, pull requests.
+- [Security policy](https://github.com/hemotype/hemotype/blob/main/SECURITY.md): unaudited crypto and how to report a problem.
+- [Roadmap](https://github.com/hemotype/hemotype/blob/main/ROADMAP.md): known limits, none scheduled.
+- [Changelog](https://github.com/hemotype/hemotype/blob/main/CHANGELOG.md): what is in each version.

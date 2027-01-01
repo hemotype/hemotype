@@ -1,0 +1,101 @@
+namespace hemotype.cli
+
+test "parse: help forms and no arguments" {
+    assert parse_cli([]) == CliCommand.Help
+    assert parse_cli(["help"]) == CliCommand.Help
+    assert parse_cli(["--help"]) == CliCommand.Help
+    assert parse_cli(["-h"]) == CliCommand.Help
+}
+
+test "parse: version" {
+    assert parse_cli(["--version"]) == CliCommand.Version
+}
+
+test "parse: unknown command" {
+    let c = parse_cli(["frobnicate"])
+    assert c is .Invalid { .. }
+    assert c == CliCommand.Invalid { message: "unknown command 'frobnicate'" }
+}
+
+test "parse: new with defaults" {
+    assert parse_cli(["new", "demo"]) == CliCommand.New { name: "demo", dir: ".", source: .Auto }
+}
+
+test "parse: new with every flag" {
+    let c = parse_cli(["new", "demo", "--dir", "apps", "--source", "path:/x/hemotype"])
+    assert c == CliCommand.New { name: "demo", dir: "apps", source: .Path { dir: "/x/hemotype" } }
+    let g = parse_cli(["new", "--source=git:https://h/r.git@v1", "demo"])
+    assert g == CliCommand.New { name: "demo", dir: ".", source: .Git { url: "https://h/r.git", tag: "v1" } }
+    let w = parse_cli(["new", "demo", "--source", "workspace"])
+    assert w == CliCommand.New { name: "demo", dir: ".", source: .Workspace }
+}
+
+test "parse: new errors" {
+    assert parse_cli(["new"]) is .Invalid { .. }
+    assert parse_cli(["new", "a", "b"]) is .Invalid { .. }
+    assert parse_cli(["new", "Bad-Name"]) is .Invalid { .. }
+    assert parse_cli(["new", "1abc"]) is .Invalid { .. }
+    assert parse_cli(["new", "demo", "--source", "ftp:x"]) is .Invalid { .. }
+    assert parse_cli(["new", "demo", "--source", "git:nourl"]) is .Invalid { .. }
+    assert parse_cli(["new", "demo", "--dir"]) is .Invalid { .. }
+}
+
+test "parse: dev" {
+    assert parse_cli(["dev"]) == CliCommand.Dev { port: 8000u16, entry: "" }
+    assert parse_cli(["dev", "--port", "9100", "--entry", "x.main"]) == CliCommand.Dev { port: 9100u16, entry: "x.main" }
+    assert parse_cli(["dev", "--port", "abc"]) is .Invalid { .. }
+    assert parse_cli(["dev", "--port", "70000"]) is .Invalid { .. }
+    assert parse_cli(["dev", "--port", "0"]) is .Invalid { .. }
+    assert parse_cli(["dev", "--nope"]) is .Invalid { .. }
+    assert parse_cli(["dev", "extra"]) is .Invalid { .. }
+}
+
+test "parse: run" {
+    assert parse_cli(["run"]) == CliCommand.Run { host: "0.0.0.0", port: 8000u16, workers: 1u32, entry: "" }
+    let c = parse_cli(["run", "--host", "127.0.0.1", "--port", "80", "--workers", "4", "--entry", "a.main"])
+    assert c == CliCommand.Run { host: "127.0.0.1", port: 80u16, workers: 4u32, entry: "a.main" }
+    assert parse_cli(["run", "--workers", "0"]) is .Invalid { .. }
+    assert parse_cli(["run", "--workers", "x"]) is .Invalid { .. }
+}
+
+test "parse: openapi, routes and gen ts" {
+    assert parse_cli(["openapi"]) == CliCommand.OpenApi { out: "", pretty: false, entry: "" }
+    assert parse_cli(["openapi", "--pretty", "--out", "o.json"]) == CliCommand.OpenApi { out: "o.json", pretty: true, entry: "" }
+    assert parse_cli(["routes"]) == CliCommand.Routes { entry: "" }
+    assert parse_cli(["routes", "--entry", "a.main"]) == CliCommand.Routes { entry: "a.main" }
+    assert parse_cli(["gen", "ts"]) == CliCommand.GenTs { out: "./client", entry: "" }
+    assert parse_cli(["gen", "ts", "--out", "web/api"]) == CliCommand.GenTs { out: "web/api", entry: "" }
+    assert parse_cli(["gen"]) is .Invalid { .. }
+    assert parse_cli(["gen", "py"]) is .Invalid { .. }
+    assert parse_cli(["openapi", "--wat"]) is .Invalid { .. }
+}
+
+test "project name rules" {
+    assert valid_name("demo")
+    assert valid_name("my_api2")
+    assert !valid_name("")
+    assert !valid_name("Demo")
+    assert !valid_name("my-api")
+    assert !valid_name("_x")
+    assert !valid_name("9x")
+}
+
+test "usage lists every command" {
+    let u = usage()
+    assert u.contains("new NAME")
+    assert u.contains("dev")
+    assert u.contains("gen ts")
+    assert u.contains("openapi")
+    assert u.contains("routes")
+}
+
+test "parse: skill install and print" {
+    assert parse_cli(["skill", "install"]) == CliCommand.SkillInstall { dir: ".", claude: false, force: false }
+    let c = parse_cli(["skill", "install", "--dir", "app", "--claude", "--force"])
+    assert c == CliCommand.SkillInstall { dir: "app", claude: true, force: true }
+    assert parse_cli(["skill", "print"]) == CliCommand.SkillPrint
+    assert parse_cli(["skill"]) is .Invalid { .. }
+    assert parse_cli(["skill", "remove"]) is .Invalid { .. }
+    assert parse_cli(["skill", "print", "--force"]) is .Invalid { .. }
+    assert usage().contains("skill install")
+}

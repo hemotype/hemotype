@@ -1,0 +1,282 @@
+namespace hemotype.multipart
+
+priv fn crlf(s: str) -> str { std.text.replace(s, "\n", "\r\n") }
+
+priv fn ct() -> str { "multipart/form-data; boundary=XyZ" }
+
+priv fn text_of(f: FilePart) -> str { std.text.from_utf8_lossy(f.data) }
+
+priv fn status_of(r: Result<Form, FormError>) -> u16 {
+    match r {
+        .Ok(_) => 0u16,
+        .Err(e) => FormError.status(e),
+    }
+}
+
+priv fn run(content_type: str, body: [u8], limits: Limits) -> Result<Form, FormError> {
+    try parse_multipart(content_type, body, limits)
+}
+
+test "boundary finds quoted and bare parameters" {
+    assert boundary("multipart/form-data; boundary=abc") == .Some("abc")
+    assert boundary("multipart/form-data; boundary=\"a b;c\"") == .Some("a b;c")
+    assert boundary("multipart/form-data; BOUNDARY=zz; charset=utf-8") == .Some("zz")
+    assert boundary("multipart/form-data; charset=utf-8; boundary=q") == .Some("q")
+    assert boundary("multipart/form-data") is .None
+    assert boundary("multipart/form-data; boundary=") is .None
+    assert boundary("multipart/form-data; boundary=\"\"") is .None
+}
+
+test "browser body with quoted names, file, LF-only and no part content type" {
+    let body = crlf("--XyZ\nContent-Disposition: form-data; name=\"title\"\n\nhello world\n--XyZ\nContent-Disposition: form-data; name=\"up\"; filename=\"a b.txt\"\nContent-Type: text/plain\n\nline1\nline2\n--XyZ\nContent-Disposition: form-data; name=\"n\"; filename=\"raw.bin\"\n\nxx\n--XyZ--\n")
+    let f = parse_multipart(ct(), body, Limits.default())?
+    assert f.value("title") == .Some("hello world")
+    assert f.fields.len() == 1
+    assert f.files.len() == 2
+    let up = f.file("up") ?? fail_msg_file()
+    assert up.filename == "a b.txt"
+    assert up.content_type == "text/plain"
+    assert text_of(up) == "line1\r\nline2"
+    let raw = f.file("n") ?? fail_msg_file()
+    assert raw.content_type == "application/octet-stream"
+}
+
+priv fn fail_msg_file() -> FilePart {
+    FilePart { field: "", filename: "", content_type: "", headers: [], data: [] }
+}
+
+test "bare LF line endings are accepted" {
+    let body = "--XyZ\nContent-Disposition: form-data; name=\"a\"\n\none\n--XyZ\nContent-Disposition: form-data; name=\"b\"\n\ntwo\n--XyZ--"
+    let f = parse_multipart(ct(), body, Limits.default())?
+    assert f.value("a") == .Some("one")
+    assert f.value("b") == .Some("two")
+}
+
+test "preamble and epilogue are ignored, empty file part is a file" {
+    let body = crlf("this is a preamble\nmore\n--XyZ\nContent-Disposition: form-data; name=\"f\"; filename=\"\"\nContent-Type: application/octet-stream\n\n\n--XyZ--\nepilogue --XyZ junk\n")
+    let f = parse_multipart(ct(), body, Limits.default())?
+    assert f.fields.len() == 0
+    assert f.files.len() == 1
+    assert f.files[0].data.len() == 0
+    assert f.has("f")
+}
+
+test "filename star wins and decodes UTF-8" {
+    let body = crlf("--XyZ\nContent-Disposition: form-data; name=\"f\"; filename=\"fallback.txt\"; filename*=UTF-8''caf%C3%A9%20x.txt\n\nd\n--XyZ--\n")
+    let f = parse_multipart(ct(), body, Limits.default())?
+    assert f.files[0].filename == "café x.txt"
+}
+
+test "quoted strings keep escapes and semicolons" {
+    let body = crlf("--XyZ\nContent-Disposition: form-data; name=\"a\\\"b;c\"\n\nv\n--XyZ--\n")
+    let f = parse_multipart(ct(), body, Limits.default())?
+    assert f.value("a\"b;c") == .Some("v")
+}
+
+test "form helpers" {
+    let body = crlf("--XyZ\nContent-Disposition: form-data; name=\"t\"\n\n1\n--XyZ\nContent-Disposition: form-data; name=\"t\"\n\n2\n--XyZ\nContent-Disposition: form-data; name=\"agree\"\n\nOn\n--XyZ\nContent-Disposition: form-data; name=\"off\"\n\nno\n--XyZ\nContent-Disposition: form-data; name=\"p\"; filename=\"1\"\n\nA\n--XyZ\nContent-Disposition: form-data; name=\"p\"; filename=\"2\"\n\nB\n--XyZ--\n")
+    let f = parse_multipart(ct(), body, Limits.default())?
+    assert f.values("t") == ["1", "2"]
+    assert f.value("t") == .Some("1")
+    assert f.checkbox("agree")
+    assert !f.checkbox("off")
+    assert !f.checkbox("missing")
+    assert f.files_named("p").len() == 2
+    assert f.names() == ["t", "agree", "off", "p"]
+    assert !f.has("zzz")
+}
+
+test "round trip with binary data containing CRLF dashes" {
+    let data: Vec<u8> = [13, 10, 45, 45, 88, 121, 13, 10, 0, 255, 254, 10, 45, 45, 88, 121, 90, 45, 120, 13, 10, 45, 45]
+    let fs: Vec<Field> = [Field { name: "a", value: "x y" }, Field { name: "empty", value: "" }, Field { name: "u", value: "ñandú\r\n--XyQ not a boundary" }]
+    let files: Vec<FilePart> = [FilePart { field: "bin", filename: "d.bin", content_type: "application/x-test", headers: [], data: data.clone() }]
+    let body = encode_multipart("XyZ", fs, files)
+    let f = parse_multipart(ct(), body, Limits.default())?
+    assert f.fields.len() == 3
+    assert f.value("a") == .Some("x y")
+    assert f.value("empty") == .Some("")
+    assert f.value("u") == .Some("ñandú\r\n--XyQ not a boundary")
+    assert f.files[0].data == data
+    assert f.files[0].content_type == "application/x-test"
+    assert f.files[0].filename == "d.bin"
+}
+
+test "malformed bodies fail with a FormError" {
+    let ok = Limits.default()
+    assert status_of(run("multipart/form-data", "x", ok)) == 400u16
+    assert status_of(run(ct(), "", ok)) == 400u16
+    assert status_of(run(ct(), "no delimiter here", ok)) == 400u16
+    assert status_of(run(ct(), crlf("--XyZ\nContent-Disposition: form-data; name=\"a\"\n\nvalue\n"), ok)) == 400u16
+    assert status_of(run(ct(), crlf("--XyZ\nbad header line\n\nv\n--XyZ--\n"), ok)) == 400u16
+    assert status_of(run(ct(), crlf("--XyZ\nX-Other: 1\n\nv\n--XyZ--\n"), ok)) == 400u16
+    assert status_of(run(ct(), crlf("--XyZ\nContent-Disposition: form-data; name=\"a\""), ok)) == 400u16
+    assert status_of(run(ct(), "--XyZ", ok)) == 400u16
+    assert status_of(run(ct(), "--XyZ\r\n", ok)) == 400u16
+    let bad: Vec<u8> = [45, 45, 88, 121, 90, 13, 10]
+    bad.push_bytes(b"Content-Disposition: form-data; name=\"a\"\r\n\r\n")
+    bad.push(255u8)
+    bad.push_bytes(b"\r\n--XyZ--\r\n")
+    let r = run(ct(), bad, ok)
+    assert r is .Err(.BadEncoding { .. })
+}
+
+test "each limit triggers its error and status" {
+    let body = crlf("--XyZ\nContent-Disposition: form-data; name=\"a\"\n\n12345\n--XyZ\nContent-Disposition: form-data; name=\"b\"\n\n2\n--XyZ\nContent-Disposition: form-data; name=\"f\"; filename=\"x\"\n\nZ\n--XyZ--\n")
+    let r1 = run(ct(), body, Limits.default().with_max_fields(1))
+    assert r1 is .Err(.TooManyFields { .. })
+    assert status_of(r1) == 413u16
+    let r2 = run(ct(), body, Limits.default().with_max_files(0))
+    assert r2 is .Err(.TooManyFiles { .. })
+    assert status_of(r2) == 413u16
+    let r3 = run(ct(), body, Limits.default().with_max_part_bytes(4))
+    assert r3 is .Err(.PartTooLarge { .. })
+    assert status_of(r3) == 413u16
+    let r4 = run(ct(), body, Limits.default().with_max_total_bytes(20))
+    assert r4 is .Err(.BodyTooLarge { .. })
+    assert status_of(r4) == 413u16
+    let h = crlf("--XyZ\nContent-Disposition: form-data; name=\"a\"\nX-1: a\nX-2: b\n\nv\n--XyZ--\n")
+    let r5 = run(ct(), h, Limits.default().with_max_part_headers(2))
+    assert r5 is .Err(.TooManyHeaders { .. })
+    assert status_of(r5) == 413u16 || status_of(r5) == 400u16
+    assert run(ct(), h, Limits.default().with_max_part_headers(3)) is .Ok(_)
+    assert FormError.message(FormError.NoBoundary { detail: "d" }).len() > 0
+}
+
+test "urlencoded decodes pairs in order" {
+    let f = parse_urlencoded("a=1&b=x+y&a=2&c=%C3%B1&flag&=skip&d=", Limits.default())?
+    assert f.values("a") == ["1", "2"]
+    assert f.value("b") == .Some("x y")
+    assert f.value("c") == .Some("ñ")
+    assert f.value("flag") == .Some("")
+    assert f.value("d") == .Some("")
+    assert f.names() == ["a", "b", "c", "flag", "", "d"]
+    let g = parse_urlencoded("ok=on&no=0&y=YES&t=True&one=1", Limits.default())?
+    assert g.checkbox("ok") && g.checkbox("y") && g.checkbox("t") && g.checkbox("one")
+    assert !g.checkbox("no")
+}
+
+test "urlencoded errors" {
+    assert (try parse_urlencoded("a=%ZZ", Limits.default())) is .Err(.BadEncoding { .. })
+    assert (try parse_urlencoded("a=%4", Limits.default())) is .Err(.BadEncoding { .. })
+    assert (try parse_urlencoded("a=%FF", Limits.default())) is .Err(.BadEncoding { .. })
+    assert (try parse_urlencoded("a=1&b=2", Limits.default().with_max_fields(1))) is .Err(.TooManyFields { .. })
+    assert (try parse_urlencoded("a=1234", Limits.default().with_max_part_bytes(3))) is .Err(.PartTooLarge { .. })
+    assert (try parse_urlencoded("a=1234", Limits.default().with_max_total_bytes(3))) is .Err(.BodyTooLarge { .. })
+}
+
+@overflow(wrap)
+priv fn next(mut s: u64) -> u64 {
+    s = s * 6364136223846793005u64 + 1442695040888963407u64
+    s >> 33u64
+}
+
+priv fn valid_body() -> Vec<u8> {
+    let fs: Vec<Field> = [Field { name: "a", value: "x" }, Field { name: "b", value: "yy" }]
+    let files: Vec<FilePart> = [FilePart { field: "f", filename: "n.bin", content_type: "a/b", headers: [], data: [1, 13, 10, 2] }]
+    encode_multipart("XyZ", fs, files)
+}
+
+priv fn outcome(body: [u8]) -> u64 {
+    match run(ct(), body, Limits.default().with_max_total_bytes(4096).with_max_fields(5).with_max_part_headers(3)) {
+        .Ok(f) => f.fields.len() + f.files.len(),
+        .Err(_) => 0u64,
+    }
+}
+
+test "random bytes never trap" (seed: u64) {
+    let s = seed * 7919u64 + 13u64
+    for _round in 0..300 {
+        let n = next(mut s) % 200u64
+        let b: Vec<u8> = Vec.new()
+        for _k in 0..n {
+            let r = next(mut s) % 12u64
+            if r == 0u64 { b.push(13u8) } else if r == 1u64 { b.push(10u8) } else if r == 2u64 { b.push(45u8) } else {
+                b.push((next(mut s) % 256u64).to_u8())
+            }
+        }
+        assert outcome(b) <= 5u64
+    }
+}
+
+test "mutated valid bodies never trap" (seed: u64) {
+    let s = seed * 104729u64 + 7u64
+    let base = valid_body()
+    assert outcome(base) == 3u64
+    for _round in 0..400 {
+        let b = base.clone()
+        let edits = next(mut s) % 4u64 + 1u64
+        for _e in 0..edits {
+            if b.len() == 0u64 { break }
+            let at = next(mut s) % b.len()
+            let kind = next(mut s) % 3u64
+            if kind == 0u64 {
+                b[at] = (next(mut s) % 256u64).to_u8()
+            } else if kind == 1u64 {
+                b.truncate(at)
+            } else if b.len() > 1u64 {
+                b.remove(at) ?? 0u8
+            }
+        }
+        let _x = outcome(b)
+        let h = crlf("--XyZ\nContent-Disposition: form-data; name=\"a\"\n\nv\n--XyZ--")
+        let hv: Vec<u8> = std.bytes.of_str(h)
+        let cut = next(mut s) % (hv.len() + 1u64)
+        hv.truncate(cut)
+        let _y = outcome(hv)
+    }
+}
+
+test "urlencoded random input never traps" (seed: u64) {
+    let s = seed * 31u64 + 5u64
+    let alphabet = "ab=&%+0F9Z"
+    for _round in 0..300 {
+        let n = next(mut s) % 40u64
+        let t = ""
+        for _k in 0..n {
+            let i = next(mut s) % 10u64
+            t.push(alphabet[i..i + 1u64])
+        }
+        let r = try parse_urlencoded(t, Limits.default())
+        match r {
+            .Ok(f) => { assert f.fields.len() <= n }
+            .Err(e) => { assert FormError.status(e) == 400u16 }
+        }
+    }
+}
+
+test "delimiter search stays fast on near-boundary prefixes" {
+    let bd = "b".repeat(190)
+    let prefix = "\r\n--${bd[0..189]}"
+    let body = std.bytes.Bytes.new()
+    body.push_str("--${bd}\r\nContent-Disposition: form-data; name=\"x\"\r\n\r\n")
+    for _ in 0..(1_048_576 / prefix.len()) { body.push_str(prefix) }
+    body.push_str("\r\n--${bd}--\r\n")
+    let t0 = std.perf.now_ns()
+    let f = parse_multipart("multipart/form-data; boundary=${bd}", body.view_of(), Limits.default())?
+    let took = std.perf.now_ns() - t0
+    assert f.fields.len() == 1
+    assert took < 1_000_000_000
+}
+
+priv fn file_named(name: str) -> FilePart {
+    FilePart { field: "f", filename: name.clone(), content_type: "", headers: [], data: [] }
+}
+
+test "safe_filename keeps only a clean basename" {
+    assert file_named("report.pdf").safe_filename() == "report.pdf"
+    assert file_named("../../etc/passwd").safe_filename() == "passwd"
+    assert file_named("C:\\Users\\x\\a.txt").safe_filename() == "a.txt"
+    assert file_named("a\u{0}b\nc.txt").safe_filename() == "abc.txt"
+    assert file_named("..").safe_filename() == "unnamed"
+    assert file_named(".").safe_filename() == "unnamed"
+    assert file_named("dir/").safe_filename() == "unnamed"
+    assert file_named("").safe_filename() == "unnamed"
+}
+
+test "safe_filename is at most 255 bytes and never cuts a character" {
+    let long = "a".repeat(400)
+    assert file_named(long).safe_filename().len() == 255
+    let wide = "\u{e9}".repeat(200)
+    let out = file_named(wide).safe_filename()
+    assert out.len() == 254
+}

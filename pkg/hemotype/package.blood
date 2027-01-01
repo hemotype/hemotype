@@ -1,0 +1,18 @@
+Package {
+    name: "hemotype"
+    version: "0.1.0"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "config", source: .Blood, caps: [.Env, .Fs] }
+        Dep { name: "hemotype.schema" }
+        Dep { name: "hemotype.docs" }
+        Dep { name: "hemotype.mcp" }
+        Dep { name: "hemotype.auth", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "hemotype.multipart" }
+        Dep { name: "crypto", source: .Blood }
+        Dep { name: "otel", source: .Blood, caps: [.Clock, .Env, .Random] }
+        Dep { name: "otel.http", source: .Blood, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+        Dep { name: "html", source: .Blood }
+    ]
+}

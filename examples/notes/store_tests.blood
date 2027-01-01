@@ -1,0 +1,148 @@
+namespace notes
+
+priv fn st_draft(title: str, tags: Vec<str>) -> NewNote {
+    NewNote { title: title.clone(), body: "body of ${title}", status: .None, author: .None, tags: tags.clone() }
+}
+
+priv fn st_failure_of_get(id: u64) -> Option<StoreError> needs { Store } {
+    let r: Result<Note, StoreError> = try Store.get(id)
+    match r { .Ok(_) => .None, .Err(e) => .Some(e) }
+}
+
+priv fn st_failure_of_create(d: NewNote) -> Option<StoreError> needs { Store } {
+    let r: Result<Note, StoreError> = try Store.create(d)
+    match r { .Ok(_) => .None, .Err(e) => .Some(e) }
+}
+
+priv fn st_failure_of_replace(id: u64, d: NewNote) -> Option<StoreError> needs { Store } {
+    let r: Result<Note, StoreError> = try Store.replace(id, d)
+    match r { .Ok(_) => .None, .Err(e) => .Some(e) }
+}
+
+priv fn st_failure_of_remove(id: u64) -> Option<StoreError> needs { Store } {
+    let r: Result<(), StoreError> = try Store.remove(id)
+    match r { .Ok(_) => .None, .Err(e) => .Some(e) }
+}
+
+/// The behaviour every `Store` layer must have.
+priv fn st_contract() needs { Store } fails { StoreError } {
+    let milk = Store.create(NewNote {
+        title: "Buy milk",
+        body: "two litres",
+        status: .Some(Status.Published),
+        author: .Some(Author { name: "Ada", email: .Some("ada@example.com") }),
+        tags: ["home", "food"],
+    })?
+    assert milk.id == 1
+    assert milk.status == Status.Published
+    assert milk.tags == ["home", "food"]
+    assert milk.author == .Some(Author { name: "Ada", email: .Some("ada@example.com") })
+
+    let bread = Store.create(st_draft("Bake bread", ["food"]))?
+    assert bread.id == 2
+    assert bread.status == Status.Draft
+    let _ = Store.create(st_draft("Call mum", []))?
+
+    assert st_failure_of_create(st_draft("Buy milk", [])) == .Some(StoreError.Taken)
+
+    let back = Store.get(2)?
+    assert back == bread
+    assert st_failure_of_get(99) == .Some(StoreError.Missing)
+
+    assert Store.list(.None, .None, 10, 0)?.len() == 3
+    assert Store.list(.Some("BUY"), .None, 10, 0)?.len() == 1
+    let food = Store.list(.None, .Some("food"), 10, 0)?
+    assert food.len() == 2
+    assert food[0].title == "Buy milk"
+    let page = Store.list(.None, .None, 1, 1)?
+    assert page.len() == 1
+    assert page[0].id == 2
+    assert Store.list(.None, .None, 10, 5)?.len() == 0
+
+    let edited = Store.replace(2, NewNote { title: "Bake rye", body: "new", status: .Some(Status.Archived), author: .None, tags: ["rye"] })?
+    assert edited.id == 2
+    assert edited.title == "Bake rye"
+    assert edited.status == Status.Archived
+    assert Store.get(2)?.tags == ["rye"]
+    assert st_failure_of_replace(2, st_draft("Buy milk", [])) == .Some(StoreError.Taken)
+    assert st_failure_of_replace(99, st_draft("Nothing", [])) == .Some(StoreError.Missing)
+    assert Store.replace(2, st_draft("Bake rye", ["x"]))?.tags == ["x"]
+
+    Store.remove(1)?
+    assert st_failure_of_remove(1) == .Some(StoreError.Missing)
+    assert Store.list(.None, .None, 10, 0)?.len() == 2
+    assert Store.list(.None, .Some("home"), 10, 0)?.len() == 0
+    let again = Store.create(st_draft("After delete", []))?
+    assert again.id == 4
+}
+
+test "memory store follows the contract" {
+    provide { Store.Memory } { st_contract()? }
+}
+
+test "sql store follows the contract on a SQLite file" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("notes-store")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db_path = std.path.join(std.r#test.TempDir.path(dir), "notes.db")
+        provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Open(db_path, .{}) } {
+            assert setup_schema()? == 2
+            assert setup_schema()? == 0
+            provide { Store.Sql } { st_contract()? }
+        }
+    }
+}
+
+test "sql store keeps data across reopening the file" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("notes-reopen")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db_path = std.path.join(std.r#test.TempDir.path(dir), "notes.db")
+        provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Open(db_path, .{}) } {
+            let _ = setup_schema()?
+            provide { Store.Sql } { let _ = Store.create(st_draft("Persisted", ["keep"]))? }
+        }
+        provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Open(db_path, .{}) } {
+            let _ = setup_schema()?
+            provide { Store.Sql } {
+                assert Store.get(1)?.title == "Persisted"
+                assert Store.get(1)?.tags == ["keep"]
+            }
+        }
+    }
+}
+
+priv fn st_titles(found: Vec<Note>) -> Vec<str> {
+    let out: Vec<str> = []
+    for n in found { out.push(n.title.clone()) }
+    out
+}
+
+/// `%` and `_` in a search term are literal characters, not wildcards.
+priv fn st_like_contract() needs { Store } fails { StoreError } {
+    let _ = Store.create(st_draft("100% done", []))?
+    let _ = Store.create(st_draft("a_b", []))?
+    let _ = Store.create(st_draft("axb", []))?
+    let _ = Store.create(st_draft("bang! here", []))?
+    assert st_titles(Store.list(.Some("100%"), .None, 10, 0)?) == ["100% done"]
+    assert st_titles(Store.list(.Some("a_b"), .None, 10, 0)?) == ["a_b"]
+    assert st_titles(Store.list(.Some("%"), .None, 10, 0)?) == ["100% done"]
+    assert st_titles(Store.list(.Some("_"), .None, 10, 0)?) == ["a_b"]
+    assert st_titles(Store.list(.Some("g! h"), .None, 10, 0)?) == ["bang! here"]
+}
+
+test "memory store treats % and _ in a search as literal text" {
+    provide { Store.Memory } { st_like_contract()? }
+}
+
+test "sql store treats % and _ in a search as literal text" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir = std.r#test.TempDir.with_prefix("notes-like")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let db_path = std.path.join(std.r#test.TempDir.path(dir), "notes.db")
+        provide { std.sys.Clock.Fixed, std.sys.Random.Fixed, sql.sqlite.Open(db_path, .{}) } {
+            let _ = setup_schema()?
+            provide { Store.Sql } { st_like_contract()? }
+        }
+    }
+}

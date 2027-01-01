@@ -1,0 +1,93 @@
+namespace hemotype.mcp
+
+/// Settings of the MCP endpoint. Build one with `McpConfig.new()` and the `with_*` steps.
+@derive(Eq, Show)
+pub struct McpConfig {
+    pub path: str,
+    pub name: str,
+    pub version: str,
+    pub instructions: str,
+    pub include: Vec<str>,
+    pub exclude: Vec<str>,
+    pub search_tool: bool,
+    pub require_auth: bool,
+    pub public_url: str,
+    pub allowed_origins: Vec<str>,
+}
+
+/// Defaults: path `/mcp`, name and version taken from the OpenAPI `info`, every operation exposed,
+/// the `search` tool on, no auth requirement and no allowed origins.
+pub fn McpConfig.new() -> McpConfig {
+    McpConfig {
+        path: "/mcp",
+        name: "",
+        version: "",
+        instructions: "",
+        include: [],
+        exclude: [],
+        search_tool: true,
+        require_auth: false,
+        public_url: "",
+        allowed_origins: [],
+    }
+}
+
+/// Sets the endpoint path.
+pub fn McpConfig.with_path(move c: McpConfig, path: str) -> McpConfig {
+    c.path = path.clone()
+    c
+}
+
+/// Sets the server name reported in `serverInfo` (empty: the OpenAPI title).
+pub fn McpConfig.with_name(move c: McpConfig, name: str) -> McpConfig {
+    c.name = name.clone()
+    c
+}
+
+/// Sets the server version reported in `serverInfo` (empty: the OpenAPI version).
+pub fn McpConfig.with_version(move c: McpConfig, version: str) -> McpConfig {
+    c.version = version.clone()
+    c
+}
+
+/// Sets the `instructions` text sent to clients.
+pub fn McpConfig.with_instructions(move c: McpConfig, text: str) -> McpConfig {
+    c.instructions = text.clone()
+    c
+}
+
+/// Exposes only the operations whose `operationId` is listed (empty list: all).
+pub fn McpConfig.with_include(move c: McpConfig, ids: Vec<str>) -> McpConfig {
+    c.include = ids.clone()
+    c
+}
+
+/// Hides the operations whose `operationId` is listed.
+pub fn McpConfig.with_exclude(move c: McpConfig, ids: Vec<str>) -> McpConfig {
+    c.exclude = ids.clone()
+    c
+}
+
+/// Turns the built-in `search` tool on or off.
+pub fn McpConfig.with_search_tool(move c: McpConfig, on: bool) -> McpConfig {
+    c.search_tool = on
+    c
+}
+
+/// Declares that the endpoint requires credentials (the App answers 401 without them).
+pub fn McpConfig.with_require_auth(move c: McpConfig, on: bool) -> McpConfig {
+    c.require_auth = on
+    c
+}
+
+/// Sets the public base URL of the server, used for the `Origin` check and the metadata URL.
+pub fn McpConfig.with_public_url(move c: McpConfig, url: str) -> McpConfig {
+    c.public_url = url.clone()
+    c
+}
+
+/// Sets the browser origins allowed to call the endpoint.
+pub fn McpConfig.with_allowed_origins(move c: McpConfig, origins: Vec<str>) -> McpConfig {
+    c.allowed_origins = origins.clone()
+    c
+}

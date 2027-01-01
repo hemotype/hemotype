@@ -1,0 +1,63 @@
+namespace realtime
+
+/// A chat message kept by the board.
+@derive(std.Json, Eq, Show, hemotype.Model)
+pub struct Message {
+    id: u64
+    @hemotype.Model(min_len: 1, max_len: 200, description: "Message text")
+    text: str
+}
+
+/// What a client sends to post a message.
+@derive(std.Json, Eq, Show, hemotype.Model)
+pub struct NewMessage {
+    @hemotype.Model(min_len: 1, max_len: 200, description: "Message text")
+    text: str
+}
+
+/// The SSE topic every posted message is published to.
+pub const TOPIC: str = "messages"
+
+/// Longest text a WebSocket client may send (the REST model carries the same limit in its schema).
+pub const MAX_TEXT: u64 = 200
+
+/// Why a plain text cannot be posted, or `""` when it can (the WebSocket path has no derived validation).
+pub fn text_problem(text: str) -> str {
+    if text.len() == 0 { return "text must not be empty" }
+    if text.len() > MAX_TEXT { return "text must have at most 200 bytes" }
+    ""
+}
+
+/// Keeps the recent messages and announces each new one to live subscribers.
+pub shareable service Board {
+    /// Store a validated text and publish it to the `messages` topic.
+    fn post(text: str) -> Message
+
+    /// The newest `limit` messages, oldest first.
+    fn recent(limit: u64) -> Vec<Message>
+}
+
+/// In memory, newest 100 messages; publishes through whatever `http.SseHub` is provided.
+pub layer Board.Hub: Board needs { http.SseHub } {
+    let store: std.sync.Shared<std.sync.Mutex<Vec<Message>>> = std.sync.Shared.new_mutex<Vec<Message>>([])
+
+    fn post(text: str) -> Message {
+        let made = std.sync.Shared.with_mutex(store, { mut all =>
+            let m = Message { id: all.len() + 1, text: text.clone() }
+            all.push(m.clone())
+            m
+        })
+        let n = http.SseHub.publish(TOPIC, http.SseFrame { event: "message", id: "${made.id}", data: std.json.encode(made.clone()) })
+        let _ = n
+        made
+    }
+
+    fn recent(limit: u64) -> Vec<Message> {
+        std.sync.Shared.with_mutex(store, { all =>
+            let out: Vec<Message> = []
+            let from = if all.len() > limit { all.len() - limit } else { 0u64 }
+            for i in from..all.len() { out.push(all[i].clone()) }
+            out
+        })
+    }
+}

@@ -1,0 +1,83 @@
+namespace hemotype.docs
+
+/// Version of the Hemotype docs package.
+pub fn version() -> str { "0.1.0" }
+
+/// Settings of the generated pages.
+///
+/// `try_it` adds a request form per operation, `script` references the optional `app.js`,
+/// `mcp_path` (empty = off) adds an "MCP tool" panel, `base_url` (empty = use the first server of
+/// the document, else the `$BASE_URL` shell variable) prefixes the curl samples.
+@derive(Eq, Show)
+pub struct DocsConfig {
+    pub title: str,
+    pub docs_path: str,
+    pub reference_path: str,
+    pub openapi_path: str,
+    pub try_it: bool,
+    pub script: bool,
+    pub mcp_path: str,
+    pub base_url: str,
+}
+
+/// The default settings for an API called `title`.
+pub fn DocsConfig.new(title: str) -> DocsConfig {
+    DocsConfig {
+        title: title.clone(),
+        docs_path: "/docs",
+        reference_path: "/reference",
+        openapi_path: "/openapi.json",
+        try_it: true,
+        script: true,
+        mcp_path: "",
+        base_url: "",
+    }
+}
+
+/// Sets the page title.
+pub fn DocsConfig.with_title(move c: DocsConfig, title: str) -> DocsConfig {
+    c.title = title.clone()
+    c
+}
+
+/// Sets the path of the interactive page (default `/docs`).
+pub fn DocsConfig.with_docs_path(move c: DocsConfig, path: str) -> DocsConfig {
+    c.docs_path = path.clone()
+    c
+}
+
+/// Sets the path of the reference page (default `/reference`).
+pub fn DocsConfig.with_reference_path(move c: DocsConfig, path: str) -> DocsConfig {
+    c.reference_path = path.clone()
+    c
+}
+
+/// Sets the path of the raw OpenAPI JSON (default `/openapi.json`).
+pub fn DocsConfig.with_openapi_path(move c: DocsConfig, path: str) -> DocsConfig {
+    c.openapi_path = path.clone()
+    c
+}
+
+/// Turns the per-operation request forms on or off.
+pub fn DocsConfig.with_try_it(move c: DocsConfig, on: bool) -> DocsConfig {
+    c.try_it = on
+    c
+}
+
+/// Turns the optional `app.js` reference on or off.
+pub fn DocsConfig.with_script(move c: DocsConfig, on: bool) -> DocsConfig {
+    c.script = on
+    c
+}
+
+/// Sets the MCP endpoint path; an empty path hides the MCP panels.
+pub fn DocsConfig.with_mcp_path(move c: DocsConfig, path: str) -> DocsConfig {
+    c.mcp_path = path.clone()
+    c
+}
+
+/// Sets the base URL used by curl samples.
+pub fn DocsConfig.with_base_url(move c: DocsConfig, url: str) -> DocsConfig {
+    c.base_url = url.clone()
+    c
+}

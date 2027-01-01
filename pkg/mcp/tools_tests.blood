@@ -1,0 +1,130 @@
+namespace hemotype.mcp
+
+test "tools: one per operation, hidden skipped, search first" {
+    let list = tools(sample(), McpConfig.new())
+    assert list.len() == 6
+    assert list[0].name == "search"
+    assert list[1].name == "listNotes"
+    assert list[5].name == "deleteNote"
+}
+
+test "tools: search can be turned off" {
+    let list = tools(sample(), McpConfig.new().with_search_tool(false))
+    assert list.len() == 5
+    assert list[0].name == "listNotes"
+}
+
+test "tools: include and exclude use operation ids" {
+    let only = tools(sample(), McpConfig.new().with_search_tool(false).with_include(["getNote", "createNote"]))
+    assert only.len() == 2
+    assert only[1].name == "createNote"
+    let rest = tools(sample(), McpConfig.new().with_search_tool(false).with_exclude(["getNote"]))
+    assert rest.len() == 4
+}
+
+test "tools: names are sanitized and collisions get a suffix" {
+    let doc = sample()
+    let a = hemotype.schema.Operation.new("get", "/a")
+    a.operation_id = "notes/export v2"
+    let b = hemotype.schema.Operation.new("get", "/b")
+    b.operation_id = "notes export v2"
+    let c = hemotype.schema.Operation.new("get", "/c")
+    c.operation_id = "search"
+    let d = hemotype.schema.Operation.new("get", "/d")
+    doc.operations.push(a)
+    doc.operations.push(b)
+    doc.operations.push(c)
+    doc.operations.push(d)
+    let list = tools(doc, McpConfig.new())
+    assert list.len() == 10
+    assert list[6].name == "notes_export_v2"
+    assert list[7].name == "notes_export_v2_2"
+    assert list[8].name == "search_2"
+    assert list[9].name == "get__d"
+}
+
+test "tools: long names are cut to 64 characters" {
+    let doc = hemotype.schema.OpenApi.new(hemotype.schema.Info.new("T", "1"))
+    let op = hemotype.schema.Operation.new("get", "/x")
+    let long = ""
+    for _ in 0..80 { long.push("a") }
+    op.operation_id = long.clone()
+    doc.operations.push(op)
+    let twin = hemotype.schema.Operation.new("get", "/y")
+    twin.operation_id = long
+    doc.operations.push(twin)
+    let list = tools(doc, McpConfig.new().with_search_tool(false))
+    assert list[0].name.len() == 64
+    assert list[1].name.len() == 64
+    assert list[1].name != list[0].name
+}
+
+test "tools: description joins summary, description and the documented errors" {
+    let t = find_tool(tools(sample(), McpConfig.new()), "getNote")
+    assert t.description == "Read one note\n\nReturns a single note by its numeric id.\n\nErrors: 404 Not Found, 409 Conflict"
+    assert t.title == "Read one note"
+    let c = find_tool(tools(sample(), McpConfig.new()), "createNote")
+    assert c.description == "Create a note\n\nErrors: 422 Unprocessable Entity"
+}
+
+test "tools: input schema is self-contained with params, body and defs" {
+    let g = find_tool(tools(sample(), McpConfig.new()), "getNote")
+    assert g.input_schema_json == r##"{"type":"object","properties":{"id":{"type":"integer"},"X-Trace":{"type":"string"}},"required":["id"]}"##
+    let c = find_tool(tools(sample(), McpConfig.new()), "createNote")
+    assert c.input_schema_json == r##"{"type":"object","properties":{"body":{"$ref":"#/$defs/NewNote"}},"required":["body"],"$defs":{"NewNote":{"type":"object","properties":{"title":{"type":"string"}},"required":["title"]}}}"##
+    let l = find_tool(tools(sample(), McpConfig.new()), "listNotes")
+    assert l.input_schema_json == r##"{"type":"object","properties":{"tag":{"type":"array","items":{"type":"string"}},"limit":{"type":"integer"}}}"##
+}
+
+test "tools: defs include transitive components and nothing else" {
+    let p = find_tool(tools(sample(), McpConfig.new()), "replaceNote")
+    assert p.input_schema_json.contains("\"NewNote\"")
+    assert !p.input_schema_json.contains("Unused")
+    assert !p.input_schema_json.contains("components/schemas")
+    let n = find_tool(tools(sample(), McpConfig.new()), "getNote")
+    assert n.output_schema_json == r##"{"type":"object","$ref":"#/$defs/Note","$defs":{"Note":{"type":"object","properties":{"id":{"type":"integer"},"title":{"type":"string"},"author":{"$ref":"#/$defs/Author"}},"required":["id","title"]},"Author":{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}}}"##
+}
+
+test "tools: output schema only for object responses" {
+    let list = tools(sample(), McpConfig.new())
+    assert find_tool(list, "listNotes").output_schema_json == ""
+    assert find_tool(list, "deleteNote").output_schema_json == ""
+    assert find_tool(list, "createNote").output_schema_json != ""
+}
+
+test "tools: an operation without parameters accepts only an empty object" {
+    let list = tools(sample(), McpConfig.new())
+    assert find_tool(list, "search").input_schema_json.contains("\"query\"")
+    let doc = hemotype.schema.OpenApi.new(hemotype.schema.Info.new("T", "1"))
+    let op = hemotype.schema.Operation.new("get", "/ping")
+    op.operation_id = "ping"
+    doc.operations.push(op)
+    let t = tools(doc, McpConfig.new().with_search_tool(false))[0].clone()
+    assert t.input_schema_json == "{\"type\":\"object\",\"additionalProperties\":false}"
+    assert t.description == "get /ping"
+}
+
+test "tools: annotations follow the HTTP method" {
+    let list = tools(sample(), McpConfig.new())
+    let get = find_tool(list, "getNote")
+    assert get.read_only && !get.destructive && get.idempotent && !get.open_world
+    let post = find_tool(list, "createNote")
+    assert !post.read_only && !post.destructive && !post.idempotent
+    let put = find_tool(list, "replaceNote")
+    assert !put.read_only && put.destructive && put.idempotent
+    let del = find_tool(list, "deleteNote")
+    assert !del.read_only && del.destructive && del.idempotent
+    let s = find_tool(list, "search")
+    assert s.read_only && !s.open_world
+}
+
+test "tools: every tool JSON parses and carries annotations" {
+    for t in tools(sample(), McpConfig.new()) {
+        let j = t.to_json()
+        assert parses(j)
+        assert j.contains("\"annotations\":{")
+        assert j.contains("\"openWorldHint\":false")
+    }
+    let g = find_tool(tools(sample(), McpConfig.new()), "deleteNote").to_json()
+    assert g.contains("\"readOnlyHint\":false,\"destructiveHint\":true,\"idempotentHint\":true")
+}

@@ -1,0 +1,10 @@
+Package {
+    name: "hemotype.auth"
+    version: "0.1.0"
+    caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "jwt", source: .Blood }
+        Dep { name: "crypto", source: .Blood }
+    ]
+}

@@ -1,0 +1,22 @@
+# Dev stack: ONE container for the app. Postgres is expected as the container postgres_db
+# on the external network trackhub-net (see examples/notes/README.md).
+#   PGPASSWORD=... podman-compose -f examples/notes/compose.yaml up --build
+# The app creates the database hemotype_notes at startup when it is missing.
+services:
+  notes:
+    build:
+      context: ../..
+      dockerfile: examples/notes/Containerfile
+    environment:
+      DATABASE_URL: postgres://postgres:${PGPASSWORD:?set PGPASSWORD to the Postgres password}@postgres_db:5432/hemotype_notes
+      HEMOTYPE_HOST: 0.0.0.0
+      HEMOTYPE_PORT: "8000"
+    ports:
+      - "8461:8000"
+    networks:
+      - trackhub-net
+
+networks:
+  trackhub-net:
+    external: true
+    name: trackhub-net

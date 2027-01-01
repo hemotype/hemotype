@@ -1,0 +1,145 @@
+namespace hemotype
+
+test "secure: deny by default matrix with JWT and API key" {
+    let spec = ig_spec().security(ig_auth())
+    provide { crypto.Unaudited, std.sys.Clock.Live, IgNotes.Mem, IgNotes.Http.App, SecureApp(move spec) } {
+        assert http.call(.Get, "/ping").status == 200
+        assert http.call(.Get, "/openapi.json").status == 200
+        assert http.call(.Get, "/health").status == 200
+        let none = http.call(.Get, "/me")
+        assert none.status == 401
+        assert none.header("WWW-Authenticate") is .Some(_)
+        assert none.content_type.starts_with("application/problem+json")
+        assert http.call(.Get, "/me", "Authorization: Bearer nonsense").status == 401
+        assert http.call(.Get, "/me", "X-API-Key: wrong").status == 401
+        let t = ig_token("read")
+        assert http.call(.Get, "/me", "Authorization: Bearer ${t}").status == 200
+        assert http.call(.Get, "/notes/7", "Authorization: Bearer ${t}").status == 200
+        let nowrite = http.call(.Post, "/notes", "Authorization: Bearer ${t}\r\nContent-Type: application/json", "{\"title\":\"milk\",\"priority\":2}")
+        assert nowrite.status == 403
+        let w = ig_token("write")
+        assert http.call(.Post, "/notes", "Authorization: Bearer ${w}\r\nContent-Type: application/json", "{\"title\":\"milk\",\"priority\":2}").status == 201
+        assert http.call(.Get, "/notes/7", "X-API-Key: k-read").status == 200
+        assert http.call(.Post, "/notes", "X-API-Key: k-read\r\nContent-Type: application/json", "{\"title\":\"milk\",\"priority\":2}").status == 403
+        assert http.call(.Post, "/notes", "X-API-Key: k-all\r\nContent-Type: application/json", "{\"title\":\"milk\",\"priority\":2}").status == 201
+        let bad = http.call(.Post, "/notes", "X-API-Key: k-all\r\nContent-Type: application/json", "{\"title\":\"m\",\"priority\":9}")
+        assert bad.status == 422
+    }
+}
+
+test "secure: App with security configured fails closed" {
+    let spec = ig_spec().security(ig_auth())
+    provide { IgNotes.Mem, IgNotes.Http.App, App(move spec) } {
+        let r = http.call(.Get, "/ping")
+        assert r.status == 500
+        assert !ig_body(r).contains("SecureApp")
+        assert ig_body(r).contains("not configured correctly")
+        assert http.call(.Get, "/me").status == 500
+    }
+}
+
+test "secure: openapi security sections and responses" {
+    let spec = ig_spec().security(ig_auth().password_flow("/token", [("read", "Read notes")]))
+        .rate_limits(RateLimitConfig.new(5, 5).route(.Post, "/notes", 1, 1).rules())
+    let doc = build_openapi(spec)?
+    assert doc.security_schemes.len() == 2
+    assert doc.security_schemes[0].kind == "oauth2"
+    assert doc.security_schemes[0].flows[0].token_url == "/token"
+    assert doc.security_schemes[1].kind == "apiKey"
+    assert doc.security.len() == 2
+    let ping = doc.find("get", "/ping")
+    assert ping is .Some(_)
+    let json = doc.to_json()
+    assert json.contains("\"securitySchemes\"")
+    assert json.contains("\"bearerFormat\"") == false
+    let get = doc.find("get", "/notes/{id}") ?? hemotype.schema.Operation.new("", "")
+    assert get.security.len() == 2
+    assert get.security[0].scopes == ["read"]
+    let ids: Vec<str> = []
+    for r in get.responses { ids.push(r.status.clone()) }
+    assert ids.contains("401")
+    assert ids.contains("403")
+    let pingop = ping ?? hemotype.schema.Operation.new("", "")
+    assert pingop.security_override
+    assert pingop.security.len() == 0
+    let post = doc.find("post", "/notes") ?? hemotype.schema.Operation.new("", "")
+    let pids: Vec<str> = []
+    for r in post.responses { pids.push(r.status.clone()) }
+    assert pids.contains("429")
+    assert ids.contains("429")
+    assert doc.to_json().contains("Retry-After")
+}
+
+test "secure: bearer scheme documents JWT" {
+    let doc = build_openapi(ig_spec().security(ig_auth()))?
+    assert doc.security_schemes[0].scheme == "bearer"
+    assert doc.security_schemes[0].bearer_format == "JWT"
+    assert doc.to_json().contains("\"bearerFormat\":\"JWT\"")
+}
+
+priv fn sec_bare_spec() -> Spec {
+    Spec.new("Bare").security(ig_auth())
+}
+
+test "secure: uncontracted routes are denied by default and public_prefix opens them" {
+    // the spec lists no operations, so every route of the service is outside the contract
+    let spec = sec_bare_spec().public_prefix("/notes")
+    provide { crypto.Unaudited, std.sys.Clock.Live, IgNotes.Mem, IgNotes.Http.App, SecureApp(move spec) } {
+        assert http.call(.Get, "/notes/7").status == 200
+        assert http.call(.Get, "/me").status == 401
+        assert http.call(.Get, "/notesx/7").status == 404
+    }
+}
+
+test "secure: scopes_for_prefix asks scopes for uncontracted routes and the longest prefix wins" {
+    let spec = sec_bare_spec().scopes_for_prefix("/notes", ["write"]).public_prefix("/notes/7")
+    provide { crypto.Unaudited, std.sys.Clock.Live, IgNotes.Mem, IgNotes.Http.App, SecureApp(move spec) } {
+        let r = ig_token("read")
+        let w = ig_token("write")
+        assert http.call(.Get, "/notes/7").status == 200
+        assert http.call(.Get, "/notes/8").status == 401
+        assert http.call(.Get, "/notes/8", "Authorization: Bearer ${r}").status == 403
+        assert http.call(.Get, "/notes/8", "Authorization: Bearer ${w}").status != 401
+        // no rule: any valid credential passes
+        assert http.call(.Get, "/me", "Authorization: Bearer ${r}").status == 200
+    }
+}
+
+priv fn sec_dg_nonce(challenge: str) -> str {
+    let start = std.text.find(challenge, "nonce=\"") ?? 0
+    let tail = challenge[start + 7..challenge.len()]
+    tail[0..(std.text.find(tail, "\"") ?? 0)].clone()
+}
+
+priv fn sec_dg_cfg() -> hemotype.auth.AuthConfig {
+    let users: Vec<hemotype.auth.DigestUser> = [hemotype.auth.DigestUser { user: "ada", ha1: hemotype.auth.digest_ha1("ada", "api", "pw"), scopes: ["read"] }]
+    hemotype.auth.AuthConfig.new().digest("dg", "api", hemotype.auth.JwtVerifier { secret: IG_SECRET, issuer: "" }, users)
+}
+
+priv fn sec_dg_header(nonce: str, nc: str) -> str {
+    let ha1 = hemotype.auth.digest_ha1("ada", "api", "pw")
+    let ha2 = std.enc.hex_str(std.crypto.sha256("GET:/me"))
+    let response = std.enc.hex_str(std.crypto.sha256("${ha1}:${nonce}:${nc}:cn:auth:${ha2}"))
+    "Authorization: Digest username=\"ada\", realm=\"api\", nonce=\"${nonce}\", uri=\"/me\", qop=auth, nc=${nc}, cnonce=\"cn\", response=\"${response}\", algorithm=SHA-256"
+}
+
+test "secure: SecureAppLedger refuses a replayed Digest nc and plain SecureApp fails closed" {
+    let spec = ig_spec().security(sec_dg_cfg())
+    provide { crypto.Unaudited, std.sys.Clock.Live, hemotype.auth.NonceLedger.Memory(10), IgNotes.Mem, IgNotes.Http.App, SecureAppLedger(move spec) } {
+        let ch = http.call(.Get, "/me")
+        assert ch.status == 401
+        let nonce = sec_dg_nonce(ch.header("WWW-Authenticate") ?? "")
+        assert nonce.len() > 0
+        assert http.call(.Get, "/me", sec_dg_header(nonce, "00000001")).status == 200
+        assert http.call(.Get, "/me", sec_dg_header(nonce, "00000001")).status == 401
+        assert http.call(.Get, "/me", sec_dg_header(nonce, "00000002")).status == 200
+    }
+    let plain = ig_spec().security(sec_dg_cfg())
+    provide { crypto.Unaudited, std.sys.Clock.Live, IgNotes.Mem, IgNotes.Http.App, SecureApp(move plain) } {
+        let r = http.call(.Get, "/me")
+        assert r.status == 500
+        assert !ig_body(r).contains("SecureAppLedger")
+    }
+    let line = app_build_with(ig_spec().security(sec_dg_cfg()), true, false).error
+    assert line.contains("SecureAppLedger")
+}

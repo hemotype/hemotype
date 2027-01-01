@@ -1,0 +1,16 @@
+$ blood check
+[check] rejected missing_provider: layer `ce_app.S.Http.App` needs `ce_app.S`, which nothing
+  provides here — add a layer for `ce_app.S` to the same `provide { ... }`, or write `needs {
+  ce_app.S }` on the enclosing definition and provide it one level up (ce_app.main) at
+  app/main.blood:14:5 (expr 0)
+  --> app/main.blood:14:5
+   |
+14 |     provide { S.Http.App } {
+15 |         0
+16 |     }
+  hint: layer `ce_app.S.Http.App` needs `ce_app.S`, which nothing provides here: add a layer for
+    `ce_app.S` to the same `provide { ... }` (`provide { ce_app.S = MyLayer }` when one layer serves
+    several services), or declare `needs { ce_app.S }` on the enclosing function and provide it one
+    level up
+error: 1 definition(s) refused
+

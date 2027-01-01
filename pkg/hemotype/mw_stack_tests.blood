@@ -1,0 +1,42 @@
+namespace hemotype
+
+/// User-written wrapping layer: appends its name to `X-Order` after the inner app answered.
+layer MwTagA: http.App needs { http.App } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
+    fn handle(mut req: http.Request) -> http.Response {
+        let r = http.App.handle(mut req)
+        let seen = r.header("X-Order") ?? ""
+        r.with_header("X-Order", if seen.len() == 0 { "A" } else { "${seen},A" })
+    }
+}
+
+/// Second user-written layer, same shape.
+layer MwTagB: http.App needs { http.App } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
+    fn handle(mut req: http.Request) -> http.Response {
+        let r = http.App.handle(mut req)
+        let seen = r.header("X-Order") ?? ""
+        r.with_header("X-Order", if seen.len() == 0 { "B" } else { "${seen},B" })
+    }
+}
+
+test "custom layers stack so the last in provide is the outermost" {
+    provide { MwBase, MwTagA, MwTagB } {
+        let r = http.call(.Get, "/hello")
+        // inner answers first, so the innermost layer writes first
+        assert r.header("X-Order") == .Some("A,B")
+    }
+    provide { MwBase, MwTagB, MwTagA } {
+        assert http.call(.Get, "/hello").header("X-Order") == .Some("B,A")
+    }
+}
+
+test "built-in layers mix with user layers" {
+    provide { std.sys.Clock.Test, MwBase, MwTagA, Gzip(GzipConfig.default()), RateLimit(RateLimitConfig.new(5, 5)), MwTagB } {
+        let r = http.call(.Get, "/big", "Accept-Encoding: gzip")
+        assert r.status == 200
+        assert r.header("Content-Encoding") == .Some("gzip")
+        assert r.header("X-Order") == .Some("A,B")
+        assert r.header("RateLimit-Limit") == .Some("5")
+    }
+}

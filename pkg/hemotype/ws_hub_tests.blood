@@ -1,0 +1,45 @@
+namespace hemotype
+
+test "ws hub: publish reaches the other sessions of the room only" {
+    provide { WsHub.Memory(8) } {
+        let a = WsHub.open()
+        let b = WsHub.open()
+        let c = WsHub.open()
+        WsHub.join(a, "room")
+        WsHub.join(b, "room")
+        WsHub.join(b, "room")
+        WsHub.join(c, "other")
+        assert WsHub.members("room") == 2
+        assert WsHub.publish("room", "hi", a) == 1
+        assert WsHub.take(a) == []
+        assert WsHub.take(b) == ["hi"]
+        assert WsHub.take(b) == []
+        assert WsHub.take(c) == []
+        assert WsHub.publish("room", "all", 0) == 2
+        WsHub.leave(b, "room")
+        assert WsHub.publish("room", "late", 0) == 1
+        WsHub.close(a)
+        assert WsHub.members("room") == 0
+        assert WsHub.publish("room", "none", 0) == 0
+    }
+}
+
+test "ws hub: a full queue drops the oldest text and counts it" {
+    provide { WsHub.Memory(3) } {
+        let a = WsHub.open()
+        WsHub.join(a, "r")
+        for i in 0..5 { let _ = WsHub.publish("r", "m$i", 0) }
+        assert WsHub.dropped(a) == 2
+        assert WsHub.take(a) == ["m2", "m3", "m4"]
+    }
+}
+
+test "ws hub: receive_within on a finished in-memory script answers its close" {
+    provide { std.sys.Net.Live, std.sys.Clock.Live } {
+    let ws = WebSocket.memory(1024, "", [], 0)
+    let r = ws.receive_within(10)
+    let ended = r is .Some(WsMessage.Close { .. })
+    let _ = ws.finish()
+    assert ended
+    }
+}

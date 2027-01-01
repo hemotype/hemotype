@@ -1,0 +1,67 @@
+namespace hemotype.docs
+
+test "try_request encodes path parameters" {
+    let fields: Vec<(str, str)> = [("operation", "getNote"), ("p.path.id", "a b/c")]
+    let r = try_request(fixture(), fields, "")?
+    assert r.method == "GET"
+    assert r.target == "/notes/a%20b%2Fc"
+}
+
+test "try_request builds query with repeated array keys and headers" {
+    let fields: Vec<(str, str)> = [("operation", "getNote"), ("p.path.id", "7"), ("p.query.tag", "a, b"), ("p.query.view", "long"), ("p.header.X-Trace", "abc")]
+    let r = try_request(fixture(), fields, "")?
+    assert r.target == "/notes/7?view=long&tag=a&tag=b"
+    assert has(r.headers, "X-Trace: abc")
+}
+
+test "bearer header only for secured operations" {
+    let secured: Vec<(str, str)> = [("operation", "getNote"), ("p.path.id", "1")]
+    let a = try_request(fixture(), secured, "tok")?
+    assert has(a.headers, "Authorization: Bearer tok")
+    let open: Vec<(str, str)> = [("operation", "health")]
+    let b = try_request(fixture(), open, "tok")?
+    assert has(b.headers, "Authorization") == false
+    let c = try_request(fixture(), secured, "")?
+    assert has(c.headers, "Authorization") == false
+}
+
+test "body sets the content type" {
+    let fields: Vec<(str, str)> = [("operation", "createNote"), ("body", "{\"id\":1}")]
+    let r = try_request(fixture(), fields, "")?
+    assert r.method == "POST"
+    assert r.body == "{\"id\":1}"
+    assert has(r.headers, "Content-Type: application/json")
+    let none: Vec<(str, str)> = [("operation", "createNote")]
+    let e = try_request(fixture(), none, "")?
+    assert has(e.headers, "Content-Type") == false
+}
+
+test "try_request errors" {
+    let unknown: Vec<(str, str)> = [("operation", "nope")]
+    assert (try try_request(fixture(), unknown, "")) is .Err(_)
+    let missing: Vec<(str, str)> = [("operation", "getNote")]
+    assert (try try_request(fixture(), missing, "")) is .Err(_)
+    let none: Vec<(str, str)> = []
+    assert (try try_request(fixture(), none, "")) is .Err(_)
+}
+
+test "render_try_result escapes and pretty prints" {
+    let req = TryRequest { method: "GET", target: "/notes/7?x=<b>", headers: "", body: "" }
+    let page = render_try_result(fixture(), cfg(), req, 200u16, "application/json", "{\"a\":\"<script>x</script>\",\"b\":[1]}")
+    assert has(page, "<script>x") == false
+    assert has(page, "&lt;script&gt;x&lt;/script&gt;")
+    assert has(page, "x=&lt;b&gt;")
+    assert has(strip_tags(page), "curl -X GET")
+    assert has(page, "href=\"/docs#op-getNote\"")
+    assert has(page, "class=\"st s2\"")
+    assert has(page, "\n")
+}
+
+test "render_try_result keeps non-json bodies as text" {
+    let req = TryRequest { method: "POST", target: "/nowhere", headers: "Content-Type: application/json", body: "{}" }
+    let page = render_try_result(fixture(), cfg(), req, 500u16, "text/plain", "<oops>")
+    assert has(page, "&lt;oops&gt;")
+    assert has(page, "class=\"st s5\"")
+    assert has(page, "href=\"/docs\"")
+    assert has(strip_tags(page), "-d &#39;{}&#39;")
+}

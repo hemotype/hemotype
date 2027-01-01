@@ -1,0 +1,180 @@
+namespace hemotype.cli
+
+// Every file `hemotype new` writes lives in this file as a string constant. `@NAME@` is replaced by
+// the project name. The app and test templates use the hemotype API (`hemotype.Spec`, `hemotype.App`,
+// `hemotype.run`, `hemotype.Model`, `hemotype.Api`) as described in the `hemotype` package README; when that API changes, fix it here and nowhere else.
+
+priv const TPL_APP: str = r#"namespace @NAME@
+
+/// An item kept by the API.
+@derive(std.Json, Eq, Show, hemotype.Model)
+pub struct Item {
+    id: u64
+    @hemotype.Model(min_len: 1, max_len: 80, description: "Display name")
+    name: str
+}
+
+/// What a client sends to create an item.
+@derive(std.Json, hemotype.Model)
+pub struct NewItem {
+    @hemotype.Model(min_len: 1, max_len: 80, description: "Display name")
+    name: str
+}
+
+/// Items of the API.
+@derive(http.Api, hemotype.ApiMeta)
+pub service Items {
+    /// List every item.
+    @http.get(path: "/items")
+    fn list() -> Vec<Item>
+
+    /// Read one item.
+    @http.get(path: "/items/{id}")
+    fn get(id: u64) -> Item fails { std.NotFound }
+
+    /// Create an item.
+    @http.post(path: "/items", status: 201)
+    @http.body(item)
+    fn create(item: NewItem) -> Item
+}
+
+/// Keeps the items in memory; swap this layer for a database one later.
+pub layer Items.Memory: Items {
+    let items: std.sync.Shared<std.sync.Mutex<Vec<Item>>> = std.sync.Shared.new_mutex<Vec<Item>>([])
+
+    fn list() -> Vec<Item> {
+        std.sync.Shared.with_mutex(items, { all => all.clone() })
+    }
+
+    fn get(id: u64) -> Item fails { std.NotFound } {
+        let found = std.sync.Shared.with_mutex(items, { all => all.find({ i => i.id == id }) })
+        found ?? fail std.NotFound {}
+    }
+
+    fn create(item: NewItem) -> Item {
+        std.sync.Shared.with_mutex(items, { mut all =>
+            let made = Item { id: all.len() + 1, name: item.name.clone() }
+            all.push(made.clone())
+            made
+        })
+    }
+}
+
+/// The API description shared by the server and the tests.
+pub fn spec() -> hemotype.Spec {
+    hemotype.Spec.new("@NAME@")
+        .version("0.1.0")
+        .api(Items.Http.contract(), Items.Api.meta())
+}
+
+/// `run_with` serves the app and answers the `openapi`, `routes` and `gen ts` commands of the `hemotype` tool.
+pub fn main() -> u8 needs { std.sys.Host } {
+    try {
+        // `std.tasks.PoolTasks` runs the reactors of `--workers N`; the other layers are your app.
+        provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, Items.Memory, Items.Http.App, hemotype.App(move spec()) } {
+            hemotype.run_with(spec(), 8000)?
+        }
+        0
+    } catch {
+        std.sys.IoError { .. } => 1
+    }
+}
+"#
+
+priv const TPL_TESTS: str = r##"namespace @NAME@
+
+test "creates and reads an item" {
+    provide { Items.Memory, Items.Http.App, hemotype.App(move spec()) } {
+        let made = http.call(.Post, "/items", "Content-Type: application/json", r#"{"name":"first"}"#)
+        assert made.status == 201
+        let read = http.call(.Get, "/items/1")
+        assert read.status == 200
+        assert http.call(.Get, "/items/99").status == 404
+    }
+}
+
+test "rejects an empty name with 422" {
+    provide { Items.Memory, Items.Http.App, hemotype.App(move spec()) } {
+        let bad = http.call(.Post, "/items", "Content-Type: application/json", r#"{"name":""}"#)
+        assert bad.status == 422
+    }
+}
+
+test "serves the OpenAPI document" {
+    provide { Items.Memory, Items.Http.App, hemotype.App(move spec()) } {
+        assert http.call(.Get, "/openapi.json").status == 200
+    }
+}
+"##
+
+priv const TPL_README: str = r#"# @NAME@
+
+An API built with Hemotype.
+
+```sh
+hemotype dev       # build, run on http://127.0.0.1:8000 and rebuild on every change
+hemotype run       # release build, serve on 0.0.0.0:8000
+blood test        # run the tests
+hemotype openapi   # print the OpenAPI document
+hemotype gen ts    # write the TypeScript client to ./client
+hemotype skill install   # give your coding agent the Hemotype skill (.agents/skills/hemotype)
+```
+
+Open http://127.0.0.1:8000/docs while `hemotype dev` runs.
+"#
+
+priv const TPL_GITIGNORE: str = ".hemotype/\nclient/\n"
+
+priv const HTTP_DEP: str = "        Dep { name: \"http\", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }\n"
+
+priv const HEMOTYPE_CAPS: str = "caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]"
+
+priv const GRANTS: str = "    grants: [\n        Grant { via: [\"http\", \"schedule\"], source: .Blood, caps: [.Clock] }\n        Grant { via: [\"http\", \"tls\"], source: .Blood, caps: [.Fs] }\n        Grant { via: [\"http\", \"tls.io\"], source: .Blood, caps: [.Fs, .Net] }\n"
+
+// Transitive dependencies of the framework: a stand-alone project has to grant them itself (`blood pkg lock` lists them).
+priv const HEMOTYPE_GRANTS: str = "        Grant { via: [\"hemotype\", \"config\"], source: .Blood, caps: [.Env, .Fs] }\n        Grant { via: [\"hemotype\", \"otel\"], source: .Blood, caps: [.Clock, .Env, .Random] }\n        Grant { via: [\"hemotype\", \"otel.http\"], source: .Blood, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }\n        Grant { via: [\"hemotype\", \"otel.http\", \"log\"], source: .Blood, caps: [.Clock, .Env, .Fs, .Stdio] }\n"
+
+priv fn tpl_hemotype_dep(source: Source) -> str {
+    let src = match source {
+        .Git { url, tag } => "source: .Git { url: \"$url\", tag: \"$tag\", path: \"pkg/hemotype\" }, "
+        .Path { dir } => "source: .Path { path: \"$dir\" }, "
+        _ => ""
+    }
+    "        Dep { name: \"hemotype\", ${src}${HEMOTYPE_CAPS} }\n"
+}
+
+/// The `package.blood` text for `name`. A workspace member leaves the grants to `workspace.blood`;
+/// a stand-alone package carries them itself.
+pub fn package_text(name: str, source: Source) -> str {
+    let workspace = source is .Workspace || source is .Auto
+    let s = "Package {\n    name: \"$name\"\n    version: \"0.1.0\"\n    entry: \"$name.main\"\n"
+    s.push("    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]\n")
+    s.push("    deps: [\n")
+    s.push(HTTP_DEP)
+    s.push(tpl_hemotype_dep(source))
+    s.push("    ]\n")
+    if !workspace {
+        s.push(GRANTS)
+        match source {
+            .Git { url, tag: _ } => {
+                s.push(HEMOTYPE_GRANTS)
+                s.push("        Grant { via: [\"hemotype\", \"hemotype.auth\"], source: .Git { url: \"$url\", path: \"pkg/auth\" }, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }\n")
+            }
+            _ => {}
+        }
+        s.push("    ]\n")
+    }
+    s.push("}\n")
+    s
+}
+
+/// The files `hemotype new NAME` writes, as (relative path, contents), in a fixed order.
+pub fn scaffold_files(name: str, source: Source) -> Vec<(str, str)> {
+    let files: Vec<(str, str)> = []
+    files.push(("package.blood", package_text(name, source)))
+    files.push(("$name.blood", std.text.replace(TPL_APP, "@NAME@", name)))
+    files.push(("${name}_tests.blood", std.text.replace(TPL_TESTS, "@NAME@", name)))
+    files.push(("README.md", std.text.replace(TPL_README, "@NAME@", name)))
+    files.push((".gitignore", TPL_GITIGNORE.clone()))
+    files
+}

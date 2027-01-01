@@ -1,0 +1,32 @@
+namespace hemotype.cli
+
+priv fn watch_skipped(name: str) -> bool {
+    name.starts_with(".") || name == "node_modules" || name == "client"
+}
+
+priv fn watch_walk(dir: str, rel: str, mut out: Vec<(str, u64)>) needs { std.sys.Fs } {
+    let entries = std.sys.Fs.list(dir) ?? []
+    for e in entries {
+        if watch_skipped(e.name) {
+            continue
+        }
+        let path = if rel.is_empty() { e.name.clone() } else { std.path.join(rel, e.name) }
+        if e.kind == .Dir {
+            watch_walk(std.path.join(dir, e.name), path, mut out)
+        } else if e.kind == .File && watched(path) {
+            match try std.sys.Fs.stat(std.path.join(dir, e.name)) {
+                .Ok(st) => out.push((path, st.modified.ns.to_u64()))
+                .Err(_) => ()
+            }
+        }
+    }
+}
+
+/// Every watched file under `root` with its modified time in nanoseconds, sorted by path.
+/// Folders starting with `.`, `node_modules` and `client` are skipped.
+pub fn scan(root: str) -> Vec<(str, u64)> needs { std.sys.Fs } {
+    let out: Vec<(str, u64)> = []
+    watch_walk(root, "", mut out)
+    out.sort_by({ (a: (str, u64), b: (str, u64)) -> std.Ordering => a.0.cmp(b.0) })
+    out
+}

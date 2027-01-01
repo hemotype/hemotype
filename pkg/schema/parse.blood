@@ -1,0 +1,196 @@
+namespace hemotype.schema
+
+/// A schema keyword or `$ref` target Hemotype does not support.
+@derive(Eq, Show)
+pub struct SchemaUnsupported {
+    pub keyword: str,
+}
+
+priv const REF_PREFIX: str = "#/components/schemas/"
+
+priv fn kind_of_type(name: str) -> Kind {
+    if name == "string" { .String }
+    else if name == "integer" { .Integer }
+    else if name == "number" { .Number }
+    else if name == "boolean" { .Bool }
+    else if name == "object" { .Object }
+    else if name == "array" { .Array }
+    else if name == "null" { .Null }
+    else { .Any }
+}
+
+priv fn number_text(v: std.json.Value) -> str {
+    if v.is_number() { v.encode() } else { "" }
+}
+
+priv fn count_of(v: std.json.Value) -> Option<u64> {
+    if v.is_number() { v.as_u64() } else { .None }
+}
+
+priv fn str_at(v: std.json.Value, i: u64) -> str {
+    if v.at_view(i) is .Some(item) {
+        item.as_str() ?? ""
+    } else {
+        ""
+    }
+}
+
+priv fn apply_type(mut s: Schema, v: std.json.Value) {
+    if v.is_str() {
+        s.kind = kind_of_type(v.as_str() ?? "")
+        return
+    }
+    if !v.is_array() {
+        return
+    }
+    let others = 0u64
+    let has_null = false
+    for i in 0..v.len() {
+        let name = str_at(v, i)
+        if name == "null" {
+            has_null = true
+        } else {
+            others = others + 1
+            s.kind = kind_of_type(name)
+        }
+    }
+    if others != 1 {
+        s.kind = .Any
+    }
+    if has_null {
+        if others == 0 {
+            s.kind = .Null
+        } else {
+            s.nullable = true
+        }
+    }
+}
+
+priv fn parse_raw_list(v: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if v.is_array() {
+        for i in 0..v.len() {
+            if v.at_view(i) is .Some(item) {
+                out.push(item.encode())
+            }
+        }
+    }
+    out
+}
+
+priv fn parse_branches(v: std.json.Value) -> Vec<Schema> fails { SchemaUnsupported } {
+    let out: Vec<Schema> = []
+    if v.is_array() {
+        for i in 0..v.len() {
+            if v.at_view(i) is .Some(item) {
+                out.push(parse_node(item)?)
+            }
+        }
+    }
+    out
+}
+
+priv fn parse_object_props(mut s: Schema, members: std.json.Value) fails { SchemaUnsupported } {
+    let std.json.Value.Object { keys, values } = members else { return }
+    for i in 0..keys.len() {
+        s.properties.push(Prop { name: keys[i].clone(), schema: parse_node(values[i])?, required: false })
+    }
+}
+
+priv fn mark_required(mut s: Schema, names: std.json.Value) {
+    if !names.is_array() {
+        return
+    }
+    for i in 0..names.len() {
+        let name = str_at(names, i)
+        let found = false
+        for p in mut s.properties {
+            if p.name == name {
+                p.required = true
+                found = true
+            }
+        }
+        if !found {
+            s.properties.push(Prop { name: name.clone(), schema: Schema.any(), required: true })
+        }
+    }
+}
+
+priv fn apply_keyword(mut s: Schema, key: str, v: std.json.Value) fails { SchemaUnsupported } {
+    if key == "type" { apply_type(mut s, v) }
+    else if key == "$$ref" {
+        let target = v.as_str() ?? ""
+        let name = std.text.strip_prefix(target, REF_PREFIX) ?? ""
+        if name.len() == 0 {
+            fail SchemaUnsupported { keyword: "$$ref" }
+        }
+        s.ref_name = name.clone()
+    }
+    else if key == "title" { s.title = v.as_str() ?? "" }
+    else if key == "description" { s.description = v.as_str() ?? "" }
+    else if key == "format" { s.format = v.as_str() ?? "" }
+    else if key == "properties" { parse_object_props(mut s, v)? }
+    else if key == "additionalProperties" {
+        if v.is_bool() {
+            s.extra = if v.as_bool() ?? true { .Allow } else { .Forbid }
+        } else if v.is_object() {
+            s.extra = .Typed
+            s.additional.push(parse_node(v)?)
+        }
+    }
+    else if key == "items" {
+        if v.is_object() {
+            s.items.push(parse_node(v)?)
+        }
+    }
+    else if key == "anyOf" { s.any_of = parse_branches(v)? }
+    else if key == "oneOf" { s.one_of = parse_branches(v)? }
+    else if key == "enum" {
+        s.enum_json = parse_raw_list(v)
+        if v.is_array() && v.len() == 0 {
+            s.extensions.push(("x-enum-empty", "true"))
+        }
+    }
+    else if key == "const" { s.const_json = v.encode() }
+    else if key == "minLength" { s.min_len = count_of(v) }
+    else if key == "maxLength" { s.max_len = count_of(v) }
+    else if key == "pattern" { s.pattern = v.as_str() ?? "" }
+    else if key == "minimum" { s.minimum = number_text(v) }
+    else if key == "maximum" { s.maximum = number_text(v) }
+    else if key == "exclusiveMinimum" { s.exclusive_minimum = number_text(v) }
+    else if key == "exclusiveMaximum" { s.exclusive_maximum = number_text(v) }
+    else if key == "multipleOf" { s.multiple_of = number_text(v) }
+    else if key == "minItems" { s.min_items = count_of(v) }
+    else if key == "maxItems" { s.max_items = count_of(v) }
+    else if key == "uniqueItems" { s.unique_items = v.as_bool() ?? false }
+    else if key == "default" { s.default_json = v.encode() }
+    else if key == "examples" { s.examples_json.append_cloned(parse_raw_list(v)) }
+    else if key == "example" { s.examples_json.push(v.encode()) }
+    else if key == "deprecated" { s.deprecated = v.as_bool() ?? false }
+    else if key == "readOnly" { s.read_only = v.as_bool() ?? false }
+    else if key == "writeOnly" { s.write_only = v.as_bool() ?? false }
+    else if std.text.starts_with(key, "x-") { s.extensions.push((key.clone(), v.encode())) }
+}
+
+priv fn parse_node(v: std.json.Value) -> Schema fails { SchemaUnsupported } {
+    let s = Schema.any()
+    let std.json.Value.Object { keys, values } = v else { return s }
+    for i in 0..keys.len() {
+        apply_keyword(mut s, keys[i], values[i])?
+    }
+    if keys.len() > 0 {
+        if v.get_view("required") is .Some(req) {
+            mark_required(mut s, req)
+        }
+    }
+    s
+}
+
+/// Parse a JSON Schema document (the 2020-12 keywords supported by the validator; see `pkg/schema/README.md`).
+///
+/// Unknown keywords are ignored; a missing `type` gives `Kind.Any`; `$ref` must point to
+/// `#/components/schemas/<Name>`. Numbers in constraints and raw JSON values keep their exact text.
+pub fn Schema.parse(text: str) -> Schema fails { std.json.Bad, SchemaUnsupported } {
+    let v = std.json.Value.parse(text)?
+    parse_node(v)?
+}

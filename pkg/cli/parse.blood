@@ -1,0 +1,346 @@
+namespace hemotype.cli
+
+/// Version printed by `hemotype --version`.
+pub const VERSION: str = "0.1.0"
+
+/// Where `hemotype new` takes the framework from.
+@derive(Eq, Show)
+pub enum Source {
+    /// Decide from the target folder: a workspace listing `examples/*` means `Workspace`.
+    Auto,
+    /// A member of the current Hemotype workspace; dependencies by name.
+    Workspace,
+    /// A Git checkout: `git:<url>@<tag>`.
+    Git { url: str, tag: str },
+    /// A local folder holding the framework package: `path:<dir>`.
+    Path { dir: str },
+}
+
+/// One parsed command line.
+@derive(Eq, Show)
+pub enum CliCommand {
+    Help,
+    Version,
+    New { name: str, dir: str, source: Source },
+    Dev { port: u16, entry: str },
+    Run { host: str, port: u16, workers: u32, entry: str },
+    OpenApi { out: str, pretty: bool, entry: str },
+    Routes { entry: str },
+    GenTs { out: str, entry: str },
+    /// `skill install`: write the bundled agent skill under `dir`.
+    SkillInstall { dir: str, claude: bool, force: bool },
+    /// `skill print`: print the bundled SKILL.md.
+    SkillPrint,
+    /// `doctor`: check this machine; `json` prints JSON; `port` is the port to probe.
+    Doctor { json: bool, port: u16 },
+    /// The command line is wrong; `message` says why.
+    Invalid { message: str },
+}
+
+priv struct Opts {
+    values: Vec<(str, str)>
+    flags: Vec<str>
+    positional: Vec<str>
+    error: str
+}
+
+priv fn has(list: [str], s: str) -> bool {
+    let found = false
+    for x in list {
+        if x == s {
+            found = true
+        }
+    }
+    found
+}
+
+priv fn parse_opts(args: [str], start: u64, valued: [str], plain: [str]) -> Opts {
+    let o = Opts { values: [], flags: [], positional: [], error: "" }
+    let i = start
+    while i < args.len() {
+        let a = args[i].clone()
+        if a.starts_with("--") {
+            let eq = a.find("=") ?? 0
+            let name = if eq > 0 { a[0..eq].clone() } else { a.clone() }
+            if has(valued, name) {
+                if eq > 0 {
+                    o.values.push((name, a[eq + 1..a.len()].clone()))
+                } else if i + 1 < args.len() {
+                    o.values.push((name, args[i + 1].clone()))
+                    i = i + 1
+                } else {
+                    o.error = "option $name needs a value"
+                }
+            } else if has(plain, a) {
+                o.flags.push(a)
+            } else {
+                o.error = "unknown option $a"
+            }
+        } else {
+            o.positional.push(a)
+        }
+        i = i + 1
+    }
+    o
+}
+
+priv fn opt_value(o: Opts, name: str, fallback: str) -> str {
+    let found = fallback.clone()
+    for kv in o.values {
+        if kv.0 == name {
+            found = kv.1.clone()
+        }
+    }
+    found
+}
+
+priv fn opt_number(o: Opts, name: str, fallback: u64, max: u64) -> Option<u64> {
+    let text = opt_value(o, name, "")
+    if text.is_empty() {
+        return .Some(fallback)
+    }
+    let n = std.num.parse_u64(text) catch { std.Malformed { .. } => max + 1, std.Overflow { .. } => max + 1 }
+    if n > max || n == 0 { .None } else { .Some(n) }
+}
+
+/// True when `name` can be a package name and namespace: lowercase letters, digits and `_`,
+/// starting with a letter.
+pub fn valid_name(name: str) -> bool {
+    if name.is_empty() {
+        return false
+    }
+    let ok = true
+    for k in 0..name.len() {
+        let b = name.byte(k)
+        let letter = b >= 97u8 && b <= 122u8
+        let digit = b >= 48u8 && b <= 57u8
+        if k == 0 && !letter {
+            ok = false
+        }
+        if !letter && !digit && b != 95u8 {
+            ok = false
+        }
+    }
+    ok
+}
+
+/// Parses `--source`: `workspace`, `git:<url>@<tag>` or `path:<dir>`.
+pub fn parse_source(text: str) -> Option<Source> {
+    if text.is_empty() {
+        return .Some(.Auto)
+    }
+    if text == "workspace" {
+        return .Some(.Workspace)
+    }
+    if text.starts_with("path:") && text.len() > 5 {
+        return .Some(.Path { dir: text[5..text.len()].clone() })
+    }
+    if text.starts_with("git:") {
+        let rest = text[4..text.len()].clone()
+        let at = rest.find("@") ?? 0
+        if at == 0 || at + 1 >= rest.len() {
+            return .None
+        }
+        return .Some(.Git { url: rest[0..at].clone(), tag: rest[at + 1..rest.len()].clone() })
+    }
+    .None
+}
+
+priv fn bad(message: str) -> CliCommand {
+    CliCommand.Invalid { message: message.clone() }
+}
+
+priv fn parse_new(args: [str]) -> CliCommand {
+    let o = parse_opts(args, 1, ["--dir", "--source"], [])
+    if !o.error.is_empty() {
+        return bad(o.error)
+    }
+    if o.positional.len() != 1 {
+        return bad("new takes exactly one NAME")
+    }
+    let name = o.positional[0].clone()
+    if !valid_name(name) {
+        return bad("invalid project name '$name': use lowercase letters, digits and _, starting with a letter")
+    }
+    let source = parse_source(opt_value(o, "--source", ""))
+    if source is .None {
+        return bad("invalid --source: use workspace, git:<url>@<tag> or path:<dir>")
+    }
+    CliCommand.New { name, dir: opt_value(o, "--dir", "."), source: source ?? .Auto }
+}
+
+priv fn parse_dev(args: [str]) -> CliCommand {
+    let o = parse_opts(args, 1, ["--port", "--entry"], [])
+    if !o.error.is_empty() {
+        return bad(o.error)
+    }
+    if !o.positional.is_empty() {
+        return bad("dev takes no positional arguments")
+    }
+    let port = opt_number(o, "--port", 8000, 65535)
+    if port is .None {
+        return bad("--port must be a number from 1 to 65535")
+    }
+    CliCommand.Dev { port: (port ?? 8000).to_u16(), entry: opt_value(o, "--entry", "") }
+}
+
+priv fn parse_run(args: [str]) -> CliCommand {
+    let o = parse_opts(args, 1, ["--host", "--port", "--workers", "--entry"], [])
+    if !o.error.is_empty() {
+        return bad(o.error)
+    }
+    if !o.positional.is_empty() {
+        return bad("run takes no positional arguments")
+    }
+    let port = opt_number(o, "--port", 8000, 65535)
+    if port is .None {
+        return bad("--port must be a number from 1 to 65535")
+    }
+    let auto = opt_value(o, "--workers", "") == "auto"
+    let workers: Option<u64> = if auto { Option.Some(0u64) } else { opt_number(o, "--workers", 1, 1024) }
+    if workers is .None {
+        return bad("--workers must be a number from 1 to 1024, or auto")
+    }
+    CliCommand.Run {
+        host: opt_value(o, "--host", "0.0.0.0"),
+        port: (port ?? 8000).to_u16(),
+        workers: (workers ?? 1).to_u32(),
+        entry: opt_value(o, "--entry", ""),
+    }
+}
+
+priv fn parse_openapi(args: [str]) -> CliCommand {
+    let o = parse_opts(args, 1, ["--out", "--entry"], ["--pretty"])
+    if !o.error.is_empty() {
+        return bad(o.error)
+    }
+    if !o.positional.is_empty() {
+        return bad("openapi takes no positional arguments")
+    }
+    CliCommand.OpenApi { out: opt_value(o, "--out", ""), pretty: o.flags.contains("--pretty"), entry: opt_value(o, "--entry", "") }
+}
+
+priv fn parse_routes(args: [str]) -> CliCommand {
+    let o = parse_opts(args, 1, ["--entry"], [])
+    if !o.error.is_empty() {
+        return bad(o.error)
+    }
+    if !o.positional.is_empty() {
+        return bad("routes takes no positional arguments")
+    }
+    CliCommand.Routes { entry: opt_value(o, "--entry", "") }
+}
+
+priv fn parse_gen(args: [str]) -> CliCommand {
+    if args.len() < 2 || args[1] != "ts" {
+        return bad("gen supports only: gen ts [--out DIR]")
+    }
+    let o = parse_opts(args, 2, ["--out", "--entry"], [])
+    if !o.error.is_empty() {
+        return bad(o.error)
+    }
+    if !o.positional.is_empty() {
+        return bad("gen ts takes no positional arguments")
+    }
+    CliCommand.GenTs { out: opt_value(o, "--out", "./client"), entry: opt_value(o, "--entry", "") }
+}
+
+priv fn parse_doctor(args: [str]) -> CliCommand {
+    let o = parse_opts(args, 1, ["--port"], ["--json"])
+    if !o.error.is_empty() {
+        return bad(o.error)
+    }
+    if !o.positional.is_empty() {
+        return bad("doctor takes no positional arguments")
+    }
+    let port = opt_number(o, "--port", 8000, 65535)
+    if port is .None {
+        return bad("--port must be a number from 1 to 65535")
+    }
+    CliCommand.Doctor { json: o.flags.contains("--json"), port: (port ?? 8000).to_u16() }
+}
+
+priv fn parse_skill(args: [str]) -> CliCommand {
+    if args.len() < 2 {
+        return bad("skill needs install or print")
+    }
+    if args[1] == "install" {
+        let o = parse_opts(args, 2, ["--dir"], ["--claude", "--force"])
+        if !o.error.is_empty() {
+            return bad(o.error)
+        }
+        if !o.positional.is_empty() {
+            return bad("skill install takes no positional arguments")
+        }
+        return CliCommand.SkillInstall { dir: opt_value(o, "--dir", "."), claude: o.flags.contains("--claude"), force: o.flags.contains("--force") }
+    }
+    if args[1] == "print" {
+        if args.len() > 2 {
+            return bad("skill print takes no arguments")
+        }
+        return CliCommand.SkillPrint
+    }
+    bad("skill supports only: skill install [--dir DIR] [--claude] [--force], skill print")
+}
+
+/// Turns the arguments after the program name into a command. No arguments, `help`, `--help`
+/// and `-h` mean `Help`; anything unusable is `Invalid` with a message.
+pub fn parse_cli(args: Vec<str>) -> CliCommand {
+    if args.is_empty() {
+        return .Help
+    }
+    let first = args[0].clone()
+    if first == "help" || first == "--help" || first == "-h" {
+        return .Help
+    }
+    if first == "--version" || first == "-V" || first == "version" {
+        return .Version
+    }
+    if first == "new" {
+        return parse_new(args)
+    }
+    if first == "dev" {
+        return parse_dev(args)
+    }
+    if first == "run" {
+        return parse_run(args)
+    }
+    if first == "openapi" {
+        return parse_openapi(args)
+    }
+    if first == "routes" {
+        return parse_routes(args)
+    }
+    if first == "gen" {
+        return parse_gen(args)
+    }
+    if first == "doctor" {
+        return parse_doctor(args)
+    }
+    if first == "skill" {
+        return parse_skill(args)
+    }
+    bad("unknown command '$first'")
+}
+
+/// The text printed by `hemotype help`.
+pub fn usage() -> str {
+    let s = "hemotype $VERSION: build, run and inspect Hemotype apps\n\n"
+    s.push("usage: hemotype COMMAND [OPTIONS]\n\n")
+    s.push("commands:\n")
+    s.push("  new NAME [--dir PATH] [--source SPEC]   create a project (SPEC: workspace, git:URL@TAG, path:DIR)\n")
+    s.push("  dev [--port N] [--entry SYM]            build, run and rebuild on every change\n")
+    s.push("  run [--host H] [--port N] [--workers N|auto] [--entry SYM]\n")
+    s.push("                                          release build, then serve (defaults: 0.0.0.0:8000)\n")
+    s.push("  openapi [--out FILE] [--pretty]         print the OpenAPI document\n")
+    s.push("  routes                                  print METHOD path operation_id lines\n")
+    s.push("  gen ts [--out DIR]                      write the TypeScript client (default ./client)\n")
+    s.push("  doctor [--json] [--port N]              check this machine: blood, clang, cache, port, optional tools\n")
+    s.push("  skill install [--dir DIR] [--claude] [--force]\n")
+    s.push("                                          write the agent skill to DIR/.agents/skills/hemotype (--claude: also .claude/skills/hemotype)\n")
+    s.push("  skill print                             print the skill's SKILL.md\n")
+    s.push("  help, --help                            show this text\n")
+    s.push("  --version                               show the version\n\n")
+    s.push("The app entry comes from --entry SYM or the `entry` field of ./package.blood.\n")
+    s
+}

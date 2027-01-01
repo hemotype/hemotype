@@ -1,0 +1,279 @@
+namespace hemotype.schema
+
+priv fn opt_str(mut o: JsonObject, key: str, v: str) {
+    if v != "" { o.put_str(key, v) }
+}
+
+priv fn raw_list(items: Vec<str>) -> str { hemotype.schema.json_array(items) }
+
+priv fn param_in_name(l: ParamIn) -> str {
+    match l {
+        .Path => "path",
+        .Query => "query",
+        .Header => "header",
+        .Cookie => "cookie",
+    }
+}
+
+priv fn example_json(e: Example) -> str {
+    let o = JsonObject.new()
+    opt_str(mut o, "summary", e.summary)
+    opt_str(mut o, "description", e.description)
+    if e.value_json != "" { o.put_raw("value", e.value_json) }
+    opt_str(mut o, "externalValue", e.external_value)
+    o.finish()
+}
+
+priv fn put_examples(mut o: JsonObject, examples: Vec<Example>) {
+    if examples.len() == 1 && examples[0].name == "" && examples[0].value_json != "" {
+        o.put_raw("example", examples[0].value_json.clone())
+    } else if examples.len() > 0 {
+        let m = JsonObject.new()
+        for e in examples { m.put_raw(e.name, example_json(e)) }
+        o.put_raw("examples", m.finish())
+    }
+}
+
+priv fn media_json(m: Media) -> str {
+    let o = JsonObject.new()
+    o.put_raw("schema", m.schema.to_json())
+    put_examples(mut o, m.examples)
+    o.finish()
+}
+
+priv fn content_json(content: Vec<Media>) -> str {
+    let o = JsonObject.new()
+    for m in content { o.put_raw(m.media_type, media_json(m)) }
+    o.finish()
+}
+
+priv fn parameter_json(p: Parameter) -> str {
+    let o = JsonObject.new()
+    o.put_str("name", p.name)
+    o.put_str("in", param_in_name(p.location))
+    opt_str(mut o, "description", p.description)
+    if p.required || p.location == .Path { o.put_bool("required", true) }
+    if p.deprecated { o.put_bool("deprecated", true) }
+    if p.explode is .Some(b) { o.put_bool("explode", b) }
+    o.put_raw("schema", p.schema.to_json())
+    put_examples(mut o, p.examples)
+    o.finish()
+}
+
+priv fn request_body_json(b: RequestBody) -> str {
+    let o = JsonObject.new()
+    opt_str(mut o, "description", b.description)
+    o.put_raw("content", content_json(b.content))
+    if b.required { o.put_bool("required", true) }
+    o.finish()
+}
+
+priv fn header_json(h: HeaderDoc) -> str {
+    let o = JsonObject.new()
+    opt_str(mut o, "description", h.description)
+    o.put_raw("schema", h.schema.to_json())
+    o.finish()
+}
+
+priv fn response_json(r: ResponseDoc) -> str {
+    let o = JsonObject.new()
+    o.put_str("description", r.description)
+    if r.headers.len() > 0 {
+        let hs = JsonObject.new()
+        for h in r.headers { hs.put_raw(h.name, header_json(h)) }
+        o.put_raw("headers", hs.finish())
+    }
+    if r.content.len() > 0 { o.put_raw("content", content_json(r.content)) }
+    o.finish()
+}
+
+priv fn security_json(reqs: Vec<SecurityRequirement>) -> str {
+    let items: Vec<str> = []
+    for r in reqs {
+        let o = JsonObject.new()
+        let scopes: Vec<str> = []
+        for sc in r.scopes { scopes.push(hemotype.schema.quote(sc)) }
+        o.put_raw(r.scheme, raw_list(scopes))
+        items.push(o.finish())
+    }
+    raw_list(items)
+}
+
+priv fn extensions_into(mut o: JsonObject, ext: Vec<(str, str)>) {
+    for e in ext { o.put_raw(e.0, e.1) }
+}
+
+priv fn callback_json(c: Callback) -> str {
+    let item = JsonObject.new()
+    for op in c.operations { item.put_raw(op.method, operation_json(op)) }
+    let o = JsonObject.new()
+    o.put_raw(c.expression, item.finish())
+    o.finish()
+}
+
+priv fn operation_json(op: Operation) -> str {
+    let o = JsonObject.new()
+    if op.tags.len() > 0 {
+        let ts: Vec<str> = []
+        for t in op.tags { ts.push(hemotype.schema.quote(t)) }
+        o.put_raw("tags", raw_list(ts))
+    }
+    opt_str(mut o, "summary", op.summary)
+    opt_str(mut o, "description", op.description)
+    opt_str(mut o, "operationId", op.operation_id)
+    if op.deprecated { o.put_bool("deprecated", true) }
+    if op.parameters.len() > 0 {
+        let ps: Vec<str> = []
+        for p in op.parameters { ps.push(parameter_json(p)) }
+        o.put_raw("parameters", raw_list(ps))
+    }
+    if op.request_body.len() > 0 { o.put_raw("requestBody", request_body_json(op.request_body[0])) }
+    let rs = JsonObject.new()
+    for r in op.responses { rs.put_raw(r.status, response_json(r)) }
+    o.put_raw("responses", rs.finish())
+    if op.callbacks.len() > 0 {
+        let cs = JsonObject.new()
+        for c in op.callbacks { cs.put_raw(c.name, callback_json(c)) }
+        o.put_raw("callbacks", cs.finish())
+    }
+    if op.security.len() > 0 || op.security_override { o.put_raw("security", security_json(op.security)) }
+    extensions_into(mut o, op.extensions)
+    o.finish()
+}
+
+priv fn path_item_json(ops: Vec<Operation>, path: str) -> str {
+    let o = JsonObject.new()
+    for op in ops {
+        if op.path == path { o.put_raw(op.method, operation_json(op)) }
+    }
+    o.finish()
+}
+
+priv fn grouped_json(ops: Vec<Operation>) -> str {
+    let seen: Vec<str> = []
+    let o = JsonObject.new()
+    for op in ops {
+        if !seen.contains(op.path.clone()) {
+            seen.push(op.path.clone())
+            o.put_raw(op.path, path_item_json(ops, op.path))
+        }
+    }
+    o.finish()
+}
+
+priv fn flow_json(f: OAuthFlow) -> str {
+    let o = JsonObject.new()
+    opt_str(mut o, "authorizationUrl", f.authorization_url)
+    opt_str(mut o, "tokenUrl", f.token_url)
+    opt_str(mut o, "refreshUrl", f.refresh_url)
+    let sc = JsonObject.new()
+    for s in f.scopes { sc.put_str(s.0, s.1) }
+    o.put_raw("scopes", sc.finish())
+    o.finish()
+}
+
+priv fn scheme_json(s: SecurityScheme) -> str {
+    let o = JsonObject.new()
+    o.put_str("type", s.kind)
+    opt_str(mut o, "description", s.description)
+    opt_str(mut o, "name", s.param_name)
+    opt_str(mut o, "in", s.location)
+    opt_str(mut o, "scheme", s.scheme)
+    opt_str(mut o, "bearerFormat", s.bearer_format)
+    if s.flows.len() > 0 {
+        let fs = JsonObject.new()
+        for f in s.flows { fs.put_raw(f.kind, flow_json(f)) }
+        o.put_raw("flows", fs.finish())
+    }
+    opt_str(mut o, "openIdConnectUrl", s.open_id_connect_url)
+    o.finish()
+}
+
+priv fn info_json(i: Info) -> str {
+    let o = JsonObject.new()
+    o.put_str("title", i.title)
+    opt_str(mut o, "summary", i.summary)
+    opt_str(mut o, "description", i.description)
+    opt_str(mut o, "termsOfService", i.terms_of_service)
+    if i.contact.name != "" || i.contact.url != "" || i.contact.email != "" {
+        let c = JsonObject.new()
+        opt_str(mut c, "name", i.contact.name)
+        opt_str(mut c, "url", i.contact.url)
+        opt_str(mut c, "email", i.contact.email)
+        o.put_raw("contact", c.finish())
+    }
+    if i.license.name != "" {
+        let l = JsonObject.new()
+        l.put_str("name", i.license.name)
+        opt_str(mut l, "identifier", i.license.identifier)
+        opt_str(mut l, "url", i.license.url)
+        o.put_raw("license", l.finish())
+    }
+    o.put_str("version", i.version)
+    o.finish()
+}
+
+priv fn server_json(s: Server) -> str {
+    let o = JsonObject.new()
+    o.put_str("url", s.url)
+    opt_str(mut o, "description", s.description)
+    o.finish()
+}
+
+priv fn tag_json(t: Tag) -> str {
+    let o = JsonObject.new()
+    o.put_str("name", t.name)
+    opt_str(mut o, "description", t.description)
+    if t.docs_url != "" {
+        let d = JsonObject.new()
+        opt_str(mut d, "description", t.docs_description)
+        d.put_str("url", t.docs_url)
+        o.put_raw("externalDocs", d.finish())
+    }
+    o.finish()
+}
+
+/// The OpenAPI 3.1 JSON text of `doc` (compact). Operations sharing a path share one path item.
+pub fn OpenApi.to_json(doc: OpenApi) -> str {
+    let o = JsonObject.new()
+    o.put_str("openapi", doc.openapi)
+    o.put_raw("info", info_json(doc.info))
+    if doc.servers.len() > 0 {
+        let xs: Vec<str> = []
+        for s in doc.servers { xs.push(server_json(s)) }
+        o.put_raw("servers", raw_list(xs))
+    }
+    if doc.tags.len() > 0 {
+        let xs: Vec<str> = []
+        for t in doc.tags { xs.push(tag_json(t)) }
+        o.put_raw("tags", raw_list(xs))
+    }
+    let has_components = doc.schemas.len() > 0 || doc.security_schemes.len() > 0
+    if doc.operations.len() > 0 || (doc.webhooks.len() == 0 && !has_components) {
+        o.put_raw("paths", grouped_json(doc.operations))
+    }
+    if doc.webhooks.len() > 0 { o.put_raw("webhooks", grouped_json(doc.webhooks)) }
+    if has_components {
+        let c = JsonObject.new()
+        if doc.schemas.len() > 0 {
+            let m = JsonObject.new()
+            for n in doc.schemas { m.put_raw(n.name, n.schema.to_json()) }
+            c.put_raw("schemas", m.finish())
+        }
+        if doc.security_schemes.len() > 0 {
+            let m = JsonObject.new()
+            for s in doc.security_schemes { m.put_raw(s.name, scheme_json(s)) }
+            c.put_raw("securitySchemes", m.finish())
+        }
+        o.put_raw("components", c.finish())
+    }
+    if doc.security.len() > 0 { o.put_raw("security", security_json(doc.security)) }
+    extensions_into(mut o, doc.extensions)
+    o.finish()
+}
+
+/// Like `to_json`, indented for humans.
+pub fn OpenApi.to_json_pretty(doc: OpenApi) -> str {
+    let raw = doc.to_json()
+    std.json.format_pretty(raw) ?? raw.clone()
+}

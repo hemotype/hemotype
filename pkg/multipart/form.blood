@@ -1,0 +1,191 @@
+/// multipart: parse `multipart/form-data` and `application/x-www-form-urlencoded` bodies with limits.
+/// Pure code on untrusted input: every failure is a typed `FormError`, nothing indexes past a checked length.
+namespace hemotype.multipart
+
+/// Size and count limits applied while parsing.
+@derive(Copy, std.Eq, std.Show)
+pub struct Limits {
+    pub max_fields: u64,
+    pub max_files: u64,
+    pub max_part_bytes: u64,
+    pub max_total_bytes: u64,
+    pub max_part_headers: u64,
+}
+
+/// The default limits: 1000 fields, 100 files, 10 MiB per part, 50 MiB in total, 16 headers per part.
+pub fn Limits.default() -> Limits {
+    Limits {
+        max_fields: 1000u64,
+        max_files: 100u64,
+        max_part_bytes: 10485760u64,
+        max_total_bytes: 52428800u64,
+        max_part_headers: 16u64,
+    }
+}
+
+/// A copy of `l` with a new field-count limit.
+pub fn Limits.with_max_fields(l: Limits, n: u64) -> Limits { Limits { max_fields: n, ..l } }
+
+/// A copy of `l` with a new file-count limit.
+pub fn Limits.with_max_files(l: Limits, n: u64) -> Limits { Limits { max_files: n, ..l } }
+
+/// A copy of `l` with a new per-part byte limit.
+pub fn Limits.with_max_part_bytes(l: Limits, n: u64) -> Limits { Limits { max_part_bytes: n, ..l } }
+
+/// A copy of `l` with a new whole-body byte limit.
+pub fn Limits.with_max_total_bytes(l: Limits, n: u64) -> Limits { Limits { max_total_bytes: n, ..l } }
+
+/// A copy of `l` with a new per-part header-count limit.
+pub fn Limits.with_max_part_headers(l: Limits, n: u64) -> Limits { Limits { max_part_headers: n, ..l } }
+
+/// A text field: its name and its UTF-8 value.
+@derive(std.Eq, std.Show)
+pub struct Field {
+    pub name: str,
+    pub value: str,
+}
+
+/// An uploaded file part. `headers` holds every part header as sent (name, value). `filename` is
+/// the raw, client-controlled value (it may hold `../`, separators or control characters): never
+/// use it as a path; use [[FilePart.safe_filename]] or generate your own name.
+@derive(std.Eq, std.Show)
+pub struct FilePart {
+    pub field: str,
+    pub filename: str,
+    pub content_type: str,
+    pub headers: Vec<(str, str)>,
+    pub data: Vec<u8>,
+}
+
+/// A file name that is safe to show or store as one path segment: the part after the last `/` or
+/// `\\`, without NUL or other control characters, at most 255 bytes (cut on a character boundary),
+/// and never `.` or `..` (those, and an empty result, become `unnamed`). It is derived from the
+/// client's `filename`, so it is still untrusted text: do not trust the extension or the type.
+pub fn FilePart.safe_filename(f: FilePart) -> str {
+    let raw = std.bytes.of_str(f.filename).view_of()
+    let start = 0u64
+    for i in 0..raw.len() {
+        if raw[i] == 47u8 || raw[i] == 92u8 { start = i + 1u64 }
+    }
+    let out = std.bytes.Bytes.new()
+    for i in start..raw.len() {
+        let c = raw[i]
+        if c >= 32u8 && c != 127u8 { out.push_byte(c) }
+    }
+    let n = out.len()
+    let cut = if n > 255u64 { 255u64 } else { n }
+    while cut > 0u64 && cut < n && (out.view_of()[cut] & 192u8) == 128u8 { cut = cut - 1u64 }
+    let name = std.bytes.to_str(out.view_of()[0..cut]) ?? ""
+    if name == "" || name == "." || name == ".." { return "unnamed" }
+    name
+}
+
+/// A parsed form: text fields and files, each in body order.
+@derive(std.Eq, std.Show)
+pub struct Form {
+    pub fields: Vec<Field>,
+    pub files: Vec<FilePart>,
+}
+
+/// Why a form body was refused. `detail` is a short human-readable reason.
+@derive(std.Eq, std.Show)
+pub enum FormError {
+    NoBoundary { detail: str },
+    Malformed { detail: str },
+    TooManyFields { detail: str },
+    TooManyFiles { detail: str },
+    PartTooLarge { detail: str },
+    BodyTooLarge { detail: str },
+    TooManyHeaders { detail: str },
+    BadEncoding { detail: str },
+}
+
+/// The HTTP status for `e`: 413 for size and count limits, 400 otherwise.
+pub fn FormError.status(e: FormError) -> u16 {
+    match e {
+        .TooManyFields { .. } | .TooManyFiles { .. } | .PartTooLarge { .. } | .BodyTooLarge { .. } | .TooManyHeaders { .. } => 413u16,
+        .NoBoundary { .. } | .Malformed { .. } | .BadEncoding { .. } => 400u16,
+    }
+}
+
+/// The detail text of `e`, prefixed with the kind of error.
+pub fn FormError.message(e: FormError) -> str {
+    match e {
+        .NoBoundary { detail } => "missing multipart boundary: $detail",
+        .Malformed { detail } => "malformed form body: $detail",
+        .TooManyFields { detail } => "too many fields: $detail",
+        .TooManyFiles { detail } => "too many files: $detail",
+        .PartTooLarge { detail } => "part too large: $detail",
+        .BodyTooLarge { detail } => "body too large: $detail",
+        .TooManyHeaders { detail } => "too many part headers: $detail",
+        .BadEncoding { detail } => "bad encoding: $detail",
+    }
+}
+
+/// The first text value named `name`.
+pub fn Form.value(f: Form, name: str) -> Option<str> {
+    for fl in f.fields {
+        if fl.name == name { return Option.Some(fl.value.clone()) }
+    }
+    Option.None
+}
+
+/// Every text value named `name`, in body order.
+pub fn Form.values(f: Form, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for fl in f.fields {
+        if fl.name == name { out.push(fl.value.clone()) }
+    }
+    out
+}
+
+/// The first file uploaded under `name`.
+pub fn Form.file(f: Form, name: str) -> Option<FilePart> {
+    for fp in f.files {
+        if fp.field == name { return Option.Some(fp.clone()) }
+    }
+    Option.None
+}
+
+/// Every file uploaded under `name`, in body order.
+pub fn Form.files_named(f: Form, name: str) -> Vec<FilePart> {
+    let out: Vec<FilePart> = []
+    for fp in f.files {
+        if fp.field == name { out.push(fp.clone()) }
+    }
+    out
+}
+
+/// True when a field or a file is named `name`.
+pub fn Form.has(f: Form, name: str) -> bool {
+    for fl in f.fields {
+        if fl.name == name { return true }
+    }
+    for fp in f.files {
+        if fp.field == name { return true }
+    }
+    false
+}
+
+/// True when the first value named `name` is `on`, `true`, `1` or `yes` (any case).
+pub fn Form.checkbox(f: Form, name: str) -> bool {
+    for fl in f.fields {
+        if fl.name == name {
+            let v = std.text.lower(fl.value)
+            return v == "on" || v == "true" || v == "1" || v == "yes"
+        }
+    }
+    false
+}
+
+/// The distinct names in first-seen order: fields first, then files.
+pub fn Form.names(f: Form) -> Vec<str> {
+    let out: Vec<str> = []
+    for fl in f.fields {
+        if !out.contains(fl.name) { out.push(fl.name.clone()) }
+    }
+    for fp in f.files {
+        if !out.contains(fp.field) { out.push(fp.field.clone()) }
+    }
+    out
+}

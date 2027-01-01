@@ -1,0 +1,191 @@
+namespace hemotype
+
+/// Inner app for the observability tests.
+layer OtelBase: http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/hello", 1u32)?
+        b.add(.Get, "/boom", 2u32)?
+        b.add(.Get, "/items/{id}", 3u32)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        match req.route_id {
+            1 => http.Response.text(200, "hi"),
+            2 => http.Response.text(500, "broken"),
+            3 => http.Response.text(200, "item"),
+            _ => http.unmatched_response(req) ?? http.problem(404, "not found"),
+        }
+    }
+}
+
+priv fn otel_attr(s: otel.SpanData, key: str) -> str {
+    for a in s.attributes {
+        if a.key == key {
+            return match a.value {
+                .Str(v) => v.clone(),
+                .Int(n) => "$n",
+                _ => "?",
+            }
+        }
+    }
+    "<none>"
+}
+
+test "one server span with semantic attributes" {
+    let cfg = TracingConfig.in_memory("shop", 7u64)
+    let probe = cfg.share()
+    provide { std.sys.Clock.Fixed, LogSink.Memory, OtelBase, Tracing(move cfg) } {
+        let r = http.call(.Get, "/items/9", "User-Agent: probe/1\r\nHost: api.example.com:8080")
+        assert r.status == 200
+    }
+    let spans = probe.collected()
+    TracingConfig.release(move probe)
+    assert spans.len() == 1
+    let s = spans[0].clone()
+    assert s.name == "GET /items/{id}"
+    assert s.kind == .Server
+    assert otel_attr(s, "http.request.method") == "GET"
+    assert otel_attr(s, "url.path") == "/items/9"
+    assert otel_attr(s, "http.route") == "/items/{id}"
+    assert otel_attr(s, "http.response.status_code") == "200"
+    assert otel_attr(s, "server.address") == "api.example.com"
+    assert otel_attr(s, "user_agent.original") == "probe/1"
+    assert s.status == .Unset
+}
+
+test "incoming traceparent continues the caller trace" {
+    let cfg = TracingConfig.in_memory("shop", 1u64)
+    let probe = cfg.share()
+    provide { std.sys.Clock.Fixed, LogSink.Memory, OtelBase, Tracing(move cfg) } {
+        let _r = http.call(.Get, "/hello", "traceparent: 00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01")
+    }
+    let spans = probe.collected()
+    TracingConfig.release(move probe)
+    assert spans.len() == 1
+    let ctx = spans[0].context.span
+    assert trace_id_hex(ctx) == "0af7651916cd43dd8448eb211c80319c"
+    assert span_id_hex(ctx) != "b7ad6b7169203331"
+    assert spans[0].parent_span_id is .Some(_)
+    assert spans[0].parent_locality == .Remote
+}
+
+test "a 500 marks the span error and writes a trace-linked log line" {
+    let cfg = TracingConfig.in_memory("shop", 3u64)
+    let probe = cfg.share()
+    let lines: Vec<str> = []
+    provide { std.sys.Clock.Fixed, LogSink.Memory, OtelBase, Tracing(move cfg) } {
+        let r = http.call(.Get, "/boom")
+        assert r.status == 500
+        for l in LogSink.lines() { lines.push(l.clone()) }
+    }
+    let spans = probe.collected()
+    TracingConfig.release(move probe)
+    assert spans.len() == 1
+    assert spans[0].status == .Error("HTTP 500")
+    assert otel_attr(spans[0], "http.response.status_code") == "500"
+    assert lines.len() == 1
+    let tid = trace_id_hex(spans[0].context.span)
+    let sid = span_id_hex(spans[0].context.span)
+    assert lines[0].contains("\"trace_id\":\"$tid\"")
+    assert lines[0].contains("\"span_id\":\"$sid\"")
+    assert lines[0].contains("\"level\":\"error\"")
+    assert lines[0].contains("\"status\":500")
+}
+
+test "disabled tracing records nothing and logs nothing" {
+    let cfg = TracingConfig.disabled()
+    let probe = cfg.share()
+    provide { std.sys.Clock.Fixed, LogSink.Memory, OtelBase, Tracing(move cfg) } {
+        let r = http.call(.Get, "/boom")
+        assert r.status == 500
+        assert LogSink.lines().len() == 0
+    }
+    assert probe.collected().len() == 0
+    TracingConfig.release(move probe)
+}
+
+test "traced_job wraps a job in an internal span" {
+    let cfg = TracingConfig.in_memory("jobs", 5u64)
+    provide { std.sys.Clock.Fixed } {
+        let n = traced_job<u64>(cfg, "send-email", { => 42u64 })
+        assert n == 42u64
+        let ok = traced_job_ok(cfg, "cleanup", { => false })
+        assert !ok
+    }
+    let spans = cfg.collected()
+    TracingConfig.release(move cfg)
+    assert spans.len() == 2
+    assert spans[0].name == "send-email"
+    assert spans[0].kind == .Internal
+    assert spans[0].status == .Ok
+    assert spans[1].name == "cleanup"
+    assert spans[1].status == .Error("job failed")
+}
+
+test "env settings: none by default, endpoint or explicit exporter turns it on" {
+    let none: Vec<(str, str)> = []
+    assert OtelSettings.parse(none)?.exporter == .Off
+    let with_endpoint: Vec<(str, str)> = [("OTEL_EXPORTER_OTLP_ENDPOINT", "http://collector:4318"), ("OTEL_SERVICE_NAME", "orders")]
+    let s = OtelSettings.parse(with_endpoint)?
+    assert s.exporter == .Otlp
+    assert s.endpoint == "http://collector:4318"
+    assert s.service_name == "orders"
+    let off: Vec<(str, str)> = [("OTEL_EXPORTER_OTLP_ENDPOINT", "http://c:4318"), ("OTEL_TRACES_EXPORTER", "none")]
+    assert OtelSettings.parse(off)?.exporter == .Off
+    let on: Vec<(str, str)> = [("OTEL_TRACES_EXPORTER", "OTLP")]
+    assert OtelSettings.parse(on)?.exporter == .Otlp
+    let bad: Vec<(str, str)> = [("OTEL_TRACES_EXPORTER", "zipkin")]
+    assert (try OtelSettings.parse(bad)) is .Err(.UnknownExporter { .. })
+}
+
+test "settings without an exporter give a disabled config" {
+    provide { std.sys.Random.Live } {
+        let none: Vec<(str, str)> = []
+        let cfg = TracingConfig.from_settings(OtelSettings.parse(none)?)?
+        assert !cfg.enabled
+        TracingConfig.release(move cfg)
+    }
+}
+
+priv const OTEL_ASCII: str = r##" !"#$%&'()*+,-./0123456789:;<=>?@ABCDEFGHIJKLMNOPQRSTUVWXYZ[\]^_`abcdefghijklmnopqrstuvwxyz{|}~"##
+
+priv fn otel_lossy(b: Vec<u8>) -> str {
+    let out = ""
+    for x in b {
+        if x >= 32u8 && x < 127u8 { let at = (x - 32u8).to_u64()
+            out.push(OTEL_ASCII[at..at + 1]) } else { out.push(".") }
+    }
+    out
+}
+
+test "flush posts the spans to the OTLP endpoint from OTEL_* settings" {
+    let vars: Vec<(str, str)> = [("OTEL_EXPORTER_OTLP_ENDPOINT", "http://collector.test:4318"), ("OTEL_SERVICE_NAME", "orders")]
+    let stub = http.ClientStubConfig.empty().with_default_reply(http.StubReply.Ok { status: 200u16 })
+    provide { http.Client.Stub(move stub), std.sys.Random.Live, std.sys.Clock.Fixed, LogSink.Memory } {
+        let cfg = TracingConfig.from_settings(OtelSettings.parse(vars)?)?
+        let probe = cfg.share()
+        defer TracingConfig.release(move probe)
+        provide { OtelBase, Tracing(move cfg) } {
+            let _a = http.call(.Get, "/items/3")
+            let _b = http.call(.Get, "/hello")
+        }
+        let sent = probe.flush()?
+        let again = probe.flush()?
+        assert sent == 2
+        let posts = http.ClientStubCtrl.requests()
+        assert posts.len() == 1
+        assert posts[0].url == "http://collector.test:4318/v1/traces"
+        assert posts[0].method == .Post
+        let body: Vec<u8> = match posts[0].body {
+            .Bytes { data } => data.clone(),
+            _ => [],
+        }
+        let text = otel_lossy(body)
+        assert text.contains("GET /items/{id}")
+        assert text.contains("GET /hello")
+        assert text.contains("service.name")
+        assert text.contains("orders")
+        assert again == 0
+        assert http.ClientStubCtrl.request_count() == 1
+    }
+}

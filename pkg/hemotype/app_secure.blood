@@ -1,0 +1,303 @@
+namespace hemotype
+
+priv fn sec_key_header_names(spec: Spec) -> Vec<str> {
+    if spec.auth is .Some(cfg) { return sec_cred_header_names(cfg) }
+    ["Authorization", "Cookie"]
+}
+
+priv fn sec_cred_header_names(cfg: hemotype.auth.AuthConfig) -> Vec<str> {
+    let names: Vec<str> = ["Authorization", "Cookie"]
+    for s in cfg.schemes {
+        match s.kind {
+            .ApiKey { location, param_name, .. } => {
+                if location == hemotype.auth.KeyIn.Header && !names.contains(param_name.clone()) { names.push(param_name.clone()) }
+            },
+            _ => (),
+        }
+    }
+    names
+}
+
+/// The request as the guard reads it: only the credential headers are copied.
+priv fn sec_view(spec: Spec, req: http.Request) -> hemotype.auth.RequestView {
+    hemotype.auth.RequestView {
+        method: std.text.upper(app_method_text(req)),
+        path: app_text(req.path()),
+        headers: app_header_lines(req, sec_key_header_names(spec)),
+        query: app_text(req.query()),
+    }
+}
+
+priv fn sec_auth_ops(spec: Spec) -> Vec<AuthOp> {
+    let out: Vec<AuthOp> = []
+    for ep in spec.endpoints {
+        let scopes: Vec<str> = []
+        if oa_find_meta(spec, ep.operation) is .Some(m) { scopes = m.scopes.clone() }
+        out.push(AuthOp { method: oa_method(ep.method), path: oa_path(ep.path), public: ep.is_public, scopes })
+    }
+    out
+}
+
+/// `(public, scopes)` of an operation; unknown operations are not public.
+priv fn sec_lookup(st: AppState, op: hemotype.schema.Operation) -> (bool, Vec<str>) {
+    for a in st.auth_ops {
+        if a.method == op.method && a.path == op.path { return (a.public, a.scopes.clone()) }
+    }
+    (false, [])
+}
+
+priv fn sec_prefix_matches(prefix: str, path: str) -> bool {
+    let want = if prefix.ends_with("/") && prefix.len() > 1 { prefix[0..prefix.len() - 1].clone() } else { prefix.clone() }
+    if want.len() == 0 || want == "/" { return true }
+    if !path.starts_with(want) { return false }
+    path.len() == want.len() || std.text.byte(path, want.len()) == '/'
+}
+
+/// `(public, scopes)` of a route outside the contract: the rule with the longest matching prefix, else not
+/// public and no scopes (deny by default).
+priv fn sec_rule_for(spec: Spec, path: str) -> (bool, Vec<str>) {
+    let best = 0u64
+    let found = false
+    let out: (bool, Vec<str>) = (false, [])
+    for r in spec.route_rules {
+        if sec_prefix_matches(r.prefix, path) && (!found || r.prefix.len() > best) {
+            found = true
+            best = r.prefix.len()
+            out = (r.public, r.scopes.clone())
+        }
+    }
+    out
+}
+
+priv fn sec_denied(d: hemotype.auth.Denial) -> http.Response {
+    let r = http.Response.text(d.status, d.problem_json.clone()).with_content_type("application/problem+json")
+    if d.www_authenticate.len() > 0 { r = r.with_header("WWW-Authenticate", d.www_authenticate) }
+    r
+}
+
+priv fn sec_now() -> u64 needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    if ns < 0 { return 0 }
+    ns.to_u64() / 1000000000
+}
+
+priv fn sec_verdict(d: hemotype.auth.Decision) -> Option<http.Response> {
+    match d {
+        .Allow(_) => .None,
+        .Deny(x) => .Some(sec_denied(x)),
+    }
+}
+
+priv fn sec_effective(cfg: hemotype.auth.AuthConfig, p: Prepared) -> hemotype.auth.AuthConfig {
+    if p.force { cfg.clone().deny_by_default(true) } else { cfg.clone() }
+}
+
+/// The guard verdict for a prepared request: `None` lets it through, `Some` is the answer to send.
+priv fn sec_guard(spec: Spec, p: Prepared) -> Option<http.Response> needs { crypto.Crypto, std.sys.Clock } {
+    if spec.auth is .Some(cfg) {
+        let op = hemotype.auth.OpAuth { public: p.public, scopes: p.scopes.clone() }
+        return sec_verdict(hemotype.auth.decide(sec_effective(cfg, p), op, p.view, sec_now()))
+    }
+    .None
+}
+
+/// Like [[sec_guard]] with the nonce ledger, so a replayed Digest `nc` is refused.
+priv fn sec_guard_ledger(spec: Spec, p: Prepared) -> Option<http.Response> needs { crypto.Crypto, std.sys.Clock, hemotype.auth.NonceLedger } {
+    if spec.auth is .Some(cfg) {
+        let op = hemotype.auth.OpAuth { public: p.public, scopes: p.scopes.clone() }
+        return sec_verdict(hemotype.auth.decide_with_ledger(sec_effective(cfg, p), op, p.view, sec_now()))
+    }
+    .None
+}
+
+/// Same application as [[App]] plus the authentication guard configured with `Spec.security(..)`: deny by
+/// default (an operation must be `public: true` or present valid credentials and the scopes it lists). The
+/// docs, `/openapi.json`, `/health` and `/ready` stay public; the MCP endpoint follows `McpConfig.require_auth`.
+/// A spec with a Digest scheme is refused here (500): use [[SecureAppLedger]]. Needs a crypto backend (`provide { crypto.Unaudited, std.sys.Clock.Live, .. }`). Blood crypto is unaudited:
+/// terminate TLS in nginx and do not treat this as an audited security boundary.
+layer SecureApp(move spec: Spec): http.App needs { http.App, crypto.Crypto, std.sys.Clock } {
+    let st: AppState = app_build_with(spec, true, false)
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        app_routes(spec, mut b)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        match move app_front(spec, st, req) {
+            .Done { resp } => resp,
+            .Rest { p } => app_rest(spec, st, mut req, p, sec_guard(spec, p)),
+            .Gate { p, then } => match move app_gate(spec, st, then, sec_guard(spec, p)) {
+                .Run { p, after } => app_run(spec, st, p, after, sec_guard(spec, p)),
+                .Done { resp } => resp,
+                _ => http.problem(500, "unexpected pipeline state"),
+            },
+            .Run { p, after } => app_run(spec, st, p, after, sec_guard(spec, p)),
+        }
+    }
+}
+
+/// Like [[SecureApp]] and also keeps the Digest nonce ledger (`hemotype.auth.NonceLedger`, e.g.
+/// `provide { hemotype.auth.NonceLedger.Memory(1000), .. }`): a replayed or lower `nc` is answered `401`. Use it
+/// whenever the `AuthConfig` has a Digest scheme; [[SecureApp]] refuses such a spec.
+layer SecureAppLedger(move spec: Spec): http.App needs { http.App, crypto.Crypto, std.sys.Clock, hemotype.auth.NonceLedger } {
+    let st: AppState = app_build_with(spec, true, true)
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        app_routes(spec, mut b)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        match move app_front(spec, st, req) {
+            .Done { resp } => resp,
+            .Rest { p } => app_rest(spec, st, mut req, p, sec_guard_ledger(spec, p)),
+            .Gate { p, then } => match move app_gate(spec, st, then, sec_guard_ledger(spec, p)) {
+                .Run { p, after } => app_run(spec, st, p, after, sec_guard_ledger(spec, p)),
+                .Done { resp } => resp,
+                _ => http.problem(500, "unexpected pipeline state"),
+            },
+            .Run { p, after } => app_run(spec, st, p, after, sec_guard_ledger(spec, p)),
+        }
+    }
+}
+
+priv fn sec_scheme_docs(cfg: hemotype.auth.AuthConfig) -> Vec<hemotype.schema.SecurityScheme> {
+    let out: Vec<hemotype.schema.SecurityScheme> = []
+    let flow_done = false
+    for s in cfg.schemes {
+        match s.kind {
+            .ApiKey { location, param_name, .. } => {
+                let x = hemotype.schema.SecurityScheme.new(s.name, "apiKey")
+                x.param_name = param_name.clone()
+                x.location = match location {
+                    .Header => "header",
+                    .Query => "query",
+                    .Cookie => "cookie",
+                }
+                out.push(x)
+            },
+            .BearerJwt { .. } => {
+                if cfg.token_url.len() > 0 && !flow_done {
+                    flow_done = true
+                    out.push(sec_password_scheme(s.name, cfg))
+                } else {
+                    let x = hemotype.schema.SecurityScheme.new(s.name, "http")
+                    x.scheme = "bearer"
+                    x.bearer_format = "JWT"
+                    out.push(x)
+                }
+            },
+            .Basic { .. } => {
+                let x = hemotype.schema.SecurityScheme.new(s.name, "http")
+                x.scheme = "basic"
+                out.push(x)
+            },
+            .OAuth2 { flows, .. } => {
+                let x = hemotype.schema.SecurityScheme.new(s.name, "oauth2")
+                for f in flows {
+                    let fl = hemotype.schema.OAuthFlow.new(f.kind)
+                    fl.authorization_url = f.authorization_url.clone()
+                    fl.token_url = f.token_url.clone()
+                    fl.refresh_url = f.refresh_url.clone()
+                    fl.scopes = f.scopes.clone()
+                    x.flows.push(fl)
+                }
+                out.push(x)
+            },
+            .OpenIdConnect { url, .. } => {
+                let x = hemotype.schema.SecurityScheme.new(s.name, "openIdConnect")
+                x.open_id_connect_url = url.clone()
+                out.push(x)
+            },
+            .Digest { .. } => {
+                let x = hemotype.schema.SecurityScheme.new(s.name, "http")
+                x.scheme = "digest"
+                out.push(x)
+            },
+            .Session { cookie_name, .. } => {
+                let x = hemotype.schema.SecurityScheme.new(s.name, "apiKey")
+                x.param_name = cookie_name.clone()
+                x.location = "cookie"
+                out.push(x)
+            },
+        }
+    }
+    if cfg.token_url.len() > 0 && !flow_done { out.push(sec_password_scheme("oauth2", cfg)) }
+    out
+}
+
+priv fn sec_password_scheme(name: str, cfg: hemotype.auth.AuthConfig) -> hemotype.schema.SecurityScheme {
+    let x = hemotype.schema.SecurityScheme.new(name, "oauth2")
+    let flow = hemotype.schema.OAuthFlow.new("password")
+    flow.token_url = cfg.token_url.clone()
+    flow.scopes = cfg.flow_scopes.clone()
+    x.flows = [flow]
+    x
+}
+
+priv fn sec_requirements(schemes: Vec<hemotype.schema.SecurityScheme>, scopes: Vec<str>) -> Vec<hemotype.schema.SecurityRequirement> {
+    let out: Vec<hemotype.schema.SecurityRequirement> = []
+    for s in schemes {
+        let r = hemotype.schema.SecurityRequirement.new(s.name)
+        r.scopes = scopes.clone()
+        out.push(r)
+    }
+    out
+}
+
+priv fn sec_has_response(op: hemotype.schema.Operation, status: str) -> bool {
+    for r in op.responses { if r.status == status { return true } }
+    false
+}
+
+priv fn sec_rate_matches(spec: Spec, op: hemotype.schema.Operation) -> bool {
+    for r in spec.rates {
+        let any_method = r.method is .None
+        let method_ok = if r.method is .Some(m) { oa_method(m) == op.method } else { any_method }
+        if method_ok && (r.pattern == "*" || oa_path(r.pattern) == op.path) { return true }
+    }
+    false
+}
+
+/// Adds the security requirement and the 401/403 problem responses for an operation with `public` and `scopes`.
+priv fn sec_decorate_auth(cfg: hemotype.auth.AuthConfig, mut op: hemotype.schema.Operation, public: bool, scopes: Vec<str>) {
+    if public {
+        op.security_override = true
+        op.security = []
+        return
+    }
+    if scopes.len() > 0 { op.security = sec_requirements(sec_scheme_docs(cfg), scopes) }
+    if !sec_has_response(op, "401") {
+        let r = hemotype.schema.ResponseDoc.new("401", "Authentication required or credentials invalid")
+        r.content.push(oa_problem_media("Problem"))
+        r.headers.push(hemotype.schema.HeaderDoc.new("WWW-Authenticate", hemotype.schema.Schema.string()))
+        op.responses.push(r)
+    }
+    if !sec_has_response(op, "403") {
+        let r = hemotype.schema.ResponseDoc.new("403", "The credentials lack a required scope")
+        r.content.push(oa_problem_media("Problem"))
+        op.responses.push(r)
+    }
+}
+
+/// Adds the security requirement, the 401/403 problem responses and the 429 response to one operation.
+priv fn sec_decorate_op(spec: Spec, mut op: hemotype.schema.Operation, ep: http.EndpointContract, om: Option<OpMeta>) {
+    if spec.auth is .Some(cfg) {
+        let scopes: Vec<str> = []
+        if om is .Some(m) { scopes = m.scopes.clone() }
+        sec_decorate_auth(cfg, mut op, ep.is_public, scopes)
+    }
+    if sec_rate_matches(spec, op) && !sec_has_response(op, "429") {
+        let r = hemotype.schema.ResponseDoc.new("429", "Too many requests")
+        r.content.push(oa_problem_media("Problem"))
+        r.headers.push(hemotype.schema.HeaderDoc.new("Retry-After", hemotype.schema.Schema.integer()))
+        op.responses.push(r)
+    }
+}
+
+/// Adds `components.securitySchemes` and the global requirement (the schemes are alternatives).
+priv fn sec_decorate_doc(spec: Spec, mut doc: hemotype.schema.OpenApi) {
+    if spec.auth is .Some(cfg) {
+        doc.security_schemes = sec_scheme_docs(cfg)
+        doc.security = sec_requirements(doc.security_schemes, [])
+    }
+}

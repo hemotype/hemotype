@@ -1,0 +1,43 @@
+namespace hemotype.schema
+
+/// A JSON string literal for `s` (quotes and escapes included).
+pub fn quote(s: str) -> str { std.json.encode(s) }
+
+/// Builds a compact JSON object text, keeping the order of the `put_*` calls.
+pub struct JsonObject {
+    priv body: str,
+    priv count: u64,
+}
+
+/// An empty object builder.
+pub fn JsonObject.new() -> JsonObject { JsonObject { body: "", count: 0 } }
+
+/// Adds `key` with an already-encoded JSON value.
+pub fn JsonObject.put_raw(mut o: JsonObject, key: str, raw_json: str) {
+    if o.count > 0 { o.body.push(",") }
+    o.body.push(hemotype.schema.quote(key))
+    o.body.push(":")
+    o.body.push(raw_json)
+    o.count = o.count + 1
+}
+
+/// Adds `key` with a string value.
+pub fn JsonObject.put_str(mut o: JsonObject, key: str, s: str) {
+    o.put_raw(key, hemotype.schema.quote(s))
+}
+
+/// Adds `key` with a boolean value.
+pub fn JsonObject.put_bool(mut o: JsonObject, key: str, b: bool) {
+    o.put_raw(key, if b { "true" } else { "false" })
+}
+
+/// Adds `key` with an unsigned integer value.
+pub fn JsonObject.put_u64(mut o: JsonObject, key: str, n: u64) {
+    o.put_raw(key, "$n")
+}
+
+/// The object text, `{"k":v,..}`.
+pub fn JsonObject.finish(o: JsonObject) -> str { "{${o.body}}" }
+
+/// A JSON array of already-encoded items.
+pub fn json_array(raw_items: Vec<str>) -> str { "[${std.text.join(raw_items, ",")}]" }

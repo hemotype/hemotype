@@ -1,0 +1,155 @@
+namespace hemotype
+
+/// An email address. Its `std.Json` wire form is a plain JSON string; the text is not checked here.
+@derive(std.Json, Eq, Show)
+@std.Json(transparent)
+pub struct Email { pub value: str }
+
+/// A URL or URI (schema format `uri`). Wire form: a plain JSON string, not checked here.
+@derive(std.Json, Eq, Show)
+@std.Json(transparent)
+pub struct Url { pub value: str }
+
+/// A UUID in text form (schema format `uuid`). Wire form: a plain JSON string, not checked here.
+@derive(std.Json, Eq, Show)
+@std.Json(transparent)
+pub struct Uuid { pub value: str }
+
+/// A calendar date `YYYY-MM-DD` (schema format `date`). Wire form: a plain JSON string.
+@derive(std.Json, Eq, Show)
+@std.Json(transparent)
+pub struct Date { pub value: str }
+
+/// A date and time with offset, RFC 3339 (schema format `date-time`). Wire form: a plain JSON string.
+@derive(std.Json, Eq, Show)
+@std.Json(transparent)
+pub struct DateTime { pub value: str }
+
+/// A time of day `HH:MM:SS` (schema format `time`). Wire form: a plain JSON string.
+@derive(std.Json, Eq, Show)
+@std.Json(transparent)
+pub struct Time { pub value: str }
+
+/// An ISO 8601 duration such as `PT15M` (schema format `duration`). Wire form: a plain JSON string.
+@derive(std.Json, Eq, Show)
+@std.Json(transparent)
+pub struct Duration { pub value: str }
+
+/// An exact decimal number kept as text, such as `"19.99"` (schema format `decimal`).
+/// Wire form: a plain JSON string, so no precision is lost to floating point.
+@derive(std.Json, Eq, Show)
+@std.Json(transparent)
+pub struct Decimal { pub value: str }
+
+/// Wraps `s` as an [[Email]] without validating it.
+pub fn Email.of(s: str) -> Email { Email { value: s.clone() } }
+
+/// Wraps `s` as a [[Url]] without validating it.
+pub fn Url.of(s: str) -> Url { Url { value: s.clone() } }
+
+/// Wraps `s` as a [[Uuid]] without validating it.
+pub fn Uuid.of(s: str) -> Uuid { Uuid { value: s.clone() } }
+
+/// Wraps `s` as a [[Date]] without validating it.
+pub fn Date.of(s: str) -> Date { Date { value: s.clone() } }
+
+/// Wraps `s` as a [[DateTime]] without validating it.
+pub fn DateTime.of(s: str) -> DateTime { DateTime { value: s.clone() } }
+
+/// Wraps `s` as a [[Time]] without validating it.
+pub fn Time.of(s: str) -> Time { Time { value: s.clone() } }
+
+/// Wraps `s` as a [[Duration]] without validating it.
+pub fn Duration.of(s: str) -> Duration { Duration { value: s.clone() } }
+
+/// Wraps `s` as a [[Decimal]] without validating it.
+pub fn Decimal.of(s: str) -> Decimal { Decimal { value: s.clone() } }
+
+/// Checks `s` against the `email` format and wraps it as a [[Email]]; fails `std.Malformed` when it does not match.
+pub fn Email.parse(s: str) -> Email fails { std.Malformed } {
+    if !hemotype.schema.check_format("email", s) { fail std.Malformed { at: 0 } }
+    Email { value: s.clone() }
+}
+
+/// Checks `s` against the `uri` format and wraps it as a [[Url]]; fails `std.Malformed` when it does not match.
+pub fn Url.parse(s: str) -> Url fails { std.Malformed } {
+    if !hemotype.schema.check_format("uri", s) { fail std.Malformed { at: 0 } }
+    Url { value: s.clone() }
+}
+
+/// Checks `s` against the `uuid` format and wraps it as a [[Uuid]]; fails `std.Malformed` when it does not match.
+pub fn Uuid.parse(s: str) -> Uuid fails { std.Malformed } {
+    if !hemotype.schema.check_format("uuid", s) { fail std.Malformed { at: 0 } }
+    Uuid { value: s.clone() }
+}
+
+/// Checks `s` against the `date` format and wraps it as a [[Date]]; fails `std.Malformed` when it does not match.
+pub fn Date.parse(s: str) -> Date fails { std.Malformed } {
+    if !hemotype.schema.check_format("date", s) { fail std.Malformed { at: 0 } }
+    Date { value: s.clone() }
+}
+
+/// Checks `s` against the `date-time` format and wraps it as a [[DateTime]]; fails `std.Malformed` when it does not match.
+pub fn DateTime.parse(s: str) -> DateTime fails { std.Malformed } {
+    if !hemotype.schema.check_format("date-time", s) { fail std.Malformed { at: 0 } }
+    DateTime { value: s.clone() }
+}
+
+/// Checks `s` against the `time` format and wraps it as a [[Time]]; fails `std.Malformed` when it does not match.
+pub fn Time.parse(s: str) -> Time fails { std.Malformed } {
+    if !hemotype.schema.check_format("time", s) { fail std.Malformed { at: 0 } }
+    Time { value: s.clone() }
+}
+
+/// Checks `s` against the `duration` format and wraps it as a [[Duration]]; fails `std.Malformed` when it does not match.
+pub fn Duration.parse(s: str) -> Duration fails { std.Malformed } {
+    if !hemotype.schema.check_format("duration", s) { fail std.Malformed { at: 0 } }
+    Duration { value: s.clone() }
+}
+
+/// Checks `s` against the `decimal` format and wraps it as a [[Decimal]]; fails `std.Malformed` when it does not match.
+pub fn Decimal.parse(s: str) -> Decimal fails { std.Malformed } {
+    if !hemotype.schema.check_format("decimal", s) { fail std.Malformed { at: 0 } }
+    Decimal { value: s.clone() }
+}
+
+/// Binary data. Its `std.Json` wire form is a standard base64 JSON string (with padding).
+@derive(Eq, Show)
+pub struct Base64 { pub bytes: Vec<u8> }
+
+/// Wraps `bytes` as a [[Base64]].
+pub fn Base64.of(bytes: Vec<u8>) -> Base64 { Base64 { bytes: bytes.clone() } }
+
+impl std.Json for Base64 {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        std.json.put_str(mut out, mut at, std.enc.base64_str(x.bytes.view_of(), .Standard))
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        Base64.from_json_at(bytes, mut at, 0u64)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, _depth: u64) -> Self fails { std.json.Bad } {
+        let start: u64 = at
+        let text: str = std.json.get_str(bytes, mut at)?
+        let raw: [u8] = text
+        let decoded: Vec<u8> = try {
+            std.enc.base64_decode_vec(raw, .Standard)?
+        } catch {
+            _ => fail std.json.Bad { at: start, field: .None, expected: "base64 string", found: .Str },
+        }
+        Base64 { bytes: decoded }
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        fail std.json.Bad { at: 0u64, field: .None, expected: "base64 string", found: .Missing }
+    }
+}
+
+/// Decodes standard base64 text (with padding) into a [[Base64]]; fails `std.Malformed` on bad input.
+pub fn Base64.parse(s: str) -> Base64 fails { std.Malformed } {
+    let raw: [u8] = s
+    let decoded: Vec<u8> = try {
+        std.enc.base64_decode_vec(raw, .Standard)?
+    } catch {
+        _ => fail std.Malformed { at: 0 },
+    }
+    Base64 { bytes: decoded }
+}

@@ -1,0 +1,120 @@
+namespace notes
+
+/// Where notes live. `Store.Memory` keeps them in the process, `Store.Sql` in any `sql.Db`.
+pub service Store {
+    /// Notes in id order that pass the filters, `limit` at most, after skipping `offset`.
+    fn list(q: Option<str>, tag: Option<str>, limit: u64, offset: u64) -> Vec<Note> fails { StoreError }
+    /// One note, or `Missing`.
+    fn get(id: u64) -> Note fails { StoreError }
+    /// Adds a note; `Taken` when the title exists.
+    fn create(draft: NewNote) -> Note fails { StoreError }
+    /// Replaces a note; `Missing` or `Taken`.
+    fn replace(id: u64, draft: NewNote) -> Note fails { StoreError }
+    /// Deletes a note; `Missing` when it does not exist.
+    fn remove(id: u64) -> () fails { StoreError }
+}
+
+// The note a draft turns into once it has an id.
+priv fn mem_from_draft(id: u64, d: NewNote) -> Note {
+    Note {
+        id,
+        title: d.title.clone(),
+        body: d.body.clone(),
+        status: d.status ?? Status.Draft,
+        author: d.author.clone(),
+        tags: d.tags.clone(),
+    }
+}
+
+// Whether a note passes the list filters (`q` is a case-insensitive title fragment).
+priv fn mem_matches(n: Note, q: Option<str>, tag: Option<str>) -> bool {
+    let ok_q = if q is .Some(t) { std.text.contains(std.text.ascii_lower_str(n.title), std.text.ascii_lower_str(t)) } else { true }
+    let ok_tag = if tag is .Some(t) { n.tags.contains(t) } else { true }
+    ok_q && ok_tag
+}
+
+priv fn mem_title_used(all: Vec<Note>, title: str, except: u64) -> bool {
+    for n in all {
+        if n.title == title && n.id != except { return true }
+    }
+    false
+}
+
+priv fn mem_page(all: Vec<Note>, q: Option<str>, tag: Option<str>, limit: u64, offset: u64) -> Vec<Note> {
+    let out: Vec<Note> = []
+    let skipped: u64 = 0
+    for n in all {
+        if !mem_matches(n, q, tag) { continue }
+        if skipped < offset { skipped = skipped + 1; continue }
+        if out.len() < limit { out.push(n.clone()) }
+    }
+    out
+}
+
+priv fn mem_create(mut all: Vec<Note>, draft: NewNote) -> Result<Note, StoreError> {
+    if mem_title_used(all, draft.title, 0) { return .Err(StoreError.Taken) }
+    let top: u64 = 0
+    for n in all { if n.id > top { top = n.id } }
+    let made = mem_from_draft(top + 1, draft)
+    all.push(made.clone())
+    .Ok(made)
+}
+
+priv fn mem_replace(mut all: Vec<Note>, id: u64, draft: NewNote) -> Result<Note, StoreError> {
+    if mem_title_used(all, draft.title, id) { return .Err(StoreError.Taken) }
+    for n in mut all {
+        if n.id == id {
+            n = mem_from_draft(id, draft)
+            return .Ok(n.clone())
+        }
+    }
+    .Err(StoreError.Missing)
+}
+
+priv fn mem_remove(mut all: Vec<Note>, id: u64) -> bool {
+    let before = all.len()
+    all.retain({ n => n.id != id })
+    all.len() < before
+}
+
+priv fn mem_get(all: Vec<Note>, id: u64) -> Option<Note> {
+    for n in all {
+        if n.id == id { return .Some(n.clone()) }
+    }
+    .None
+}
+
+/// Notes kept in memory behind a mutex; used by the API tests and as a stand-in database.
+pub layer Store.Memory: Store {
+    let notes: std.sync.Shared<std.sync.Mutex<Vec<Note>>> = std.sync.Shared.new_mutex<Vec<Note>>([])
+
+    fn list(q: Option<str>, tag: Option<str>, limit: u64, offset: u64) -> Vec<Note> fails { StoreError } {
+        std.sync.Shared.with_mutex(notes, { all => mem_page(all, q, tag, limit, offset) })
+    }
+
+    fn get(id: u64) -> Note fails { StoreError } {
+        let found = std.sync.Shared.with_mutex(notes, { all => mem_get(all, id) })
+        found ?? fail StoreError.Missing
+    }
+
+    fn create(draft: NewNote) -> Note fails { StoreError } {
+        let r = std.sync.Shared.with_mutex(notes, { mut all => mem_create(mut all, draft.clone()) })
+        match r {
+            .Ok(n) => n,
+            .Err(e) => fail e,
+        }
+    }
+
+    fn replace(id: u64, draft: NewNote) -> Note fails { StoreError } {
+        let r = std.sync.Shared.with_mutex(notes, { mut all => mem_replace(mut all, id, draft.clone()) })
+        match r {
+            .Ok(n) => n,
+            .Err(e) => fail e,
+        }
+    }
+
+    fn remove(id: u64) -> () fails { StoreError } {
+        let gone = std.sync.Shared.with_mutex(notes, { mut all => mem_remove(mut all, id) })
+        if !gone { fail StoreError.Missing }
+    }
+}

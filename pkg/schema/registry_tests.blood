@@ -1,0 +1,19 @@
+namespace hemotype.schema
+
+test "registry adds, gets and lists in insertion order" {
+    let r = hemotype.schema.Registry.new()
+    r.add("B", hemotype.schema.Schema.string())?
+    r.add("A", hemotype.schema.Schema.integer())?
+    assert r.names() == ["B", "A"]
+    assert r.get("A") is .Some(_)
+    assert r.get("Z") is .None
+}
+
+test "registry: same schema is a no-op, different schema conflicts" {
+    let r = hemotype.schema.Registry.new()
+    r.add("A", hemotype.schema.Schema.string())?
+    r.add("A", hemotype.schema.Schema.string())?
+    assert r.schemas.len() == 1
+    let c = try { r.add("A", hemotype.schema.Schema.integer())?; false } catch { hemotype.schema.SchemaConflict { .. } => true }
+    assert c
+}

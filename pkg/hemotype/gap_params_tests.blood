@@ -1,0 +1,108 @@
+namespace hemotype
+
+/// Fixture for the parameter title row.
+@derive(http.Api, hemotype.ApiMeta)
+priv service GapTitled {
+    /// Titled query parameter.
+    @http.get(path: "/t")
+    @http.query_params(who)
+    @hemotype.param(who_title: "Person name", who_description: "Who")
+    fn t(who: str) -> str
+}
+
+layer GapTitled.Impl: GapTitled {
+    fn t(who: str) -> str { who.clone() }
+}
+
+test "gap param title: reaches the parameter schema" {
+    provide { GapTitled.Impl, GapTitled.Http.App, App(move Spec.new("Gap").api(GapTitled.Http.contract(), GapTitled.Api.meta())) } {
+        let r = http.call(.Get, "/openapi.json")
+        let doc = match r.body {
+            .Text(t) => t.clone(),
+            _ => "",
+        }
+        assert doc.contains("\"title\":\"Person name\"")
+        assert doc.contains("\"description\":\"Who\"")
+    }
+}
+
+@derive(std.Json, Eq, Show, hemotype.Model)
+priv struct GapTags {
+    @hemotype.Model(unique: true)
+    tags: Vec<str>,
+}
+
+/// Fixture for the unique array row.
+@derive(http.Api, hemotype.ApiMeta)
+priv service GapSet {
+    /// Stores a set of tags.
+    @http.post(path: "/tags")
+    @http.body(b)
+    fn put_tags(b: GapTags) -> u64
+}
+
+layer GapSet.Impl: GapSet {
+    fn put_tags(b: GapTags) -> u64 { b.tags.len() }
+}
+
+priv fn gap_text(r: http.Response) -> str {
+    match r.body {
+        .Text(t) => t.clone(),
+        _ => "",
+    }
+}
+
+test "gap unique arrays: uniqueItems in the schema and 422 on duplicates" {
+    provide { GapSet.Impl, GapSet.Http.App, App(move Spec.new("Gap").api(GapSet.Http.contract(), GapSet.Api.meta())) } {
+        assert gap_text(http.call(.Get, "/openapi.json")).contains("\"uniqueItems\":true")
+        let json = "Content-Type: application/json"
+        assert http.call(.Post, "/tags", json, "{\"tags\":[\"a\",\"b\"]}").status == 200
+        let dup = http.call(.Post, "/tags", json, "{\"tags\":[\"a\",\"b\",\"a\"]}")
+        assert dup.status == 422
+        assert gap_text(dup).contains("\"rule\":\"unique\"")
+    }
+}
+
+/// Shared parameter group.
+@derive(Copy, Eq, Show, http.Query, std.Json, hemotype.Model)
+priv struct GapPagination {
+    @hemotype.Model(ge: 1, le: 100, description: "Page size")
+    limit: u64 = 20,
+    @hemotype.Model(ge: 0)
+    offset: u64 = 0,
+}
+
+/// Fixture for the shared parameter group row.
+@derive(http.Api, hemotype.ApiMeta)
+priv service GapLists {
+    /// Lists notes.
+    @http.get(path: "/notes")
+    @http.query_struct(p)
+    fn notes(p: GapPagination) -> str
+    /// Lists users.
+    @http.get(path: "/users")
+    @http.query_struct(p)
+    fn users(p: GapPagination) -> str
+}
+
+layer GapLists.Impl: GapLists {
+    fn notes(p: GapPagination) -> str { "notes ${p.limit} ${p.offset}" }
+    fn users(p: GapPagination) -> str { "users ${p.limit} ${p.offset}" }
+}
+
+test "gap shared query struct: documented per field on two ops, 422 on a bad limit" {
+    provide { GapLists.Impl, GapLists.Http.App, App(move Spec.new("Gap").api(GapLists.Http.contract(), GapLists.Api.meta())) } {
+        let doc = gap_text(http.call(.Get, "/openapi.json"))
+        assert doc.contains("\"name\":\"limit\"")
+        assert doc.contains("\"name\":\"offset\"")
+        assert doc.contains("\"maximum\":100")
+        assert doc.contains("\"description\":\"Page size\"")
+        assert !doc.contains("\"name\":\"p\"")
+        assert gap_text(http.call(.Get, "/notes?limit=5&offset=2")) == "notes 5 2"
+        assert gap_text(http.call(.Get, "/users")) == "users 20 0"
+        let bad = http.call(.Get, "/users?limit=500")
+        assert bad.status == 422
+        assert gap_text(bad).contains("\"loc\":[\"query\",\"limit\"]")
+        assert http.call(.Get, "/notes?limit=0").status == 422
+    }
+}

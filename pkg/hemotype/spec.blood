@@ -1,0 +1,280 @@
+namespace hemotype
+
+/// A problem found while building or checking the application description (see [[Spec.check]]).
+@derive(Eq, Show)
+pub struct SpecError { pub detail: str }
+
+/// How the guard treats routes that no operation of the contract describes (static files, a frontend, metrics).
+pub struct RouteRule { pub prefix: str, pub public: bool, pub scopes: Vec<str> }
+
+/// Application metadata and wiring options for [[App]]. Build it fluently, then pass it by `move`:
+/// `hemotype.App(Spec.new("Notes").version("1.0.0").api(Root.Http.contract(), Root.Api.meta()))`.
+pub struct Spec {
+    pub title: str,
+    pub version: str = "0.1.0",
+    pub summary: str = "",
+    pub description: str = "",
+    pub terms: str = "",
+    pub contact: hemotype.schema.Contact = hemotype.schema.Contact.new(),
+    pub license: hemotype.schema.License = hemotype.schema.License.new(""),
+    pub servers: Vec<hemotype.schema.Server> = [],
+    pub root_path: str = "",
+    pub tags: Vec<hemotype.schema.Tag> = [],
+    pub endpoints: Vec<http.EndpointContract> = [],
+    pub meta: ServiceMeta = ServiceMeta { name: "" },
+    pub openapi_path: str = "/openapi.json",
+    pub health_path: str = "/health",
+    pub ready_path: str = "/ready",
+    pub strict_json: bool = true,
+    pub forbid_unknown_query: bool = false,
+    pub extra_json: str = "",
+    pub docs_on: bool = true,
+    pub docs: hemotype.docs.DocsConfig = hemotype.docs.DocsConfig.new(""),
+    pub try_it: bool = false,
+    pub mcp: Option<hemotype.mcp.McpConfig> = .None,
+    pub auth: Option<hemotype.auth.AuthConfig> = .None,
+    pub rates: Vec<RateRule> = [],
+    pub op_extras: Vec<(str, str)> = [],
+    pub models: Vec<ModelEntry> = [],
+    pub webhooks: Vec<hemotype.schema.Operation> = [],
+    pub operations: Vec<hemotype.schema.Operation> = [],
+    pub forms: FormConfig = FormConfig.default(),
+    pub route_rules: Vec<RouteRule> = [],
+    pub docs_cookie_secure: bool = true,
+}
+
+/// A spec titled `title` with version `0.1.0` and the default `/openapi.json`, `/health`, `/ready` routes.
+pub fn Spec.new(title: str) -> Spec { Spec { title: title.clone() } }
+
+/// Sets `info.version`.
+pub fn Spec.version(move s: Spec, v: str) -> Spec {
+    s.version = v.clone()
+    s
+}
+
+/// Sets `info.summary`.
+pub fn Spec.summary(move s: Spec, text: str) -> Spec {
+    s.summary = text.clone()
+    s
+}
+
+/// Sets `info.description` (Markdown).
+pub fn Spec.description(move s: Spec, md: str) -> Spec {
+    s.description = md.clone()
+    s
+}
+
+/// Sets `info.termsOfService`.
+pub fn Spec.terms(move s: Spec, url: str) -> Spec {
+    s.terms = url.clone()
+    s
+}
+
+/// Sets `info.contact`; pass `""` for any part you do not want.
+pub fn Spec.contact(move s: Spec, name: str, url: str, email: str) -> Spec {
+    s.contact = hemotype.schema.Contact { name: name.clone(), url: url.clone(), email: email.clone() }
+    s
+}
+
+/// Sets the license name.
+pub fn Spec.license(move s: Spec, name: str) -> Spec {
+    s.license.name = name.clone()
+    s
+}
+
+/// Sets the SPDX license identifier (clears a license URL: OpenAPI allows only one of them).
+pub fn Spec.license_id(move s: Spec, spdx: str) -> Spec {
+    s.license.identifier = spdx.clone()
+    s.license.url = ""
+    s
+}
+
+/// Sets the license URL (clears an SPDX identifier).
+pub fn Spec.license_url(move s: Spec, url: str) -> Spec {
+    s.license.url = url.clone()
+    s.license.identifier = ""
+    s
+}
+
+/// Adds a server entry.
+pub fn Spec.server(move s: Spec, url: str, description: str) -> Spec {
+    s.servers.push(hemotype.schema.Server { url: url.clone(), description: description.clone() })
+    s
+}
+
+/// Declares that the app is served under `prefix` by a proxy that strips it: when no server is set, the
+/// document lists a server `prefix`.
+pub fn Spec.root_path(move s: Spec, prefix: str) -> Spec {
+    s.root_path = prefix.clone()
+    s
+}
+
+/// Declares a tag; declaration order is the order of `tags` in the document.
+pub fn Spec.tag(move s: Spec, name: str, description: str) -> Spec {
+    s.tags.push(hemotype.schema.Tag { name: name.clone(), description: description.clone(), docs_url: "", docs_description: "" })
+    s
+}
+
+/// Adds external documentation to the tag `name` (declares the tag when it is new).
+pub fn Spec.tag_docs(move s: Spec, name: str, url: str, description: str) -> Spec {
+    for t in mut s.tags {
+        if t.name == name {
+            t.docs_url = url.clone()
+            t.docs_description = description.clone()
+            return s
+        }
+    }
+    s.tags.push(hemotype.schema.Tag { name: name.clone(), description: "", docs_url: url.clone(), docs_description: description.clone() })
+    s
+}
+
+/// Sets the endpoints and metadata the document is built from. Call it once per app with the ROOT
+/// contract (`Root.Http.contract()`) and the merged [[ServiceMeta]] of every service.
+pub fn Spec.api(move s: Spec, contract: http.ApiContract, meta: ServiceMeta) -> Spec {
+    s.endpoints = contract.endpoints.clone()
+    s.meta = meta.clone()
+    s
+}
+
+/// Sets the path of the OpenAPI document route; `""` turns the route off.
+pub fn Spec.openapi_url(move s: Spec, path: str) -> Spec {
+    s.openapi_path = path.clone()
+    s
+}
+
+/// Sets the liveness route path (`""` turns it off).
+pub fn Spec.health_url(move s: Spec, path: str) -> Spec {
+    s.health_path = path.clone()
+    s
+}
+
+/// Sets the readiness route path (`""` turns it off).
+pub fn Spec.ready_url(move s: Spec, path: str) -> Spec {
+    s.ready_path = path.clone()
+    s
+}
+
+/// With `on` (the default) a JSON-body operation answers 415 to a request whose `Content-Type` is not JSON.
+pub fn Spec.strict_json(move s: Spec, on: bool) -> Spec {
+    s.strict_json = on
+    s
+}
+
+/// With `on`, a query key the operation does not declare is a validation error (default off).
+pub fn Spec.forbid_unknown_query(move s: Spec, on: bool) -> Spec {
+    s.forbid_unknown_query = on
+    s
+}
+
+/// Merges `json` (an object text such as `{"x-logo":{"url":"/logo.png"}}`) into the document root.
+pub fn Spec.openapi_extra(move s: Spec, json: str) -> Spec {
+    s.extra_json = json.clone()
+    s
+}
+
+/// Merges `json` (an object text such as `{"x-audience":"internal"}`) into the operation whose final
+/// `operationId` is `operation_id`: every key is added to the operation object (use `x-` keys). Several
+/// calls for one operation all apply.
+pub fn Spec.operation_extra(move s: Spec, operation_id: str, json: str) -> Spec {
+    s.op_extras.push((operation_id.clone(), json.clone()))
+    s
+}
+
+/// Serves the docs pages with `cfg` (`/docs` and `/reference` by default). Docs are on unless [[Spec.no_docs]].
+/// The try-it switch is [[Spec.try_it]], not `cfg.try_it`.
+pub fn Spec.docs(move s: Spec, cfg: hemotype.docs.DocsConfig) -> Spec {
+    s.docs = cfg.clone()
+    s.docs_on = true
+    s
+}
+
+/// Turns the docs routes off.
+pub fn Spec.no_docs(move s: Spec) -> Spec {
+    s.docs_on = false
+    s
+}
+
+/// Turns the try-it routes (`POST {docs}/try`, `POST {docs}/authorize`) on or off; off by default.
+/// Scaffolded apps pass [[is_dev]].
+pub fn Spec.try_it(move s: Spec, on: bool) -> Spec {
+    s.try_it = on
+    s
+}
+
+/// Sets the `Secure` flag of the docs token cookie (on by default). Local development over plain HTTP can pass
+/// `!is_dev()`; browsers also keep `Secure` cookies for `localhost`.
+pub fn Spec.docs_cookie_secure(move s: Spec, on: bool) -> Spec {
+    s.docs_cookie_secure = on
+    s
+}
+
+/// Serves an MCP endpoint (`cfg.path`, default `/mcp`) whose tools come from the operations.
+pub fn Spec.mcp(move s: Spec, cfg: hemotype.mcp.McpConfig) -> Spec {
+    s.mcp = .Some(cfg.clone())
+    s
+}
+
+/// Configures authentication. It needs [[SecureApp]]: [[App]] refuses to serve an app with security set.
+pub fn Spec.security(move s: Spec, cfg: hemotype.auth.AuthConfig) -> Spec {
+    s.auth = .Some(cfg.clone())
+    s
+}
+
+/// Marks every route under `prefix` that no operation of the contract describes (static files, a frontend,
+/// metrics) as public: [[SecureApp]] lets it through without credentials. `prefix` matches whole path segments
+/// (`/static` covers `/static` and `/static/a.css`, not `/staticx`); the longest matching prefix wins. Without a
+/// rule such a route is denied by default and any valid credential passes. Note that an anonymous caller can tell
+/// a protected uncontracted path (401) from a missing one (404).
+pub fn Spec.public_prefix(move s: Spec, prefix: str) -> Spec {
+    s.route_rules.push(RouteRule { prefix: prefix.clone(), public: true, scopes: [] })
+    s
+}
+
+/// Requires `scopes` for every route under `prefix` that no operation of the contract describes (see
+/// [[Spec.public_prefix]] for the matching rules). Credentials are always required.
+pub fn Spec.scopes_for_prefix(move s: Spec, prefix: str, scopes: Vec<str>) -> Spec {
+    s.route_rules.push(RouteRule { prefix: prefix.clone(), public: false, scopes: scopes.clone() })
+    s
+}
+
+/// Documents rate limits (`RateLimitConfig.rules()`): matching operations get a `429` response with
+/// `Retry-After`. Documentation only; enforcement is the [[RateLimit]] layer.
+pub fn Spec.rate_limits(move s: Spec, rules: Vec<RateRule>) -> Spec {
+    for r in rules { s.rates.push(r.clone()) }
+    s
+}
+
+/// True when the `HEMOTYPE_ENV` environment variable is `dev`.
+pub fn is_dev() -> bool needs { std.sys.Env } {
+    (std.sys.Env.var("HEMOTYPE_ENV") ?? "") == "dev"
+}
+
+/// Registers extra models (`Filter.Model.entries()`): needed for `query_struct` parameter types, which the
+/// service metadata does not list, and for models that only appear in hand-written responses.
+pub fn Spec.models(move s: Spec, entries: Vec<ModelEntry>) -> Spec {
+    for e in entries { s.models.push(e.clone()) }
+    s
+}
+
+/// Adds a webhook (an operation the API sends, documented under `webhooks`).
+pub fn Spec.webhook(move s: Spec, op: hemotype.schema.Operation) -> Spec {
+    s.webhooks.push(op.clone())
+    s
+}
+
+/// Documents an operation that no derived service describes (live SSE, pull streams, WebSockets; see
+/// [[live_sse_operation]], [[live_pull_operation]], [[live_ws_operation]]). It is added to `paths` of the document.
+pub fn Spec.document(move s: Spec, op: hemotype.schema.Operation) -> Spec {
+    s.operations.push(op.clone())
+    s
+}
+
+/// Copies the service tags onto every operation that has none. Call it on each service's metadata BEFORE
+/// [[ServiceMeta.merge]]: after merging, the service of an operation is no longer known, so operations
+/// without tags would otherwise be listed under every tag of every service.
+pub fn ServiceMeta.with_op_tags(move m: ServiceMeta) -> ServiceMeta {
+    for o in mut m.ops {
+        if o.tags.len() == 0 { o.tags = m.tags.clone() }
+    }
+    m
+}

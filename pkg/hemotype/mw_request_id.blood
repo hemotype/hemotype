@@ -1,0 +1,44 @@
+namespace hemotype
+
+/// Settings for [[RequestId]].
+pub struct RequestIdConfig {
+    pub header: str = "X-Request-Id",
+}
+
+/// Default header name `X-Request-Id`.
+pub fn RequestIdConfig.default() -> RequestIdConfig { RequestIdConfig {} }
+
+/// Uses another header name.
+pub fn RequestIdConfig.with_header(move c: RequestIdConfig, name: str) -> RequestIdConfig {
+    c.header = name.clone()
+    c
+}
+
+/// A usable id is 1 to 128 visible ASCII characters.
+priv fn request_id_valid(id: str) -> bool {
+    if id.len() == 0 || id.len() > 128 { return false }
+    for i in 0..id.len() {
+        let b = id.byte(i)
+        if b <= 32 || b >= 127 { return false }
+    }
+    true
+}
+
+/// Keeps a valid incoming request id or makes a random one, and echoes it in the response.
+layer RequestId(move cfg: RequestIdConfig): http.App needs { http.App, std.sys.Random } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        http.App.routes(mut b)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let given = mw_req_header(req, cfg.header)
+        let id = if request_id_valid(given) {
+            given
+        } else {
+            let raw: Vec<u8> = std.sys.Random.bytes(16) ?? [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+            std.text.to_hex(raw)
+        }
+        let resp = http.App.handle(mut req)
+        resp.with_header(cfg.header, id)
+    }
+}

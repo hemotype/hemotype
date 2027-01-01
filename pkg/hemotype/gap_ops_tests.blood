@@ -1,0 +1,81 @@
+namespace hemotype
+
+@derive(std.Json, Eq, Show, hemotype.Model)
+priv struct GapUpload {
+    @hemotype.Model(format: "binary")
+    avatar: str,
+}
+
+/// Fixture for the operation-id matching row.
+@derive(http.Api, hemotype.ApiMeta)
+priv service GapOps {
+    /// Uploads one file.
+    @http.post(path: "/up")
+    @http.raw_body(raw)
+    @hemotype.op(operation_id: "upload_avatar")
+    fn up(raw: Vec<u8>) -> str
+}
+
+layer GapOps.Mem: GapOps {
+    fn up(_raw: Vec<u8>) -> str { "ok" }
+}
+
+priv fn gap_ops_spec() -> Spec {
+    Spec.new("Gap").api(GapOps.Http.contract(), GapOps.Api.meta())
+}
+
+priv fn gap_ops_doc(s: Spec) -> str fails { SpecError } {
+    let doc = build_openapi(s)?
+    doc.to_json()
+}
+
+test "gap form ids: the override id and the contract name both register a form" {
+    let by_override = gap_ops_spec().form_with("upload_avatar", GapUpload.Model.entries())
+    assert gap_ops_doc(by_override)?.contains("multipart/form-data")
+    let by_name = gap_ops_spec().form_with("up", GapUpload.Model.entries())
+    assert gap_ops_doc(by_name)?.contains("multipart/form-data")
+}
+
+test "gap spec check: unknown operation names in per-operation settings fail clearly" {
+    let ok = gap_ops_spec().form_with("up", GapUpload.Model.entries()).operation_extra("upload_avatar", "{\"x-a\":1}")
+    assert (try ok.check()) is .Ok(_)
+    let bad_form = gap_ops_spec().form("nope", "GapUpload")
+    let r = try bad_form.check()
+    assert r is .Err(_)
+    let msg = match r {
+        .Err(e) => e.detail.clone(),
+        .Ok(_) => "",
+    }
+    assert msg.contains("form")
+    assert msg.contains("nope")
+    let bad_extra = gap_ops_spec().operation_extra("ghost", "{\"x-a\":1}")
+    let r2 = try bad_extra.check()
+    let msg2 = match r2 {
+        .Err(e) => e.detail.clone(),
+        .Ok(_) => "",
+    }
+    assert msg2.contains("operation_extra")
+    assert msg2.contains("ghost")
+    let bad_file = gap_ops_spec().form_file_type("zzz", "avatar", "image/png")
+    assert (try bad_file.check()) is .Err(_)
+}
+
+test "gap spec check: the App startup build reports an unknown operation name" {
+    let st = app_build(gap_ops_spec().form("nope", "GapUpload"))
+    assert st.error.contains("nope")
+    assert app_build(gap_ops_spec()).error == ""
+}
+
+test "gap spec check: a bad spec answers a generic 500 and the detail is only in the startup log line" {
+    let bad = gap_ops_spec().form("nope", "GapUpload")
+    let line = app_startup_error(bad) ?? ""
+    assert line.contains("\"event\":\"error\"")
+    assert line.contains("nope")
+    assert app_startup_error(gap_ops_spec()) is .None
+    provide { GapOps.Mem, GapOps.Http.App, App(move bad) } {
+        let r = http.call(.Get, "/health")
+        assert r.status == 500
+        assert !ig_body(r).contains("nope")
+        assert ig_body(r).contains("not configured correctly")
+    }
+}

@@ -1,0 +1,99 @@
+namespace hemotype
+
+fn gz_plain() -> str {
+    mw_body(http.Response.json(200, MwMsg { text: mw_test_repeat("abcdefgh", 400) }))
+}
+
+test "gzip compresses and decompresses back to the original" {
+    provide { MwBase, Gzip(GzipConfig.default()) } {
+        let r = http.call(.Get, "/big", "Accept-Encoding: gzip, deflate")
+        assert r.status == 200
+        assert r.header("Content-Encoding") == .Some("gzip")
+        assert (r.header("Vary") ?? "").contains("Accept-Encoding")
+        assert r.body.len() < 3200
+        let raw = std.compress.gzip.decompress(r.body.as_bytes(), 1_000_000)?
+        assert std.bytes.to_str(raw.view_of())? == gz_plain()
+    }
+}
+
+test "gzip skips small bodies, missing or refused encoding, encoded and sse" {
+    provide { MwBase, Gzip(GzipConfig.default()) } {
+        let small = http.call(.Get, "/hello", "Accept-Encoding: gzip")
+        assert small.header("Content-Encoding") is .None
+        let none = http.call(.Get, "/big")
+        assert none.header("Content-Encoding") is .None
+        let refused = http.call(.Get, "/big", "Accept-Encoding: gzip;q=0")
+        assert refused.header("Content-Encoding") is .None
+        let enc = http.call(.Get, "/encoded", "Accept-Encoding: gzip")
+        assert enc.header("Content-Encoding") == .Some("br")
+        let sse = http.call(.Get, "/sse", "Accept-Encoding: gzip")
+        assert sse.header("Content-Encoding") is .None
+    }
+}
+
+test "gzip min_bytes is configurable" {
+    let cfg = GzipConfig.default().with_min_bytes(10)
+    provide { MwBase, Gzip(move cfg) } {
+        let h = http.call(.Get, "/hello", "Accept-Encoding: gzip")
+        assert h.header("Content-Encoding") == .Some("gzip")
+    }
+}
+
+layer GzInner: http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/partial", 1u32)?
+        b.add(.Get, "/range", 2u32)?
+        b.add(.Get, "/notransform", 3u32)?
+        b.add(.Get, "/tagged", 4u32)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let big = mw_test_repeat("abcdefgh", 400)
+        match req.route_id {
+            1 => http.Response.text(206, big).with_content_type("text/plain"),
+            2 => http.Response.text(200, big).with_content_type("text/plain").with_added_header("Content-Range", "bytes 0-9/100"),
+            3 => http.Response.text(200, big).with_content_type("text/plain").with_added_header("Cache-Control", "public, no-transform"),
+            4 => http.Response.text(200, big).with_content_type("text/plain").with_added_header("Content-Length", "3200").with_added_header("ETag", "\"abc\""),
+            _ => http.Response.status(404),
+        }
+    }
+}
+
+test "gzip explicit gzip q=0 beats a wildcard and q is parsed as a number" {
+    provide { MwBase, Gzip(GzipConfig.default()) } {
+        let no = http.call(.Get, "/big", "Accept-Encoding: gzip;q=0, *;q=1")
+        assert no.header("Content-Encoding") is .None
+        let no2 = http.call(.Get, "/big", "Accept-Encoding: *;q=1, gzip; q=0.000")
+        assert no2.header("Content-Encoding") is .None
+        let low = http.call(.Get, "/big", "Accept-Encoding: gzip;q=0.1")
+        assert low.header("Content-Encoding") == .Some("gzip")
+        let star = http.call(.Get, "/big", "Accept-Encoding: *")
+        assert star.header("Content-Encoding") == .Some("gzip")
+        let star0 = http.call(.Get, "/big", "Accept-Encoding: *;q=0")
+        assert star0.header("Content-Encoding") is .None
+    }
+}
+
+test "gzip leaves partial, ranged and no-transform responses alone" {
+    provide { GzInner, Gzip(GzipConfig.default()) } {
+        assert http.call(.Get, "/partial", "Accept-Encoding: gzip").header("Content-Encoding") is .None
+        assert http.call(.Get, "/range", "Accept-Encoding: gzip").header("Content-Encoding") is .None
+        assert http.call(.Get, "/notransform", "Accept-Encoding: gzip").header("Content-Encoding") is .None
+    }
+}
+
+test "gzip drops stale Content-Length, weakens ETag and always varies" {
+    provide { GzInner, Gzip(GzipConfig.default()) } {
+        let r = http.call(.Get, "/tagged", "Accept-Encoding: gzip")
+        assert r.header("Content-Encoding") == .Some("gzip")
+        assert r.header("Content-Length") is .None
+        assert r.header("ETag") == .Some("W/\"abc\"")
+        let plain = http.call(.Get, "/tagged")
+        assert (plain.header("Vary") ?? "").contains("Accept-Encoding")
+        assert plain.header("ETag") == .Some("\"abc\"")
+    }
+    provide { MwBase, Gzip(GzipConfig.default()) } {
+        let small = http.call(.Get, "/hello", "Accept-Encoding: gzip")
+        assert (small.header("Vary") ?? "").contains("Accept-Encoding")
+    }
+}

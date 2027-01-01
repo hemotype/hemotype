@@ -1,0 +1,533 @@
+/// WARNING: Blood crypto is unaudited (JWT, PBKDF2 and HMAC come from the `jwt` and `crypto`
+/// packages). Terminate TLS in nginx.
+///
+/// The guard turns configured credential schemes plus per-operation requirements into a decision.
+/// It is pure data in, data out: the app fills a `RequestView`, calls `decide`, and answers the
+/// `Denial` or continues with the `Principal`.
+namespace hemotype.auth
+
+/// Where an API key travels.
+@derive(Copy, Eq, Show)
+pub enum KeyIn {
+    Header,
+    Query,
+    Cookie,
+}
+
+/// A static API key and the identity and scopes it grants.
+@derive(Eq)
+pub struct ApiKey {
+    pub key: str
+    pub subject: str
+    pub scopes: Vec<str>
+}
+
+/// A Basic-auth user: a PHC hash made by `hash_password` and the scopes granted.
+@derive(Eq)
+pub struct BasicUser {
+    pub user: str
+    pub phc_hash: str
+    pub scopes: Vec<str>
+}
+
+/// One OAuth2 flow declared for OpenAPI: `kind` is `authorizationCode` or `clientCredentials`
+/// (`password` is declared with `AuthConfig.password_flow`). Empty URLs are left out.
+@derive(Eq)
+pub struct OAuthFlowCfg {
+    pub kind: str
+    pub authorization_url: str
+    pub token_url: str
+    pub refresh_url: str
+    pub scopes: Vec<(str, str)>
+}
+
+/// The HS256 verifier of a token scheme: signing `secret` and the `iss` the tokens must carry ("" = any).
+@derive(Eq)
+pub struct JwtVerifier {
+    pub secret: str
+    pub issuer: str
+}
+
+/// The endpoints of an OAuth2 flow; empty ones are left out of the document.
+@derive(Eq)
+pub struct OAuthUrls {
+    pub authorization: str
+    pub token: str
+    pub refresh: str
+}
+
+/// A Digest user: `ha1` is `digest_ha1(user, realm, password)` (lower-case hex), so no password is stored.
+@derive(Eq)
+pub struct DigestUser {
+    pub user: str
+    pub ha1: str
+    pub scopes: Vec<str>
+}
+
+/// How one scheme reads and checks credentials.
+pub enum SchemeKind {
+    /// OAuth2 (authorization-code or client-credentials flows): the access token is an HS256 JWT sent as
+    /// a bearer token and verified like `BearerJwt`; its `scope` claim gives the scopes.
+    OAuth2 { flows: Vec<OAuthFlowCfg>, secret: str, issuer: str, audience: str }
+    /// OpenID Connect: the ID/access token is an HS256 JWT verified like `BearerJwt`.
+    OpenIdConnect { url: str, secret: str, issuer: str, audience: str }
+    /// HTTP Digest (RFC 7616, SHA-256, `qop=auth`). Nonces are signed with `secret` and valid for 300 s.
+    Digest { realm: str, secret: str, users: Vec<DigestUser> }
+    ApiKey { location: KeyIn, param_name: str, keys: Vec<ApiKey> }
+    BearerJwt { secret: str, issuer: str, audience: str }
+    Basic { realm: str, users: Vec<BasicUser> }
+    Session { cookie_name: str, secret: str }
+}
+
+/// A named scheme (the name is what OpenAPI `securitySchemes` would use).
+pub struct Scheme {
+    pub name: str
+    pub kind: SchemeKind
+}
+
+/// Auth settings of an app, built fluently from `AuthConfig.new()`. Schemes are tried in the order
+/// they were added.
+pub struct AuthConfig {
+    pub schemes: Vec<Scheme>
+    pub deny_by_default: bool
+    /// Docs metadata for the OAuth2 password flow: token URL ("" when unused).
+    pub token_url: str
+    /// Docs metadata for the OAuth2 password flow: `(scope, description)` pairs.
+    pub flow_scopes: Vec<(str, str)>
+}
+
+/// An empty configuration with `deny_by_default` on.
+pub fn AuthConfig.new() -> AuthConfig {
+    AuthConfig { schemes: [], deny_by_default: true, token_url: "", flow_scopes: [] }
+}
+
+/// Adds an API-key scheme reading `param_name` from `location`.
+pub fn AuthConfig.api_key(move c: AuthConfig, scheme: str, location: KeyIn, param_name: str, keys: Vec<ApiKey>) -> AuthConfig {
+    let out = c
+    out.schemes.push(Scheme {
+        name: scheme.clone(),
+        kind: .ApiKey { location, param_name: param_name.clone(), keys: keys.clone() },
+    })
+    out
+}
+
+/// Adds a bearer-JWT scheme (HS256). A non-empty `issuer` must equal the token's `iss`; see
+/// `with_audience` for `aud`. Tokens with a future `nbf` or a past `exp` are refused.
+pub fn AuthConfig.bearer_jwt(move c: AuthConfig, scheme: str, secret: str, issuer: str) -> AuthConfig {
+    let out = c
+    out.schemes.push(Scheme {
+        name: scheme.clone(),
+        kind: .BearerJwt { secret: secret.clone(), issuer: issuer.clone(), audience: "" },
+    })
+    out
+}
+
+/// Requires the named bearer, OAuth2 or OpenID Connect scheme's tokens to carry `audience` in `aud`
+/// (a string or an array). An empty `audience` turns the check off (the default).
+pub fn AuthConfig.with_audience(move c: AuthConfig, scheme: str, audience: str) -> AuthConfig {
+    let out = c
+    for s in mut out.schemes {
+        if s.name == scheme {
+            let kind = std.mem.replace(mut s.kind, .Basic { realm: "", users: [] })
+            s.kind = match move kind {
+                .BearerJwt { secret, issuer, .. } => .BearerJwt { secret, issuer, audience: audience.clone() },
+                .OAuth2 { flows, secret, issuer, .. } => .OAuth2 { flows, secret, issuer, audience: audience.clone() },
+                .OpenIdConnect { url, secret, issuer, .. } => .OpenIdConnect { url, secret, issuer, audience: audience.clone() },
+                other => other,
+            }
+        }
+    }
+    out
+}
+
+/// Adds an HTTP Basic scheme; `realm` goes into the `WWW-Authenticate` challenge.
+pub fn AuthConfig.basic(move c: AuthConfig, scheme: str, realm: str, users: Vec<BasicUser>) -> AuthConfig {
+    let out = c
+    out.schemes.push(Scheme {
+        name: scheme.clone(),
+        kind: .Basic { realm: realm.clone(), users: users.clone() },
+    })
+    out
+}
+
+/// Adds a signed-session-cookie scheme (see `sign_until`); the unsigned cookie value is the subject
+/// and an expired cookie is refused. A `secret` shorter than `MIN_SECRET_BYTES` (32) refuses every cookie. `RateLimit` should run before (outside) the guard.
+pub fn AuthConfig.session(move c: AuthConfig, scheme: str, cookie_name: str, secret: str) -> AuthConfig {
+    let out = c
+    out.schemes.push(Scheme {
+        name: scheme.clone(),
+        kind: .Session { cookie_name: cookie_name.clone(), secret: secret.clone() },
+    })
+    out
+}
+
+/// Declares an OAuth2 authorization-code scheme. Tokens are HS256 JWTs checked like `bearer_jwt`
+/// (`jwt.secret`, non-empty `jwt.issuer`: an empty issuer makes the guard refuse every token); `with_audience` adds an `aud` check; a missing token answers `401 Bearer realm="api"`.
+pub fn AuthConfig.oauth2_code(move c: AuthConfig, scheme: str, urls: OAuthUrls, scopes: Vec<(str, str)>, jwt: JwtVerifier) -> AuthConfig {
+    let out = c
+    let flow = OAuthFlowCfg {
+        kind: "authorizationCode",
+        authorization_url: urls.authorization.clone(),
+        token_url: urls.token.clone(),
+        refresh_url: urls.refresh.clone(),
+        scopes: scopes.clone(),
+    }
+    out.schemes.push(Scheme { name: scheme.clone(), kind: .OAuth2 { flows: [flow], secret: jwt.secret.clone(), issuer: jwt.issuer.clone(), audience: "" } })
+    out
+}
+
+/// Declares an OAuth2 client-credentials scheme (`urls.authorization` is ignored); tokens are verified as in `oauth2_code`.
+pub fn AuthConfig.oauth2_client_credentials(move c: AuthConfig, scheme: str, urls: OAuthUrls, scopes: Vec<(str, str)>, jwt: JwtVerifier) -> AuthConfig {
+    let out = c
+    let flow = OAuthFlowCfg {
+        kind: "clientCredentials",
+        authorization_url: "",
+        token_url: urls.token.clone(),
+        refresh_url: urls.refresh.clone(),
+        scopes: scopes.clone(),
+    }
+    out.schemes.push(Scheme { name: scheme.clone(), kind: .OAuth2 { flows: [flow], secret: jwt.secret.clone(), issuer: jwt.issuer.clone(), audience: "" } })
+    out
+}
+
+/// Declares an OpenID Connect scheme (`openid_connect_url` is the discovery document); tokens are HS256
+/// JWTs verified like `bearer_jwt`, scopes from the `scope` claim.
+pub fn AuthConfig.openid_connect(move c: AuthConfig, scheme: str, openid_connect_url: str, jwt: JwtVerifier) -> AuthConfig {
+    let out = c
+    out.schemes.push(Scheme { name: scheme.clone(), kind: .OpenIdConnect { url: openid_connect_url.clone(), secret: jwt.secret.clone(), issuer: jwt.issuer.clone(), audience: "" } })
+    out
+}
+
+/// Declares an HTTP Digest scheme (SHA-256, `qop=auth`). `nonce_secret.secret` signs the nonces and must be at
+/// least `MIN_SECRET_BYTES` (32) long, otherwise no nonce can be issued and every request is refused; its `issuer`
+/// is unused. Nonces carry their own MAC label, so they are not valid session cookies. A well-signed but expired
+/// nonce with the right response answers 401 with `stale=true`. `decide` does not remember `nc`: use
+/// `decide_with_ledger` to refuse a replayed or lower `nc`. Unaudited crypto: see the package warning.
+pub fn AuthConfig.digest(move c: AuthConfig, scheme: str, realm: str, nonce_secret: JwtVerifier, users: Vec<DigestUser>) -> AuthConfig {
+    let out = c
+    out.schemes.push(Scheme { name: scheme.clone(), kind: .Digest { realm: realm.clone(), secret: nonce_secret.secret.clone(), users: users.clone() } })
+    out
+}
+
+/// Records the OAuth2 password-flow token URL and scope descriptions (metadata for docs).
+pub fn AuthConfig.password_flow(move c: AuthConfig, token_url: str, scopes: Vec<(str, str)>) -> AuthConfig {
+    let out = c
+    out.token_url = token_url.clone()
+    out.flow_scopes = scopes.clone()
+    out
+}
+
+/// Sets `deny_by_default`. When off, an operation that is not public and lists no scopes is
+/// treated as public.
+pub fn AuthConfig.deny_by_default(move c: AuthConfig, on: bool) -> AuthConfig {
+    let out = c
+    out.deny_by_default = on
+    out
+}
+
+/// What one operation asks for.
+@derive(Eq, Show)
+pub struct OpAuth {
+    pub public: bool
+    pub scopes: Vec<str>
+}
+
+/// The authenticated caller.
+@derive(Eq, Show)
+pub struct Principal {
+    pub subject: str
+    /// Name of the scheme that accepted the credentials ("" for anonymous).
+    pub scheme: str
+    pub scopes: Vec<str>
+    /// JSON object with the caller's claims ("" when the scheme has none).
+    pub claims_json: str
+}
+
+/// The caller that presented no valid credentials.
+pub fn Principal.anonymous() -> Principal {
+    Principal { subject: "", scheme: "", scopes: [], claims_json: "" }
+}
+
+/// An answer to send instead of running the operation.
+@derive(Eq, Show)
+pub struct Denial {
+    pub status: u16
+    /// Value for the `WWW-Authenticate` header ("" when none applies).
+    pub www_authenticate: str
+    /// `application/problem+json` body.
+    pub problem_json: str
+}
+
+/// The guard's verdict.
+@derive(Eq, Show)
+pub enum Decision {
+    Allow(Principal)
+    Deny(Denial)
+}
+
+/// Result of checking the credentials of one request, independent of the operation.
+priv enum Authn {
+    /// No scheme found any credentials.
+    NoCredentials
+    /// Credentials were present but none was valid; carries the challenge of the first bad scheme.
+    Invalid { challenge: str }
+    Valid(Principal)
+}
+
+priv enum Outcome {
+    Absent
+    Bad
+    /// Digest credentials that are right except that the nonce expired.
+    Stale
+    Good(Principal)
+}
+
+/// `HA1` of RFC 7616 with SHA-256: lower-case hex of `sha256("user:realm:password")`.
+pub fn digest_ha1(user: str, realm: str, password: str) -> str {
+    sha256_hex("${user}:${realm}:${password}")
+}
+
+priv fn sha256_hex(s: str) -> str {
+    let raw: [u8] = s
+    std.enc.hex_str(std.crypto.sha256(raw))
+}
+
+priv fn digest_challenge(realm: str, secret: str, now: u64, stale: bool) -> str needs { crypto.Crypto } {
+    let nonce: str = match try sign_labeled(LABEL_DIGEST_NONCE, "n${now}", secret, now + 300) {
+        .Ok(v) => v,
+        .Err(_) => "",
+    }
+    let extra = if stale { ", stale=true" } else { "" }
+    "Digest realm=\"${realm}\", qop=\"auth\", algorithm=SHA-256, nonce=\"${nonce}\"${extra}"
+}
+
+priv fn stale_challenge(s: Scheme, now: u64) -> str needs { crypto.Crypto } {
+    match s.kind {
+        .Digest { realm, secret, .. } => digest_challenge(realm, secret, now, true),
+        _ => challenge_for(s, true, now),
+    }
+}
+
+priv fn challenge_for(s: Scheme, invalid: bool, now: u64) -> str needs { crypto.Crypto } {
+    match s.kind {
+        .OAuth2 { .. } | .OpenIdConnect { .. } => if invalid { "Bearer error=\"invalid_token\"" } else { "Bearer realm=\"api\"" },
+        .Digest { realm, secret, .. } => digest_challenge(realm, secret, now, false),
+        .ApiKey { .. } => "APIKey realm=\"api\"",
+        .BearerJwt { .. } => if invalid { "Bearer error=\"invalid_token\"" } else { "Bearer realm=\"api\"" },
+        .Basic { realm, .. } => "Basic realm=\"${realm}\"",
+        .Session { .. } => "Session realm=\"api\"",
+    }
+}
+
+priv fn find_key(keys: Vec<ApiKey>, given: str) -> Option<ApiKey> {
+    let found: Option<ApiKey> = .None
+    for k in keys {
+        let same = std.crypto.ct_eq(k.key, given)
+        if same && found is .None { found = .Some(ApiKey { key: "", subject: k.subject.clone(), scopes: k.scopes.clone() }) }
+    }
+    found
+}
+
+priv fn check_jwt(s: Scheme, req: RequestView, now: u64, secret: str, issuer: str, audience: str, must_have_issuer: bool) -> Outcome needs { crypto.Crypto } {
+    if must_have_issuer && issuer == "" { return .Bad }
+    let .Some(token) = bearer(header_value(req.headers, "Authorization") ?? "") else { return .Absent }
+    let claims = verify_hs256_for(token, secret, now, 0, audience) catch { TokenInvalid { .. } | TokenExpired { .. } => return .Bad }
+    if issuer != "" && claims.iss != issuer { return .Bad }
+    let json = payload_json(claims) catch { TokenInvalid { .. } => return .Bad }
+    .Good(Principal { subject: claims.sub.clone(), scheme: s.name.clone(), scopes: claims.scopes(), claims_json: json })
+}
+
+priv fn digest_uri_ok(uri: str, req: RequestView) -> bool {
+    if uri == req.path { return true }
+    req.query.len() > 0 && uri == "${req.path}?${req.query}"
+}
+
+priv fn check_digest(s: Scheme, req: RequestView, now: u64, realm: str, secret: str, users: Vec<DigestUser>) -> Outcome needs { crypto.Crypto } {
+    let .Some(p) = digest(header_value(req.headers, "Authorization") ?? "") else { return .Absent }
+    let user = p.get_cloned("username") ?? ""
+    let nonce = p.get_cloned("nonce") ?? ""
+    let uri = p.get_cloned("uri") ?? ""
+    let response = p.get_cloned("response") ?? ""
+    let nc = p.get_cloned("nc") ?? ""
+    let cnonce = p.get_cloned("cnonce") ?? ""
+    if user == "" || nonce == "" || response == "" || p.get_cloned("qop") != .Some("auth") || nc == "" || cnonce == "" { return .Bad }
+    if (p.get_cloned("realm") ?? "") != realm || !digest_uri_ok(uri, req) { return .Bad }
+    let alg = p.get_cloned("algorithm") ?? "SHA-256"
+    if !std.text.eq_ignore_ascii_case(alg, "SHA-256") { return .Bad }
+    if unsign_labeled(LABEL_DIGEST_NONCE, nonce, secret, 0) is .None { return .Bad }
+    let expired = unsign_labeled(LABEL_DIGEST_NONCE, nonce, secret, now) is .None
+    let found = false
+    let ha1 = ""
+    let who = ""
+    let scopes: Vec<str> = []
+    for u in users {
+        if std.crypto.ct_eq(u.user, user) && !found {
+            found = true
+            ha1 = u.ha1.clone()
+            who = u.user.clone()
+            scopes = u.scopes.clone()
+        }
+    }
+    if users.len() == 0 { return .Bad }
+    if !found { ha1 = users[0].ha1.clone() }
+    let ha2 = sha256_hex("${req.method}:${uri}")
+    let want = sha256_hex("${ha1}:${nonce}:${nc}:${cnonce}:auth:${ha2}")
+    if found && std.crypto.ct_eq(want, response) {
+        if expired { return .Stale }
+        return .Good(Principal { subject: who, scheme: s.name.clone(), scopes, claims_json: "" })
+    }
+    .Bad
+}
+
+priv fn check_scheme(s: Scheme, req: RequestView, now: u64) -> Outcome needs { crypto.Crypto } {
+    match s.kind {
+        .OAuth2 { secret, issuer, audience, .. } => check_jwt(s, req, now, secret, issuer, audience, true),
+        .OpenIdConnect { secret, issuer, audience, .. } => check_jwt(s, req, now, secret, issuer, audience, true),
+        .Digest { realm, secret, users } => check_digest(s, req, now, realm, secret, users),
+        .ApiKey { location, param_name, keys } => {
+            let given: Option<str> = match location {
+                .Header => header_value(req.headers, param_name),
+                .Query => query_value(req.query, param_name),
+                .Cookie => cookie(header_value(req.headers, "Cookie") ?? "", param_name),
+            }
+            let .Some(v) = given else { return .Absent }
+            if v == "" { return .Absent }
+            let .Some(k) = find_key(keys, v) else { return .Bad }
+            .Good(Principal { subject: k.subject.clone(), scheme: s.name.clone(), scopes: k.scopes.clone(), claims_json: "" })
+        },
+        .BearerJwt { secret, issuer, audience } => {
+            let .Some(token) = bearer(header_value(req.headers, "Authorization") ?? "") else { return .Absent }
+            let claims = verify_hs256_for(token, secret, now, 0, audience) catch { TokenInvalid { .. } | TokenExpired { .. } => return .Bad }
+            if issuer != "" && claims.iss != issuer { return .Bad }
+            let json = payload_json(claims) catch { TokenInvalid { .. } => return .Bad }
+            .Good(Principal { subject: claims.sub.clone(), scheme: s.name.clone(), scopes: claims.scopes(), claims_json: json })
+        },
+        .Basic { users, .. } => {
+            let .Some(creds) = basic(header_value(req.headers, "Authorization") ?? "") else { return .Absent }
+            // Every user is compared and exactly one hash is verified, so an unknown user costs the
+            // same as a wrong password (no user enumeration by timing).
+            let found = false
+            let phc = ""
+            let who = ""
+            let scopes: Vec<str> = []
+            for u in users {
+                if std.crypto.ct_eq(u.user, creds.user) && !found {
+                    found = true
+                    phc = u.phc_hash.clone()
+                    who = u.user.clone()
+                    scopes = u.scopes.clone()
+                }
+            }
+            if users.len() == 0 { return .Bad }
+            if !found { phc = users[0].phc_hash.clone() }
+            let good = verify_password(creds.password, phc)
+            if found && good {
+                return .Good(Principal { subject: who, scheme: s.name.clone(), scopes, claims_json: "" })
+            }
+            .Bad
+        },
+        .Session { cookie_name, secret } => {
+            let .Some(raw) = cookie(header_value(req.headers, "Cookie") ?? "", cookie_name) else { return .Absent }
+            let .Some(subject) = unsign_at(raw, secret, now) else { return .Bad }
+            .Good(Principal { subject, scheme: s.name.clone(), scopes: [], claims_json: "" })
+        },
+    }
+}
+
+priv fn authenticate(cfg: AuthConfig, req: RequestView, now: u64) -> Authn needs { crypto.Crypto } {
+    let bad: Option<str> = .None
+    for s in cfg.schemes {
+        match check_scheme(s, req, now) {
+            .Good(p) => return .Valid(p),
+            .Bad => if bad is .None { bad = .Some(challenge_for(s, true, now)) },
+            .Stale => if bad is .None { bad = .Some(stale_challenge(s, now)) },
+            .Absent => {},
+        }
+    }
+    if bad is .Some(c) { return .Invalid { challenge: c } }
+    .NoCredentials
+}
+
+priv fn problem(status: u16, title: str, detail: str) -> str {
+    "{\"type\":\"about:blank\",\"title\":${std.json.encode(title)},\"status\":${status},\"detail\":${std.json.encode(detail)}}"
+}
+
+priv fn first_challenge(cfg: AuthConfig, now: u64) -> str needs { crypto.Crypto } {
+    if cfg.schemes.len() == 0 { return "Bearer realm=\"api\"" }
+    challenge_for(cfg.schemes[0], false, now)
+}
+
+priv fn missing_scopes(have: Vec<str>, want: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in want {
+        let present = false
+        for h in have {
+            if h == w { present = true }
+        }
+        if !present { out.push(w.clone()) }
+    }
+    out
+}
+
+priv fn join_scopes(scopes: Vec<str>) -> str {
+    let out = ""
+    for i in 0..scopes.len() {
+        if i > 0 { out.push(" ") }
+        out.push(scopes[i])
+    }
+    out
+}
+
+priv fn unauthorized(challenge: str, detail: str) -> Decision {
+    .Deny(Denial { status: 401, www_authenticate: challenge.clone(), problem_json: problem(401, "Unauthorized", detail) })
+}
+
+priv fn is_bearer(cfg: AuthConfig, scheme: str) -> bool {
+    for s in cfg.schemes {
+        if s.name == scheme && (s.kind is .BearerJwt || s.kind is .OAuth2 || s.kind is .OpenIdConnect) { return true }
+    }
+    false
+}
+
+priv fn forbidden(cfg: AuthConfig, p: Principal, required: Vec<str>, missing: Vec<str>) -> Decision {
+    let header = ""
+    if is_bearer(cfg, p.scheme) {
+        header = "Bearer error=\"insufficient_scope\", scope=\"${join_scopes(required)}\""
+    }
+    .Deny(Denial {
+        status: 403,
+        www_authenticate: header,
+        problem_json: problem(403, "Forbidden", "missing required scope: ${join_scopes(missing)}"),
+    })
+}
+
+/// Decides what to do with a request for an operation described by `op`.
+///
+/// - Public operations (and, with `deny_by_default` off, operations that are neither public nor list
+///   scopes) are allowed; the principal is the authenticated one when valid credentials came with
+///   the request, anonymous otherwise.
+/// - No credentials: 401 with the `WWW-Authenticate` challenge of the first configured scheme.
+/// - Invalid credentials: 401 (`Bearer error="invalid_token"` for bearer).
+/// - Valid credentials lacking an operation scope: 403 (`Bearer error="insufficient_scope", scope=".."`
+///   when the caller came in through a bearer scheme).
+///
+/// Schemes are tried in configuration order; the first valid one wins. `now` is Unix seconds.
+pub fn decide(cfg: AuthConfig, op: OpAuth, req: RequestView, now: u64) -> Decision needs { crypto.Crypto } {
+    let open = op.public || (!cfg.deny_by_default && op.scopes.len() == 0)
+    let authn = authenticate(cfg, req, now)
+    if open {
+        return match authn {
+            .Valid(p) => .Allow(p),
+            _ => .Allow(Principal.anonymous()),
+        }
+    }
+    match authn {
+        .NoCredentials => unauthorized(first_challenge(cfg, now), "authentication required"),
+        .Invalid { challenge } => unauthorized(challenge, "invalid credentials"),
+        .Valid(p) => {
+            let missing = missing_scopes(p.scopes, op.scopes)
+            if missing.len() == 0 { return .Allow(p) }
+            forbidden(cfg, p, op.scopes, missing)
+        },
+    }
+}

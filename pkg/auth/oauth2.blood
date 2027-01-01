@@ -1,0 +1,74 @@
+/// OAuth2 "resource owner password credentials" flow helpers: parse the token request form and
+/// build the JSON answers. WARNING: this grant is discouraged by OAuth 2.1; keep it for first-party
+/// clients. Blood crypto is unaudited; terminate TLS in nginx.
+namespace hemotype.auth
+
+/// The token request form is not acceptable (missing field or `grant_type` is not `password`).
+@derive(Eq, Show)
+pub struct FormInvalid {
+    pub detail: str
+}
+
+/// A parsed `application/x-www-form-urlencoded` password-grant request.
+@derive(Eq)
+pub struct PasswordForm {
+    pub username: str
+    pub password: str
+    pub scopes: Vec<str>
+    /// Empty when the client did not send one.
+    pub client_id: str
+    /// Empty when the client did not send one.
+    pub client_secret: str
+}
+
+/// Parses the body of a token request. `grant_type=password`, `username` and `password` are
+/// required; `scope` is space separated; `client_id` and `client_secret` are optional.
+pub fn PasswordForm.parse(body: str) -> PasswordForm fails { FormInvalid } {
+    let grant = query_value(body, "grant_type") ?? ""
+    if grant != "password" { fail FormInvalid { detail: "grant_type must be password" } }
+    let username = query_value(body, "username") ?? ""
+    if username == "" { fail FormInvalid { detail: "username is required" } }
+    let password = query_value(body, "password") ?? ""
+    if password == "" { fail FormInvalid { detail: "password is required" } }
+    PasswordForm {
+        username,
+        password,
+        scopes: std.text.split_whitespace(query_value(body, "scope") ?? ""),
+        client_id: query_value(body, "client_id") ?? "",
+        client_secret: query_value(body, "client_secret") ?? "",
+    }
+}
+
+/// The successful token response body (RFC 6749 section 5.1) with `token_type` `bearer`.
+/// `scope` is left out when `scopes` is empty.
+pub fn token_response_json(access_token: str, expires_in: u64, scopes: Vec<str>) -> str {
+    let out = "{\"access_token\":"
+    out.push(std.json.encode(access_token))
+    out.push(",\"token_type\":\"bearer\",\"expires_in\":")
+    out.push_u64(expires_in)
+    if scopes.len() > 0 {
+        let joined = ""
+        for i in 0..scopes.len() {
+            if i > 0 { joined.push(" ") }
+            joined.push(scopes[i])
+        }
+        out.push(",\"scope\":")
+        out.push(std.json.encode(joined))
+    }
+    out.push("}")
+    out
+}
+
+/// The error response body (RFC 6749 section 5.2). `code` is one of `invalid_request`,
+/// `invalid_client`, `invalid_grant`, `unauthorized_client`, `unsupported_grant_type`,
+/// `invalid_scope`; `error_description` is left out when `description` is empty.
+pub fn oauth_error_json(code: str, description: str) -> str {
+    let out = "{\"error\":"
+    out.push(std.json.encode(code))
+    if description != "" {
+        out.push(",\"error_description\":")
+        out.push(std.json.encode(description))
+    }
+    out.push("}")
+    out
+}

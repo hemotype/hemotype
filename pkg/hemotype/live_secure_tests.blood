@@ -1,0 +1,118 @@
+namespace hemotype
+
+priv fn ls_cfg() -> LiveConfig {
+    LiveConfig.new()
+        .sse("/events", "news")
+        .pull("/ticks", "ticks", "application/jsonl")
+        .pull("/secret", "ticks", "application/jsonl")
+        .secure(ig_auth())
+        .public_route("/ticks")
+        .scopes("/events", ["read"])
+        .scopes("/ws/echo", ["write"])
+}
+
+priv fn ls_head(port: u16, request: str) -> str needs { std.sys.Net } {
+    try {
+        let fd = lv_connect(port)?
+        defer std.sys.Net.close_quiet(move fd)
+        if !lv_send(fd, request) { return "send" }
+        let buf = std.bytes.Bytes.new()
+        if !lv_read_until(fd, mut buf, "\r\n\r\n") { return "no head" }
+        lv_text(buf)
+    } catch {
+        std.sys.IoError { .. } => "io error",
+    }
+}
+
+priv fn ls_get(path: str, auth: str) -> str {
+    let a: str = if auth.len() > 0 { "Authorization: Bearer $auth\r\n" } else { "" }
+    "GET $path HTTP/1.1\r\nHost: x\r\n${a}\r\n"
+}
+
+priv fn ls_ws(auth: str) -> str {
+    let a: str = if auth.len() > 0 { "Authorization: Bearer $auth\r\n" } else { "" }
+    "GET /ws/echo HTTP/1.1\r\nHost: x\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n${a}\r\n"
+}
+
+priv fn ls_client(port: u16, read: str, write: str) -> str needs { std.sys.Net } {
+    let a = ls_head(port, ls_get("/events", ""))
+    if !a.contains(" 401") || !a.contains("WWW-Authenticate") || !a.contains("problem+json") { return "anon sse: $a" }
+    let b = ls_head(port, ls_get("/secret", ""))
+    if !b.contains(" 401") { return "anon pull: $b" }
+    let c = ls_head(port, ls_ws(""))
+    if !c.contains(" 401") { return "anon ws: $c" }
+    let d = ls_head(port, ls_ws(read))
+    if !d.contains(" 403") { return "wrong scope ws: $d" }
+    let e = ls_head(port, ls_get("/events", write))
+    if !e.contains(" 403") { return "wrong scope sse: $e" }
+    let f = ls_head(port, ls_get("/events", read))
+    if !f.contains(" 200") || !f.contains("text/event-stream") { return "good sse: $f" }
+    let g = ls_head(port, ls_get("/ticks", ""))
+    if !g.contains(" 200") { return "public pull: $g" }
+    let h = ls_head(port, ls_get("/secret", read))
+    if !h.contains(" 200") { return "good pull: $h" }
+    let rest = std.bytes.Bytes.new()
+    let fd = lv_ws_open_with(port, ls_ws(write), mut rest) ?? return "good ws"
+    defer std.sys.Net.close_quiet(move fd)
+    if !lv_ws_echo(fd, mut rest, "hi") { return "ws echo" }
+    if !lv_ws_close(fd, mut rest) { return "ws close" }
+    "ok"
+}
+
+@timeout(ms: 20000)
+test "live: SSE, pull and WebSocket routes follow the guard (401, 403, public, good token)" {
+    provide {
+        crypto.Unaudited,
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Signals.Test,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        http.SseHub.Memory(http.SseHubConfig {}),
+        LvNotes.Mem, LvNotes.Http.App, App(move lv_spec()),
+        LvStreamer, LvWs, LivePool(2), http.Exchange.FromApp, Live(move ls_cfg()),
+    } {
+        let read = ig_token("read")
+        let write = ig_token("write")
+        let listener = lv_listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let (served, res): (bool, str) = scope {
+            let tok = std.tasks.scope_token()
+            let cli = fork {
+                let r = ls_client(port, read, write)
+                std.tasks.CancelToken.cancel(tok)
+                r
+            }
+            let once: Option<()> = try serve_live_on(listener, http.ServeOptions { drain_ms: 100 })
+            let r = std.tasks.Task.join<str, std.tasks.NoError>(move cli).ok() ?? "task-err"
+            (once is .Some, r)
+        }
+        assert served
+        assert res == "ok"
+    }
+}
+
+test "live: documented security matches what is enforced" {
+    let spec = lv_spec().security(ig_auth()).document_live(ls_cfg()).document_websocket_in(ls_cfg(), "/ws/echo", "Echo")
+    let doc = build_openapi(spec)?
+    let ev = doc.find("get", "/events") ?? hemotype.schema.Operation.new("", "")
+    assert ev.security.len() == 2
+    assert ev.security[0].scopes == ["read"]
+    let tk = doc.find("get", "/ticks") ?? hemotype.schema.Operation.new("", "")
+    assert tk.security_override
+    assert tk.security.len() == 0
+    let sec = doc.find("get", "/secret") ?? hemotype.schema.Operation.new("", "")
+    assert !sec.security_override
+    let ws = doc.find("get", "/ws/echo") ?? hemotype.schema.Operation.new("", "")
+    assert ws.security[0].scopes == ["write"]
+    let ids: Vec<str> = []
+    for r in ws.responses { ids.push(r.status.clone()) }
+    assert ids.contains("401")
+    assert ids.contains("403")
+}
+
+test "live: LiveConfig without secure keeps routes open" {
+    let spec = lv_spec().security(ig_auth()).document_live(lv_cfg())
+    let doc = build_openapi(spec)?
+    let ev = doc.find("get", "/events") ?? hemotype.schema.Operation.new("", "")
+    assert !ev.security_override
+    assert ev.security.len() == 0
+}

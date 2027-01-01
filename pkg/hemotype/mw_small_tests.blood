@@ -1,0 +1,98 @@
+namespace hemotype
+
+test "trusted host accepts listed hosts, wildcard subdomains and ports" {
+    let cfg = HostConfig.new().allow("api.example.com").allow("*.internal.dev")
+    provide { MwBase, TrustedHost(move cfg) } {
+        assert http.call(.Get, "/hello", "Host: api.example.com").status == 200
+        assert http.call(.Get, "/hello", "Host: api.example.com:8080").status == 200
+        assert http.call(.Get, "/hello", "Host: a.internal.dev").status == 200
+    }
+}
+
+test "trusted host refuses others with 400 problem+json" {
+    let cfg = HostConfig.new().allow("api.example.com")
+    provide { MwBase, TrustedHost(move cfg) } {
+        let r = http.call(.Get, "/hello", "Host: evil.com")
+        assert r.status == 400
+        assert r.content_type == "application/problem+json"
+    }
+}
+
+test "https redirect answers 308 with Location" {
+    provide { MwBase, HttpsRedirect(HttpsConfig.default()) } {
+        let r = http.call(.Get, "/items/7?x=1", "Host: api.dev\r\nX-Forwarded-Proto: http")
+        assert r.status == 308
+        assert r.header("Location") == .Some("https://api.dev/items/7?x=1")
+        assert http.call(.Get, "/hello", "X-Forwarded-Proto: https").status == 200
+        assert http.call(.Get, "/hello").status == 200
+        let f = http.call(.Get, "/hello", "Forwarded: for=1.2.3.4;proto=http")
+        assert f.status == 200
+    }
+}
+
+test "https redirect honours Forwarded only when trusted" {
+    let cfg = HttpsConfig.default().with_forwarded(true)
+    provide { MwBase, HttpsRedirect(move cfg) } {
+        let f = http.call(.Get, "/hello", "Host: a.dev\r\nForwarded: for=1.2.3.4;proto=http")
+        assert f.status == 308
+        assert f.header("Location") == .Some("https://a.dev/hello")
+    }
+}
+
+test "request id kept when valid, generated otherwise" {
+    provide { std.sys.Random.Live, MwBase, RequestId(RequestIdConfig.default()) } {
+        let kept = http.call(.Get, "/hello", "X-Request-Id: abc-123")
+        assert kept.header("X-Request-Id") == .Some("abc-123")
+        let made = http.call(.Get, "/hello")
+        assert (made.header("X-Request-Id") ?? "").len() == 32
+        let bad = http.call(.Get, "/hello", "X-Request-Id: has space")
+        assert (bad.header("X-Request-Id") ?? "").len() == 32
+        let long = http.call(.Get, "/hello", "X-Request-Id: ${mw_test_repeat("a", 129)}")
+        assert (long.header("X-Request-Id") ?? "").len() == 32
+        let again = http.call(.Get, "/hello")
+        assert again.header("X-Request-Id") != made.header("X-Request-Id")
+    }
+}
+
+test "body limit answers 413 before the inner app, per-route override" {
+    let cfg = BodyLimitConfig.default().with_max_bytes(10).route(.Post, "/upload", 100)
+    provide { MwBase, BodyLimit(move cfg) } {
+        assert http.call(.Post, "/echo", "", "0123456789").status == 200
+        let big = http.call(.Post, "/echo", "", "0123456789X")
+        assert big.status == 413
+        assert big.content_type == "application/problem+json"
+        assert http.call(.Post, "/upload", "", mw_test_repeat("a", 100)).status == 201
+        assert http.call(.Post, "/upload", "", mw_test_repeat("a", 101)).status == 413
+    }
+}
+
+test "trusted host wildcard needs a clean non-empty label" {
+    let cfg = HostConfig.new().allow("*.internal.dev")
+    provide { MwBase, TrustedHost(move cfg) } {
+        assert http.call(.Get, "/hello", "Host: .internal.dev").status == 400
+        assert http.call(.Get, "/hello", "Host: x#.internal.dev").status == 400
+        assert http.call(.Get, "/hello", "Host: evil.com/.internal.dev").status == 400
+        assert http.call(.Get, "/hello", "Host: user@x.internal.dev").status == 400
+        assert http.call(.Get, "/hello", "Host: a-b.internal.dev").status == 200
+    }
+}
+
+test "https redirect uses the configured https_host" {
+    let cfg = HttpsConfig.default().with_https_host("secure.example.com")
+    provide { MwBase, HttpsRedirect(move cfg) } {
+        let r = http.call(.Get, "/items/7", "Host: evil.com\r\nX-Forwarded-Proto: http")
+        assert r.status == 308
+        assert r.header("Location") == .Some("https://secure.example.com/items/7")
+    }
+}
+
+test "https redirect refuses a Host with unsafe characters" {
+    provide { MwBase, HttpsRedirect(HttpsConfig.default()) } {
+        let bad = http.call(.Get, "/hello", "Host: evil.com/x?\r\nX-Forwarded-Proto: http")
+        assert bad.status == 400
+        let at = http.call(.Get, "/hello", "Host: a@evil.com\r\nX-Forwarded-Proto: http")
+        assert at.status == 400
+        let ok = http.call(.Get, "/hello", "Host: api.dev:8443\r\nX-Forwarded-Proto: http")
+        assert ok.status == 308
+    }
+}

@@ -1,0 +1,217 @@
+namespace hemotype
+
+priv fn pc_get(path: str) -> str needs { http.App } {
+    ig_body(http.call(.Get, path))
+}
+
+priv fn pc_strip_tags(html: str) -> str {
+    let out = ""
+    let inside = false
+    for c in html.chars() {
+        if c == 60 { inside = true } else if c == 62 { inside = false } else if !inside { out.push_char(c) }
+    }
+    out
+}
+
+priv fn pc_meta_spec() -> Spec {
+    ig_spec().version("2.0.1").summary("Short").description("Long **text**").terms("https://x.dev/terms")
+        .contact("Ann", "https://x.dev", "a@x.dev").license("Apache 2.0").license_url("https://x.dev/license")
+        .server("https://api.x.dev", "Production").server("http://localhost:8000", "Local")
+        .tag("z-last", "Declared first").tag_docs("notes", "https://x.dev/notes", "More about notes")
+}
+
+/// "App metadata: title, summary, description, version, terms, contact, license (URL or SPDX id)" and
+/// "OpenAPI servers list (servers=, root_path_in_servers)" and "Tag metadata (descriptions, external docs) and tag order".
+test "pc openapi: app metadata, servers and tag metadata reach /openapi.json" {
+    provide { IgNotes.Mem, IgNotes.Http.App, App(move pc_meta_spec()) } {
+        let j = pc_get("/openapi.json")
+        assert e2e_at(j, ["info", "title"]) == "\"Ig API\""
+        assert e2e_at(j, ["info", "version"]) == "\"2.0.1\""
+        assert e2e_at(j, ["info", "summary"]) == "\"Short\""
+        assert e2e_at(j, ["info", "description"]) == "\"Long **text**\""
+        assert e2e_at(j, ["info", "termsOfService"]) == "\"https://x.dev/terms\""
+        assert e2e_at(j, ["info", "contact", "email"]) == "\"a@x.dev\""
+        assert e2e_at(j, ["info", "license", "url"]) == "\"https://x.dev/license\""
+        assert e2e_at(j, ["servers", "#1", "description"]) == "\"Local\""
+        assert e2e_at(j, ["tags", "#0", "name"]) == "\"z-last\""
+        assert e2e_at(j, ["tags", "#1", "externalDocs", "url"]) == "\"https://x.dev/notes\""
+    }
+    provide { IgNotes.Mem, IgNotes.Http.App, App(move ig_spec().license("MIT License").license_id("MIT")) } {
+        assert e2e_at(pc_get("/openapi.json"), ["info", "license", "identifier"]) == "\"MIT\""
+    }
+}
+
+/// "Custom or disabled OpenAPI URL" (disabling it also turns the docs off in FastAPI; here the docs page is separate).
+test "pc openapi: the document URL can move or be turned off" {
+    provide { IgNotes.Mem, IgNotes.Http.App, App(move ig_spec().openapi_url("/spec/api.json")) } {
+        assert http.call(.Get, "/spec/api.json").status == 200
+        assert http.call(.Get, "/openapi.json").status == 404
+    }
+    provide { IgNotes.Mem, IgNotes.Http.App, App(move ig_spec().openapi_url("")) } {
+        assert http.call(.Get, "/openapi.json").status == 404
+    }
+}
+
+/// "OpenAPI callbacks" and "OpenAPI webhooks": hand-built operations are added with `Spec.webhook` and `Spec.document`.
+test "pc openapi: webhooks and callbacks are documented" {
+    let hook = hemotype.schema.Operation.new("post", "noteAdded")
+    hook.responses.push(hemotype.schema.ResponseDoc.new("200", "received"))
+    let sub = hemotype.schema.Operation.new("post", "/subscribe")
+    let cb = hemotype.schema.Callback.new("onEvent", "{$$request.body#/url}")
+    let cb_op = hemotype.schema.Operation.new("post", "")
+    cb_op.responses.push(hemotype.schema.ResponseDoc.new("200", "ok"))
+    cb.operations.push(cb_op)
+    sub.callbacks.push(cb)
+    sub.responses.push(hemotype.schema.ResponseDoc.new("202", "queued"))
+    provide { IgNotes.Mem, IgNotes.Http.App, App(move ig_spec().webhook(hook).document(sub)) } {
+        let j = pc_get("/openapi.json")
+        assert e2e_at(j, ["webhooks", "noteAdded", "post", "responses", "200", "description"]) == "\"received\""
+        assert e2e_at(j, ["paths", "/subscribe", "post", "callbacks", "onEvent", "{$$request.body#/url}", "post", "responses", "200", "description"]) == "\"ok\""
+    }
+}
+
+/// "Per-route OpenAPI overrides and x- extensions (openapi_extra)", "Override or post-process the generated OpenAPI (cached)"
+/// and "Exclude a route from OpenAPI".
+test "pc openapi: per-route extensions, document extensions and hidden routes" {
+    let spec = e2e_spec().operation_extra("create_note", "{\"x-audit\":true}").openapi_extra("{\"x-logo\":{\"url\":\"/l.png\"}}")
+    let j = build_openapi(spec)?.to_json()
+    assert e2e_at(j, ["paths", "/notes", "post", "x-audit"]) == "true"
+    assert e2e_at(j, ["x-logo", "url"]) == "\"/l.png\""
+    assert e2e_at(j, ["paths", "/internal"]) == "<none>"
+    assert build_openapi(spec)?.to_json() == j
+}
+
+/// "Route docs metadata: tags, summary, description from docstring, response description, deprecated flag".
+test "pc openapi: summary and description come from the doc comment, extra responses are listed" {
+    let j = build_openapi(e2e_spec())?.to_json()
+    assert e2e_at(j, ["paths", "/notes/{id}", "get", "summary"]) == "\"Reads a note.\""
+    assert e2e_at(j, ["paths", "/notes", "post", "responses", "201", "description"]) == "\"The created note\""
+    assert e2e_at(j, ["paths", "/notes", "get", "tags", "#0"]) == "\"notes\""
+    assert e2e_at(j, ["paths", "/old", "get", "deprecated"]) == "true"
+}
+
+/// "Client SDK generation from the OpenAPI document": the TypeScript client has one file per operation.
+test "pc openapi: the TypeScript client is generated from the document" {
+    let files = ts_files(e2e_spec())?
+    let ops: Vec<str> = [f.1.clone() for f in files if f.0.starts_with("ops/")]
+    assert ops.len() == 6
+    let posts: Vec<str> = [t.clone() for t in ops if t.contains("\"POST\", \"/notes\"")]
+    assert posts.len() == 1
+    assert posts[0].contains("E2eDraft")
+    for f in files {
+        if f.0 == "types.ts" { assert f.1.contains("E2eDraft") }
+    }
+}
+
+/// "Own /docs UI generated in Blood: no CDN, works without JavaScript" and "Swagger UI interactive docs at /docs" and
+/// "ReDoc docs at /redoc" (the script-free reference page is the second view).
+test "pc docs: /docs and /reference are self-contained, the reference page has no script" {
+    provide { IgNotes.Mem, IgNotes.Http.App, App(move ig_spec()) } {
+        let d = pc_get("/docs")
+        assert !d.contains("src=\"http")
+        assert !d.contains("href=\"http")
+        assert d.contains("/notes/{id}")
+        let r = pc_get("/reference")
+        assert !r.contains("<script")
+        assert !r.contains("<form")
+        assert r.contains("add_note")
+    }
+}
+
+/// "Custom or disabled docs URLs (docs_url, redoc_url)" and "Swagger UI configuration parameters" (title, script,
+/// try-it and base URL are the settings `DocsConfig` has).
+test "pc docs: paths, title and base URL are configurable" {
+    let cfg = hemotype.docs.DocsConfig.new("Custom title").with_docs_path("/help").with_reference_path("/ref").with_base_url("https://api.example.com")
+    provide { IgNotes.Mem, IgNotes.Http.App, App(move ig_spec().docs(cfg)) } {
+        let h = pc_get("/help")
+        assert h.contains("Custom title")
+        assert h.contains("https://api.example.com")
+        assert http.call(.Get, "/ref").status == 200
+        assert http.call(.Get, "/docs").status == 404
+        assert http.call(.Get, "/reference").status == 404
+    }
+}
+
+/// "/docs shows typed errors, MCP tool view and TypeScript signature per operation".
+test "pc docs: each operation shows its typed errors, MCP tool and TypeScript signature" {
+    provide { IgNotes.Mem, IgNotes.Http.App, App(move mc_spec()) } {
+        let d = pc_get("/docs")
+        assert d.contains("Not Found")
+        assert d.contains("mcp")
+        let text = pc_strip_tags(d)
+        assert text.contains("getNote(input: { id: number")
+        assert text.contains("MCP tool")
+    }
+}
+
+/// "One function as both MCP tool and HTTP route; custom MCP path".
+test "pc mcp: one operation is a REST route and an MCP tool, at a custom path" {
+    let spec = ig_spec().mcp(hemotype.mcp.McpConfig.new().with_path("/agent"))
+    provide { IgNotes.Mem, IgNotes.Http.App, App(move spec) } {
+        let rest = http.call(.Post, "/notes", "Content-Type: application/json", "{\"title\":\"milk\",\"priority\":2}")
+        assert rest.status == 201
+        let call = http.call(.Post, "/agent", MC_HEADERS, mc_rpc("tools/call", "{\"name\":\"add_note\",\"arguments\":{\"body\":{\"title\":\"milk\",\"priority\":2}}}"))
+        assert call.status == 200
+        assert mc_text(call) == ig_body(rest)
+        assert http.call(.Post, "/mcp", MC_HEADERS, mc_rpc("tools/list", "{}")).status == 404
+    }
+}
+
+/// A dependency written as a wrapping layer on `http.App`: it needs the bearer value `k1`.
+priv layer PcKeyGate: http.App needs { http.App } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        http.App.routes(mut b)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if mw_req_header(req, "Authorization") != "Bearer k1" { return mw_problem(401, "key required") }
+        http.App.handle(mut req)
+    }
+}
+
+/// "Shared dependency functions for HTTP routes and MCP tools" and "MCP authentication through a provider": the tool
+/// call runs the same stack, so a wrapping layer applies to both and the caller's `Authorization` line is forwarded.
+test "pc mcp: a shared wrapping dependency guards REST and MCP tools alike" {
+    provide { IgNotes.Mem, IgNotes.Http.App, PcKeyGate, App(move mc_spec()) } {
+        assert http.call(.Get, "/notes/7").status == 401
+        assert http.call(.Get, "/notes/7", "Authorization: Bearer k1").status == 200
+        let call = "{\"name\":\"get_note\",\"arguments\":{\"id\":7}}"
+        let denied = http.call(.Post, "/mcp", MC_HEADERS, mc_rpc("tools/call", call))
+        assert ig_body(denied).contains("\"isError\":true")
+        let ok = http.call(.Post, "/mcp", "${MC_HEADERS}\r\nAuthorization: Bearer k1", mc_rpc("tools/call", call))
+        assert mc_text(ok).contains("seven")
+    }
+}
+
+/// "MCP search tool returning TypeScript signatures (progressive discovery)" through the served endpoint.
+test "pc mcp: the search tool answers over /mcp with TypeScript signatures" {
+    provide { IgNotes.Mem, IgNotes.Http.App, App(move mc_spec()) } {
+        let r = http.call(.Post, "/mcp", MC_HEADERS, mc_rpc("tools/call", "{\"name\":\"search\",\"arguments\":{\"query\":\"note\"}}"))
+        assert r.status == 200
+        let t = mc_text(r)
+        assert t.contains("get_note")
+        assert t.contains("Promise<")
+    }
+}
+
+/// "MCP tool annotations (readOnly, destructive, idempotent) derived from the HTTP method" through the served endpoint.
+test "pc mcp: tools/list carries annotations from the HTTP method" {
+    provide { IgNotes.Mem, IgNotes.Http.App, App(move mc_spec()) } {
+        let l = ig_body(http.call(.Post, "/mcp", MC_HEADERS, mc_rpc("tools/list", "{}")))
+        assert l.contains("\"readOnlyHint\":true")
+        assert l.contains("\"destructiveHint\"")
+        assert l.contains("\"idempotentHint\"")
+    }
+}
+
+/// "Public URL setting for MCP host checks (FASTAPI_PUBLIC_URL)": a request from another origin is refused unless the
+/// origin is the public URL or listed.
+test "pc mcp: the public URL decides which Origin may call /mcp" {
+    let cfg = hemotype.mcp.McpConfig.new().with_public_url("https://api.test")
+    provide { IgNotes.Mem, IgNotes.Http.App, App(move ig_spec().mcp(cfg)) } {
+        let bad = http.call(.Post, "/mcp", "${MC_HEADERS}\r\nOrigin: https://evil.test", mc_rpc("tools/list", "{}"))
+        assert bad.status == 403
+        let good = http.call(.Post, "/mcp", "${MC_HEADERS}\r\nOrigin: https://api.test", mc_rpc("tools/list", "{}"))
+        assert good.status == 200
+    }
+}

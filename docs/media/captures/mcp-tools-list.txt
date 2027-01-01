@@ -1,0 +1,9 @@
+$ curl -s localhost:8000/mcp -H 'X-API-Key: agent-key' -d '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' \
+    | jq -r '.result.tools[] | "\(.name): \(.description | split("\n")[0])"'
+search: Find operations of this API by keywords. Returns the matching tools with their TypeScript
+  signatures and the types they use. Call the tool by the name shown.
+list_tickets: Lists tickets, newest first. `status` may be `open` or `closed`.
+get_ticket: Reads one ticket by id.
+open_ticket: Opens a ticket.
+close_ticket: Closes a ticket. Fails when it is already closed.
+

@@ -1,0 +1,51 @@
+namespace report
+
+priv fn md_fixture(name: str) -> ServerRun needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, ReportError } {
+    parse_run(std.sys.Fs.read_text("bench/report/testdata/$name.json")?)?
+}
+
+priv fn md_runs() -> Vec<ServerRun> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, ReportError } {
+    [md_fixture("hemotype-w1")?, md_fixture("hemotype-wauto")?, md_fixture("fastapi-w1")?]
+}
+
+test "throughput_table has the agreed header" {
+    let runs = provide { std.sys.Host } { md_runs()? }
+    let table = throughput_table(runs, "keep-alive")
+    let lines = table.lines()
+    assert lines[0] == "| Server | Config | GET /health (req/s) | POST /hello (req/s) | p99 GET (ms) |"
+    assert lines.len() == 5
+    assert lines[2].contains("Hemotype")
+    assert lines[2].contains("80,000")
+}
+
+test "throughput_table shows failed runs" {
+    let runs = provide { std.sys.Host } { md_runs()? }
+    let table = throughput_table(runs, "new-connection")
+    let lines = table.lines()
+    assert lines[4].contains("FastAPI")
+    assert lines[4].contains("failed")
+    assert !lines[2].contains("failed")
+}
+
+test "capacity_table lists cores and instances per target" {
+    let runs = provide { std.sys.Host } { md_runs()? }
+    let table = capacity_table(runs, [1000, 100000], 0.6, 2)
+    assert table.contains("| Server | Config | Per-core req/s |")
+    let lines = table.lines()
+    // multi-worker runs are left out, so two runs remain
+    assert lines.len() == 2 + 2 * 2
+    assert table.contains("| 100000 |")
+}
+
+test "replace_between changes only the named section" {
+    let doc = "intro\n<!-- bench:machine:begin -->\nold\n<!-- bench:machine:end -->\nmid\n<!-- bench:latency:begin -->\nkeep\n<!-- bench:latency:end -->\nend\n"
+    let out = replace_between(doc, "machine", "new\n")?
+    assert out == "intro\n<!-- bench:machine:begin -->\nnew\n<!-- bench:machine:end -->\nmid\n<!-- bench:latency:begin -->\nkeep\n<!-- bench:latency:end -->\nend\n"
+    let again = replace_between(out, "machine", "new\n")?
+    assert again == out
+}
+
+test "replace_between fails on a missing marker" {
+    assert (try replace_between("no markers", "machine", "x")) is .Err(_)
+    assert (try replace_between("<!-- bench:machine:begin -->\n", "machine", "x")) is .Err(_)
+}

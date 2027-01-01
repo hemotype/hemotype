@@ -1,0 +1,118 @@
+namespace hemotype.schema
+
+priv fn r2_rules(errs: Vec<hemotype.schema.FieldError>) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in errs {
+        out.push("${e.rule}@${e.field}")
+    }
+    out
+}
+
+priv fn r2_repeat(piece: str, n: u64) -> str {
+    let out = ""
+    for _i in 0..n {
+        out.push(piece)
+    }
+    out
+}
+
+test "ref cycle A -> A is a type error, not a stack overflow" {
+    let r = hemotype.schema.Registry.new()
+    r.schemas.push(hemotype.schema.Named { name: "A", schema: hemotype.schema.Schema.reference("A") })
+    let errs = hemotype.schema.validate_json(hemotype.schema.Schema.reference("A"), r, "body", "1")
+    assert r2_rules(errs) == ["type@"]
+}
+
+test "ref cycle A -> B -> A is a type error" {
+    let r = hemotype.schema.Registry.new()
+    r.schemas.push(hemotype.schema.Named { name: "A", schema: hemotype.schema.Schema.reference("B") })
+    r.schemas.push(hemotype.schema.Named { name: "B", schema: hemotype.schema.Schema.reference("A") })
+    let errs = hemotype.schema.validate_json(hemotype.schema.Schema.reference("A"), r, "body", "1")
+    assert r2_rules(errs) == ["type@"]
+}
+
+test "recursive object schema through a ref still validates" {
+    let r = hemotype.schema.Registry.new()
+    let node = hemotype.schema.Schema.object().optional_prop("next", hemotype.schema.Schema.reference("Node"))
+    r.add("Node", node)?
+    let errs = hemotype.schema.validate_json(hemotype.schema.Schema.reference("Node"), r, "body", r#"{"next":{"next":{}}}"#)
+    assert errs.len() == 0
+}
+
+test "registry rejects pure ref cycles" {
+    let r = hemotype.schema.Registry.new()
+    let a = try { r.add("A", hemotype.schema.Schema.reference("A"))?; false } catch { hemotype.schema.SchemaConflict { .. } => true }
+    assert a
+    r.add("X", hemotype.schema.Schema.reference("Y"))?
+    let b = try { r.add("Y", hemotype.schema.Schema.reference("X"))?; false } catch { hemotype.schema.SchemaConflict { .. } => true }
+    assert b
+}
+
+test "json_depth_ok counts brackets outside strings" {
+    assert hemotype.schema.json_depth_ok(r#"{"a":[1,2,{"b":"[[[["}]}"#, 4)
+    assert !hemotype.schema.json_depth_ok("[[[[]]]]", 3)
+    assert hemotype.schema.json_depth_ok("[[[[]]]]", 4)
+    assert hemotype.schema.json_depth_ok(r#""\"[[[[""#, 1)
+}
+
+test "hostile nesting of 100000 levels is rejected without a trap" {
+    let body = r2_repeat("[", 100000)
+    assert !hemotype.schema.json_depth_ok(body, 64)
+    let errs = hemotype.schema.validate_json(hemotype.schema.Schema.any(), hemotype.schema.Registry.new(), "body", body)
+    assert errs.len() == 1
+    assert errs[0].rule == "json"
+    assert std.text.contains(errs[0].message, "nesting too deep")
+}
+
+test "uniqueItems on 200000 integers is fast" {
+    let body = "["
+    for i in 0..200000u64 {
+        if i > 0 { body.push(",") }
+        body.push("$i")
+    }
+    body.push("]")
+    let s = hemotype.schema.Schema.array(hemotype.schema.Schema.integer()).unique()
+    let errs = hemotype.schema.validate_json(s, hemotype.schema.Registry.new(), "body", body)
+    assert errs.len() == 0
+    let dup = hemotype.schema.validate_json(s, hemotype.schema.Registry.new(), "body", "[1,2,1.0]")
+    assert r2_rules(dup) == ["unique@"]
+}
+
+test "required without a declared property is enforced" {
+    let s = hemotype.schema.Schema.parse(r#"{"type":"object","required":["ghost"]}"#)?
+    let errs = hemotype.schema.validate_json(s, hemotype.schema.Registry.new(), "body", "{}")
+    assert r2_rules(errs) == ["required@ghost"]
+    assert hemotype.schema.validate_json(s, hemotype.schema.Registry.new(), "body", r#"{"ghost":1}"#).len() == 0
+}
+
+test "error flood stops at 100 errors plus a truncated marker" {
+    let body = "["
+    for i in 0..300000u64 {
+        if i > 0 { body.push(",") }
+        body.push("\"x\"")
+    }
+    body.push("]")
+    let s = hemotype.schema.Schema.array(hemotype.schema.Schema.integer())
+    let errs = hemotype.schema.validate_json(s, hemotype.schema.Registry.new(), "body", body)
+    assert errs.len() == 101
+    assert errs[100].rule == "truncated"
+}
+
+test "huge numbers do not collapse to zero" {
+    let s = hemotype.schema.Schema.number().le("100")
+    assert r2_rules(hemotype.schema.validate_json(s, hemotype.schema.Registry.new(), "body", "1e999")) == ["le@"]
+    let i = hemotype.schema.Schema.integer()
+    assert r2_rules(hemotype.schema.validate_json(i, hemotype.schema.Registry.new(), "body", "1e999")) == ["type@"]
+    let lo = hemotype.schema.Schema.number().ge("-100")
+    assert r2_rules(hemotype.schema.validate_json(lo, hemotype.schema.Registry.new(), "body", "-1e999")) == ["ge@"]
+    assert hemotype.schema.validate_json(hemotype.schema.Schema.number().ge("0"), hemotype.schema.Registry.new(), "body", "1e-999").len() == 0
+}
+
+test "enum and const compare objects by key set and numbers by value" {
+    let s = hemotype.schema.Schema.parse(r#"{"enum":[{"a":1,"b":[1,2]}]}"#)?
+    let r = hemotype.schema.Registry.new()
+    assert hemotype.schema.validate_json(s, r, "body", r#"{"b":[1.0,2],"a":1}"#).len() == 0
+    assert hemotype.schema.validate_json(s, r, "body", r#"{"a":1,"b":[2,1]}"#).len() == 1
+    let none = hemotype.schema.Schema.parse(r#"{"enum":[]}"#)?
+    assert hemotype.schema.validate_json(none, r, "body", "1").len() == 1
+}

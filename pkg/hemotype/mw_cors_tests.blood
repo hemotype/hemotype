@@ -1,0 +1,104 @@
+namespace hemotype
+
+fn cors_cfg() -> CorsConfig {
+    CorsConfig.new().allow_origin("https://a.dev").allow_origin("https://*.example.com").expose_header("X-Total").with_max_age(600)
+}
+
+test "cors preflight allowed answers 204 without calling inner" {
+    provide { MwBase, Cors(move cors_cfg()) } {
+        let r = http.call(.Options, "/hello", "Origin: https://a.dev\r\nAccess-Control-Request-Method: GET\r\nAccess-Control-Request-Headers: X-Custom")
+        assert r.status == 204
+        assert r.header("Access-Control-Allow-Origin") == .Some("https://a.dev")
+        assert r.header("Access-Control-Allow-Headers") == .Some("X-Custom")
+        assert r.header("Access-Control-Max-Age") == .Some("600")
+        assert (r.header("Access-Control-Allow-Methods") ?? "").contains("DELETE")
+        assert (r.header("Vary") ?? "").contains("Origin")
+    }
+}
+
+test "cors preflight on a path with no options route still answers" {
+    provide { MwBase, Cors(move cors_cfg()) } {
+        let r = http.call(.Options, "/nope", "Origin: https://x.example.com\r\nAccess-Control-Request-Method: GET")
+        assert r.status == 204
+        assert r.header("Access-Control-Allow-Origin") == .Some("https://x.example.com")
+    }
+}
+
+test "cors denied origin gets no cors headers" {
+    provide { MwBase, Cors(move cors_cfg()) } {
+        let pre = http.call(.Options, "/hello", "Origin: https://evil.dev\r\nAccess-Control-Request-Method: GET")
+        assert pre.status == 403
+        assert pre.header("Access-Control-Allow-Origin") is .None
+        let simple = http.call(.Get, "/hello", "Origin: https://evil.dev")
+        assert simple.status == 200
+        assert simple.header("Access-Control-Allow-Origin") is .None
+    }
+}
+
+test "cors simple request gets origin, vary and expose" {
+    provide { MwBase, Cors(move cors_cfg()) } {
+        let r = http.call(.Get, "/hello", "Origin: https://a.dev")
+        assert r.status == 200
+        assert r.header("Access-Control-Allow-Origin") == .Some("https://a.dev")
+        assert r.header("Access-Control-Expose-Headers") == .Some("X-Total")
+        assert (r.header("Vary") ?? "").contains("Origin")
+        let none = http.call(.Get, "/hello")
+        assert none.header("Access-Control-Allow-Origin") is .None
+    }
+}
+
+test "cors wildcard is literal without credentials" {
+    let open = CorsConfig.new().allow_origin("*")
+    provide { MwBase, Cors(move open) } {
+        let r = http.call(.Get, "/hello", "Origin: https://q.dev")
+        assert r.header("Access-Control-Allow-Origin") == .Some("*")
+    }
+}
+
+test "cors wildcard with credentials reflects nothing" {
+    let cred = CorsConfig.new().allow_origin("*").allow_credentials(true)
+    provide { MwBase, Cors(move cred) } {
+        let r = http.call(.Get, "/hello", "Origin: https://q.dev")
+        assert r.header("Access-Control-Allow-Origin") is .None
+        assert r.header("Access-Control-Allow-Credentials") is .None
+        let null = http.call(.Get, "/hello", "Origin: null")
+        assert null.header("Access-Control-Allow-Origin") is .None
+    }
+    let explicit = CorsConfig.new().allow_origin("*").allow_origin("https://a.dev").allow_credentials(true)
+    provide { MwBase, Cors(move explicit) } {
+        let r = http.call(.Get, "/hello", "Origin: https://a.dev")
+        assert r.header("Access-Control-Allow-Origin") == .Some("https://a.dev")
+        assert r.header("Access-Control-Allow-Credentials") == .Some("true")
+    }
+}
+
+test "cors sends Vary Origin on every response when origin rules exist" {
+    provide { MwBase, Cors(move cors_cfg()) } {
+        assert (http.call(.Get, "/hello").header("Vary") ?? "").contains("Origin")
+        assert (http.call(.Get, "/hello", "Origin: https://evil.dev").header("Vary") ?? "").contains("Origin")
+        let denied = http.call(.Options, "/hello", "Origin: https://evil.dev\r\nAccess-Control-Request-Method: GET")
+        assert (denied.header("Vary") ?? "").contains("Origin")
+    }
+}
+
+test "cors suffix rule rejects tricky origins" {
+    provide { MwBase, Cors(move cors_cfg()) } {
+        let a = http.call(.Get, "/hello", "Origin: https://evil.com/.example.com")
+        assert a.header("Access-Control-Allow-Origin") is .None
+        let b = http.call(.Get, "/hello", "Origin: https://x#.example.com")
+        assert b.header("Access-Control-Allow-Origin") is .None
+        let c = http.call(.Get, "/hello", "Origin: https://evil.com@x.example.com")
+        assert c.header("Access-Control-Allow-Origin") is .None
+        let d = http.call(.Get, "/hello", "Origin: https://.example.com")
+        assert d.header("Access-Control-Allow-Origin") is .None
+    }
+}
+
+test "cors suffix rule needs a subdomain" {
+    provide { MwBase, Cors(move cors_cfg()) } {
+        let r = http.call(.Get, "/hello", "Origin: https://example.com")
+        assert r.header("Access-Control-Allow-Origin") is .None
+        let ok = http.call(.Get, "/hello", "Origin: https://api.example.com")
+        assert ok.header("Access-Control-Allow-Origin") == .Some("https://api.example.com")
+    }
+}

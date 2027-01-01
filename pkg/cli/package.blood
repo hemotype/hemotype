@@ -1,0 +1,6 @@
+Package {
+    name: "hemotype.cli"
+    version: "0.1.0"
+    entry: "hemotype.cli.main"
+    caps: [.Fs, .Process, .Env, .Stdio, .Clock, .Net]
+}

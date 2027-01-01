@@ -1,0 +1,40 @@
+namespace report
+
+/// Requests per second one core serves: `rps` divided by the cores the server can keep busy,
+/// `min(max(workers, 1), cores)`.
+pub fn per_core_rps(rps: f64, workers: u32, cores: u32) -> f64 {
+    let busy = std.num.min(std.num.max(workers, 1u32), std.num.max(cores, 1u32))
+    rps / busy.to_f64()
+}
+
+/// Cores needed to serve `target_rps` when each core is loaded to `util` of its measured rate.
+/// `util` must be in (0, 1] and `per_core` above 0.
+pub fn cores_needed(per_core: f64, target_rps: u64, util: f64) -> u64 fails { ReportError } {
+    if !(util > 0.0 && util <= 1.0) {
+        fail ReportError { message: "util must be above 0 and at most 1" }
+    }
+    if !(per_core > 0.0) {
+        fail ReportError { message: "per-core rate must be above 0" }
+    }
+    if target_rps == 0 {
+        return 0
+    }
+    // Subtract a tiny epsilon so an exact multiple does not round up through floating-point error.
+    let exact = std.f64.max(target_rps.to_f64() / (per_core * util) - 0.000000001, 0.0)
+    std.num.max(std.f64.ceil(exact).to_u64(), 1u64)
+}
+
+/// Instances of `vcpus` virtual CPUs that hold `cores` cores (rounded up; `vcpus` 0 counts as 1).
+pub fn instances_needed(cores: u64, vcpus: u64) -> u64 {
+    let size = std.num.max(vcpus, 1u64)
+    (cores + size - 1) / size
+}
+
+/// `a / b` with one decimal and an `x`, for example `7.1x`; `n/a` when `b` is 0.
+pub fn ratio_text(a: f64, b: f64) -> str {
+    if b == 0.0 {
+        return "n/a"
+    }
+    let tenths = std.f64.round(a / b * 10.0).to_u64()
+    "${tenths / 10}.${tenths % 10}x"
+}

@@ -1,0 +1,13 @@
+/// Helpers for cross-site request forgery defence.
+namespace hemotype.auth
+
+/// Whether `content_type` names JSON: `application/json` or `application/<x>+json`, ignoring
+/// parameters (`; charset=utf-8`) and letter case. Browsers cannot send these cross-site without a
+/// CORS preflight, so requiring one is a simple CSRF defence for cookie-authenticated APIs.
+pub fn is_json_media_type(content_type: str) -> bool {
+    let semi = find_byte(content_type, 0, ';')
+    let essence = std.text.ascii_lower_str(content_type[0..semi].trim())
+    if essence == "application/json" { return true }
+    std.text.starts_with(essence, "application/") && std.text.ends_with(essence, "+json")
+        && essence.len() > "application/+json".len()
+}

@@ -1,0 +1,73 @@
+namespace hemotype
+
+/// A PATCH field with three states: `Absent` (key not sent: leave unchanged), `Null` (sent as `null`:
+/// clear) and `Value(v)` (sent: set). Decoding tells a missing key from `null`, which `Option<T>` cannot.
+/// It encodes `Absent` and `Null` as `null` (a JSON object field cannot be omitted by a hand impl).
+@derive(Eq, Show)
+pub enum Patch<T> {
+    Absent,
+    Null,
+    Value(T),
+}
+
+impl<T: std.Json> std.Json for Patch<T> {
+    fn to_json(x: Self, mut out: [u8], mut at: u64) {
+        match x {
+            .Value(v) => std.Json.to_json(v, mut out, mut at),
+            _ => std.json.put(mut out, mut at, "null"),
+        }
+    }
+    fn from_json(bytes: [u8], mut at: u64) -> Self fails { std.json.Bad } {
+        Patch.from_json_at(bytes, mut at, 0u64)?
+    }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Self fails { std.json.Bad } {
+        let p: u64 = std.json.skip_ws(bytes, at)
+        let q: u64 = p
+        let t: std.json.Token = std.json.lex(bytes, mut q)
+        at = p
+        if t == .Null {
+            at = q
+            return .Null
+        }
+        .Value(T.from_json_at(bytes, mut at, depth)?)
+    }
+    fn absent() -> Self fails { std.json.Bad } {
+        .Absent
+    }
+}
+
+/// The new value of a field: `Absent` keeps `current`, `Null` clears it (`.None`), `Value(v)` sets it.
+pub fn Patch.apply_to<T>(move p: Patch<T>, move current: Option<T>) -> Option<T> {
+    match p {
+        .Absent => current,
+        .Null => .None,
+        .Value(v) => .Some(v),
+    }
+}
+
+/// Like [[Patch.apply_to]] for a field that cannot be cleared: `Absent` keeps `current`, `Value(v)` sets it and an
+/// explicit `null` fails `http.Answered` with a 422 validation problem (rule `not_null`, location `body`), so the
+/// handler must declare `fails { http.Answered }`. Use [[Patch.apply_required_field]] to name the field.
+/// `Patch<Option<T>>` is not supported: use `Patch<T>`, where `Null` already means "set to null" (see [[Patch.apply_to]]).
+pub fn Patch.apply_required<T>(move p: Patch<T>, move current: T) -> T fails { http.Answered } {
+    Patch.apply_required_field(move p, move current, "")?
+}
+
+/// [[Patch.apply_required]] with the field name `field` in the 422 problem (`loc: ["body", field]`, empty = `["body"]`).
+pub fn Patch.apply_required_field<T>(move p: Patch<T>, move current: T, field: str) -> T fails { http.Answered } {
+    match p {
+        .Value(v) => v,
+        .Absent => current,
+        .Null => {
+            let loc: Vec<str> = if field == "" { ["body"] } else { ["body", field.clone()] }
+            let what = if field == "" { "the field" } else { field.clone() }
+            fail form_invalid([hemotype.schema.FieldError {
+                loc,
+                field: field.clone(),
+                rule: "not_null",
+                message: "${what} cannot be null",
+                input_json: "null",
+            }])
+        },
+    }
+}

@@ -1,0 +1,33 @@
+namespace hemotype.schema
+
+/// Whether `body` nests arrays and objects at most `max` levels deep.
+///
+/// Counts `[` and `{` outside string literals in one pass over the bytes, so hostile input
+/// is rejected before any parser recurses into it. It does not validate the JSON itself.
+pub fn json_depth_ok(body: [u8], max: u64) -> bool {
+    let depth = 0u64
+    let in_str = false
+    let escaped = false
+    for i in 0..body.len() {
+        let b = body[i]
+        if in_str {
+            if escaped {
+                escaped = false
+            } else if b == 92u8 {
+                escaped = true
+            } else if b == 34u8 {
+                in_str = false
+            }
+        } else if b == 34u8 {
+            in_str = true
+        } else if b == 91u8 || b == 123u8 {
+            depth = depth + 1
+            if depth > max {
+                return false
+            }
+        } else if (b == 93u8 || b == 125u8) && depth > 0 {
+            depth = depth - 1
+        }
+    }
+    true
+}

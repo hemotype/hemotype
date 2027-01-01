@@ -1,0 +1,126 @@
+namespace hemotype
+
+@derive(std.Json, Eq, Show)
+struct StrRow { n: u64, label: str }
+
+@derive(http.Api)
+service StrApi {
+    /// Rows as JSON Lines from a Vec.
+    @http.get(path: "/rows.jsonl")
+    fn rows() -> http.Response
+
+    /// Rows built one value at a time.
+    @http.get(path: "/live.jsonl")
+    fn live() -> http.Response
+
+    /// Event stream.
+    @http.get(path: "/events")
+    fn events() -> http.Response
+
+    /// Raw text chunks.
+    @http.get(path: "/raw")
+    fn raw() -> http.Response
+}
+
+layer StrApi.Impl: StrApi {
+    fn rows() -> http.Response {
+        let v: Vec<StrRow> = [StrRow { n: 1, label: "a\nb" }, StrRow { n: 2, label: "c" }]
+        hemotype.jsonl(v)
+    }
+
+    fn live() -> http.Response {
+        let j = JsonLines.new()
+        for i in 0..3 { j.push(StrRow { n: i, label: "x" }) }
+        j.finish()
+    }
+
+    fn events() -> http.Response {
+        hemotype.sse([SseEvent { event: "tick", id: "7", retry: .Some(3000), data: "one" }])
+    }
+
+    fn raw() -> http.Response {
+        hemotype.stream_text(200, "text/x-log", ["a", "b", "c"])
+    }
+}
+
+test "jsonl: Vec of values, one per line, content type" {
+    provide { StrApi.Impl, StrApi.Http.App } {
+        let r = http.call(.Get, "/rows.jsonl")
+        assert r.status == 200
+        assert r.content_type == "application/jsonl"
+        let lines = std.text.split(mw_body(r), "\n")
+        assert lines.len() == 3
+        assert lines[2] == ""
+        let first: StrRow = std.json.decode(lines[0])?
+        assert first == StrRow { n: 1, label: "a\nb" }
+        assert !lines[0].contains("\r")
+    }
+}
+
+test "jsonl: incremental builder" {
+    provide { StrApi.Impl, StrApi.Http.App } {
+        let r = http.call(.Get, "/live.jsonl")
+        assert mw_body(r) == "{\"n\":0,\"label\":\"x\"}\n{\"n\":1,\"label\":\"x\"}\n{\"n\":2,\"label\":\"x\"}\n"
+    }
+    let j = JsonLines.new()
+    assert j.len() == 0
+    j.push(5u64)
+    assert j.len() == 1
+}
+
+test "sse: event, id, retry, comment and multi-line data" {
+    let out = hemotype.sse_encode([
+        SseEvent { event: "msg", id: "42", retry: .Some(1500), comment: "hello", data: "l1\nl2\r\nl3" },
+        SseEvent { data: "plain" },
+        SseEvent { comment: "only a comment" },
+    ])
+    assert out == ": hello\nevent: msg\nid: 42\nretry: 1500\ndata: l1\ndata: l2\ndata: l3\n\ndata: plain\n\n: only a comment\n\n"
+}
+
+test "sse: field injection is neutralised" {
+    let out = hemotype.sse_encode([SseEvent { event: "a\nevent: evil", id: "1\r\nid: 2", data: "x" }])
+    assert out == "event: a event: evil\nid: 1  id: 2\ndata: x\n\n"
+}
+
+test "sse: response headers and keep-alive" {
+    provide { StrApi.Impl, StrApi.Http.App } {
+        let r = http.call(.Get, "/events")
+        assert r.status == 200
+        assert r.content_type == "text/event-stream"
+        assert r.header("Cache-Control") == .Some("no-cache")
+        assert r.header("X-Accel-Buffering") == .Some("no")
+        assert mw_body(r) == "event: tick\nid: 7\nretry: 3000\ndata: one\n\n"
+    }
+    assert hemotype.sse_keepalive() == ": keepalive\n\n"
+    assert hemotype.sse_keepalive().starts_with(":")
+}
+
+test "sse: pub/sub through http.SseHub renders deliveries" {
+    let c1: http.ConnId = http.ConnId { slot: 0, gen: 1 }
+    let c2: http.ConnId = http.ConnId { slot: 1, gen: 1 }
+    provide { std.sys.Random.Fixed, http.SseHub.Memory(http.SseHubConfig {}) } {
+        assert http.SseHub.subscribe(c1, "room")
+        assert http.SseHub.subscribe(c2, "room")
+        assert http.SseHub.subscribe(c2, "other")
+        assert http.SseHub.publish("room", http.SseFrame { event: "msg", id: "1", data: "hi\nthere" }) == 2
+        assert http.SseHub.publish("other", http.SseFrame.data("o")) == 1
+        let got = http.SseHub.drain_pending()
+        assert got.len() == 3
+        assert hemotype.sse_frame(got[0].frame) == "event: msg\nid: 1\ndata: hi\ndata: there\n\n"
+        assert hemotype.sse_frame(got[2].frame) == "data: o\n\n"
+        http.SseHub.unsubscribe_all(c1)
+        assert http.SseHub.subscriber_count("room") == 1
+    }
+}
+
+test "raw text and bytes streams join chunks" {
+    provide { StrApi.Impl, StrApi.Http.App } {
+        let r = http.call(.Get, "/raw")
+        assert r.content_type == "text/x-log"
+        assert mw_body(r) == "abc"
+    }
+    let chunks: Vec<Vec<u8>> = [[1, 2], [3]]
+    let b = hemotype.stream_bytes(200, "application/x-demo", chunks)
+    assert b.body.len() == 3
+    assert hemotype.stream_text(200, "bad\r\n", ["x"]).status == 500
+}

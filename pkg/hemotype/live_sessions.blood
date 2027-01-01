@@ -1,0 +1,120 @@
+namespace hemotype
+
+/// One upgraded WebSocket connection on its way from the reactor to a session worker.
+pub linear struct LiveJob {
+    priv item: (u64, WsRequest, str, u64, u64),
+    priv fd: std.os.Fd,
+    priv buffered: std.bytes.Bytes,
+    priv pending: std.sync.Shared<std.sync.Mutex<WsPending>>,
+}
+
+/// Where WebSocket sessions run. [[LiveInline]] (the default) runs a session on the reactor that upgraded it:
+/// the reactor is held for the WHOLE session, so no other request, SSE stream or session is served meanwhile
+/// (development only; production uses [[LivePool]]). [[LivePool]] hands the connection to worker tasks that
+/// [[serve_live_on]] starts, so the reactor keeps serving REST, SSE and pull streams during a session.
+pub shareable service LiveSessions default LiveInline {
+    /// How many sessions can run at once (`0`: sessions run inline on the reactor).
+    fn capacity() -> u64
+    /// Queues `job` for a worker; gives it back when it cannot be queued.
+    fn submit(move job: LiveJob) -> Option<LiveJob>
+    /// Blocks until a job arrives; `None` once [[LiveSessions.close]] was called and the queue is empty.
+    fn take() -> Option<LiveJob>
+    /// Wakes the workers so they end.
+    fn close()
+}
+
+/// Runs sessions inline on the reactor and holds it until each session ends: development only.
+pub layer LiveInline: LiveSessions {
+    fn capacity() -> u64 { 0 }
+    fn submit(move job: LiveJob) -> Option<LiveJob> { Option.Some(move job) }
+    fn take() -> Option<LiveJob> { Option.None }
+    fn close() {}
+}
+
+priv fn live_drop_job(move job: LiveJob) needs { std.sys.Net } {
+    let LiveJob { item: _, fd, buffered: _, pending } = move job
+    std.sys.Net.close_quiet(move fd)
+    std.sync.Shared.release_mutex(move pending)
+}
+
+priv fn live_pool_free(move ch: std.sync.Channel<LiveJob>) needs { std.sys.Net } {
+    std.sync.Channel.close_drain(move ch, { move j => live_drop_job(move j) })
+}
+
+priv fn live_pool_send(ch: std.sync.Channel<LiveJob>, move job: LiveJob) -> Option<LiveJob> {
+    match ch.try_send(move job) {
+        .Ok(_) => Option.None,
+        .Err(.Full { item }) => Option.Some(move item),
+        .Err(.Closed { item }) => Option.Some(move item),
+    }
+}
+
+priv fn live_pool_recv(ch: std.sync.Channel<LiveJob>) -> Option<LiveJob> {
+    try { Option.Some(ch.recv()?) } catch { std.sync.ChannelClosed { .. } => Option.None }
+}
+
+/// Hands WebSocket sessions to up to `workers` worker tasks (started by [[serve_live_on]]); a handshake that finds
+/// every worker busy is answered `503` before the upgrade. The hand-over queue holds `workers` jobs, so a session
+/// accepted by the handshake check is never run on the reactor; a job that still cannot be queued is dropped
+/// (its connection is closed) instead of blocking the reactor.
+pub layer LivePool(workers: u64): LiveSessions needs { std.sys.Net } {
+    let ch: std.sync.Channel<LiveJob> = std.sync.Channel.new(workers)
+    defer live_pool_free(move ch)
+
+    fn capacity() -> u64 { workers }
+    fn submit(move job: LiveJob) -> Option<LiveJob> { live_pool_send(ch, move job) }
+    fn take() -> Option<LiveJob> { live_pool_recv(ch) }
+    fn close() { std.sync.Channel.close(ch) }
+}
+
+/// Runs one queued session to its end on the calling worker and updates the open-session count.
+pub fn live_run_job(move job: LiveJob) needs { WsApp, std.sys.Net, std.sys.Clock } {
+    let LiveJob { item, fd, buffered, pending } = move job
+    ws_run_socket(item, move fd, buffered)
+    std.sync.Shared.with_mutex(pending, |mut p: WsPending| { p.active -= 1 })
+    std.sync.Shared.release_mutex(move pending)
+}
+
+priv fn live_worker_loop() needs { LiveSessions, WsApp, std.sys.Net, std.sys.Clock } {
+    loop {
+        match LiveSessions.take() {
+            .Some(job) => live_run_job(move job),
+            .None => break,
+        }
+    }
+}
+
+/// Hands an upgraded connection over: to a worker when [[LiveSessions]] has capacity (a job that cannot be queued is
+/// dropped), else runs it inline.
+priv fn live_hand_off(pending: std.sync.Shared<std.sync.Mutex<WsPending>>, move detached: http.DetachedConn) needs { LiveSessions, WsApp, std.sys.Net, std.sys.Clock } {
+    if LiveSessions.capacity() == 0 {
+        ws_take_detached(pending, move detached)
+        return
+    }
+    let key = detached.id().raw()
+    let (fd, buffered) = http.DetachedConn.into_fd(move detached)
+    let found = std.sync.Shared.with_mutex(pending, |mut p: WsPending| -> Option<(u64, WsRequest, str, u64, u64)> {
+        for i in 0..p.conns.len() {
+            if p.conns[i].0 == key {
+                let item = p.conns[i].clone()
+                p.conns.retain(|c: (u64, WsRequest, str, u64, u64)| -> bool { c.0 != key })
+                p.active += 1
+                return Option.Some(item)
+            }
+        }
+        Option.None
+    })
+    match move found {
+        .Some(item) => {
+            let job = LiveJob { item, fd: move fd, buffered, pending: pending.share() }
+            match LiveSessions.submit(move job) {
+                .Some(back) => {
+                    std.sync.Shared.with_mutex(pending, |mut p: WsPending| { p.active -= 1 })
+                    live_drop_job(move back)
+                },
+                .None => (),
+            }
+        },
+        .None => std.sys.Net.close_quiet(move fd),
+    }
+}

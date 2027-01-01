@@ -1,0 +1,67 @@
+namespace hemotype.auth.tests
+
+@derive(http.Api)
+service Me {
+    @http.get(path: "/me")
+    @http.headers(auth: "Authorization")
+    fn me(auth: Option<str>) -> str fails { hemotype.auth.Unauthorized, hemotype.auth.Forbidden }
+}
+
+layer Me.Impl: Me needs { hemotype.auth.Auth } {
+    fn me(auth: Option<str>) -> str fails { hemotype.auth.Unauthorized, hemotype.auth.Forbidden } {
+        let p = hemotype.auth.Auth.require(auth ?? "", ["read"])?
+        p.subject.clone()
+    }
+}
+
+priv fn svc_cfg() -> hemotype.auth.AuthConfig {
+    hemotype.auth.AuthConfig.new().bearer_jwt("jwt", "0123456789abcdef0123456789abcdef", "")
+}
+
+priv fn far_future() -> u64 { 4000000000 }
+
+test "Auth.Of: 401 without credentials, 401 for garbage, 200 and 403 with JWTs" {
+    provide { crypto.Unaudited, std.sys.Clock.Live, hemotype.auth.Auth.Of(svc_cfg()), Me.Impl, Me.Http.App } {
+        let r0 = http.call(.Get, "/me")
+        assert r0.status == 401
+        let r1 = http.call(.Get, "/me", "Authorization: Bearer nope\r\n")
+        assert r1.status == 401
+        let ok = hemotype.auth.sign_hs256(hemotype.auth.Claims { sub: "ada", exp: far_future(), scope: "read", ..hemotype.auth.Claims.new() }, "0123456789abcdef0123456789abcdef")?
+        let r2 = http.call(.Get, "/me", "Authorization: Bearer ${ok}\r\n")
+        assert r2.status == 200
+        assert r2.body == http.Body.Text("ada")
+        let weak = hemotype.auth.sign_hs256(hemotype.auth.Claims { sub: "bob", exp: far_future(), scope: "other", ..hemotype.auth.Claims.new() }, "0123456789abcdef0123456789abcdef")?
+        let r3 = http.call(.Get, "/me", "Authorization: Bearer ${weak}\r\n")
+        assert r3.status == 403
+    }
+}
+
+test "Auth.Fixed answers as the given principal" {
+    let p = hemotype.auth.Principal { subject: "fixed", scheme: "test", scopes: ["read"], claims_json: "" }
+    provide { hemotype.auth.Auth.Fixed(p), Me.Impl, Me.Http.App } {
+        let r = http.call(.Get, "/me")
+        assert r.status == 200
+        assert r.body == http.Body.Text("fixed")
+    }
+}
+
+test "Auth.Fixed enforces scopes" {
+    let p = hemotype.auth.Principal { subject: "fixed", scheme: "test", scopes: [], claims_json: "" }
+    provide { hemotype.auth.Auth.Fixed(p), Me.Impl, Me.Http.App } {
+        assert http.call(.Get, "/me").status == 403
+    }
+}
+
+test "Auth.Of rejects header injection and api keys in Authorization" {
+    let cfg = hemotype.auth.AuthConfig.new().api_key("k", .Header, "Authorization", [
+        hemotype.auth.ApiKey { key: "secret-key", subject: "svc", scopes: [] },
+    ])
+    provide { crypto.Unaudited, std.sys.Clock.Live, hemotype.auth.Auth.Of(cfg) } {
+        let p = hemotype.auth.Auth.user("secret-key")?
+        assert p.subject == "svc"
+        let inj = try hemotype.auth.Auth.user("x\r\nAuthorization: secret-key")
+        assert inj is .Err(_)
+        let empty = try hemotype.auth.Auth.user("")
+        assert empty is .Err(_)
+    }
+}

@@ -1,0 +1,86 @@
+namespace hemotype
+
+priv const REPLAY_SEP: str = "\u{1}"
+
+/// The topic text [[Live]] subscribes with on a reconnect: `topic`, a separator, the `Last-Event-ID` value.
+priv fn replay_topic(topic: str, last_id: str) -> str {
+    "$topic$REPLAY_SEP$last_id"
+}
+
+/// One `text/event-stream` event: empty `id`, `event` and `data` are left out, `retry` is the reconnect delay in ms.
+pub fn sse_event(id: str, event: str, data: str, retry: Option<u64>) -> str {
+    sse_encode([SseEvent { event: event.clone(), id: id.clone(), retry, data: data.clone() }])
+}
+
+/// The `Last-Event-ID` value in raw request header lines (the `headers` argument of [[Streamer.open]]), case-insensitive.
+pub fn sse_last_event_id(headers: str) -> Option<str> {
+    for line in std.text.split(headers, "\n") {
+        let colon = std.text.find(line, ":") ?? continue
+        if std.text.lower(std.text.trim(line[0..colon])) == "last-event-id" {
+            return .Some(std.text.trim(line[colon + 1..line.len()]).clone())
+        }
+    }
+    .None
+}
+
+priv fn replay_record(h: std.sync.Mutex<Map<str, Vec<http.SseFrame>>>, max: u64, topic: str, frame: http.SseFrame) {
+    std.sync.Mutex.with(h) { mut m =>
+        if m.get_view(topic) is .None { let _ = m.put(topic.clone(), []) }
+        let kept: Vec<http.SseFrame> = []
+        let old: Vec<http.SseFrame> = m.get_cloned(topic) ?? []
+        let skip = if old.len() + 1 > max { old.len() + 1 - max } else { 0 }
+        for i in skip..old.len() { kept.push(old[i].clone()) }
+        kept.push(frame.clone())
+        let _ = m.put(topic.clone(), kept)
+    }
+}
+
+priv fn replay_missed(h: std.sync.Mutex<Map<str, Vec<http.SseFrame>>>, topic: str, last_id: str) -> Vec<http.SseFrame> {
+    std.sync.Mutex.with(h) { m =>
+        let all: Vec<http.SseFrame> = m.get_cloned(topic) ?? []
+        let from = 0u64
+        for i in 0..all.len() {
+            if all[i].id == last_id { from = i + 1 }
+        }
+        let out: Vec<http.SseFrame> = []
+        for i in from..all.len() { out.push(all[i].clone()) }
+        out
+    }
+}
+
+/// A hub wrapper that keeps the last `max` frames of every topic so a reconnecting client resumes: provide it after
+/// the real hub (`provide { http.SseHub.Memory(..), SseReplay(200), .. }`) and mark the route with
+/// [[LiveConfig.sse_replay]]. Publish through `http.SseHub.publish` as usual (the wrapper records every frame).
+/// When a client reconnects with `Last-Event-ID: N`, the frames kept after the one with id N are queued to it
+/// before any live frame; when N is no longer kept (or never matched an id), all kept frames are replayed.
+/// Delivery is at least once: a frame published during the reconnect can arrive twice. Frames without an `id`
+/// are kept but cannot anchor a resume. Routes without `sse_replay` behave as before.
+layer SseReplay(max: u64): http.SseHub needs { http.SseHub } {
+    let hist: std.sync.Mutex<Map<str, Vec<http.SseFrame>>> = std.sync.Mutex.new(Map.new())
+
+    fn is_active() -> bool { http.SseHub.is_active() }
+
+    fn subscribe(conn: http.ConnId, topic: str) -> bool {
+        let at = std.text.find(topic, REPLAY_SEP) ?? return http.SseHub.subscribe(conn, topic)
+        let base: str = topic[0..at].clone()
+        let last: str = topic[at + 1..topic.len()].clone()
+        for f in replay_missed(hist, base, last) {
+            let _ = http.SseHub.push_to(conn, f)
+        }
+        http.SseHub.subscribe(conn, base)
+    }
+
+    fn unsubscribe(conn: http.ConnId, topic: str) { http.SseHub.unsubscribe(conn, topic) }
+    fn unsubscribe_all(conn: http.ConnId) { http.SseHub.unsubscribe_all(conn) }
+
+    fn publish(topic: str, frame: http.SseFrame) -> u64 {
+        replay_record(hist, max, topic, frame)
+        http.SseHub.publish(topic, frame)
+    }
+
+    fn push_to(conn: http.ConnId, frame: http.SseFrame) -> bool { http.SseHub.push_to(conn, frame) }
+    fn drain_pending() -> Vec<http.SseDelivery> { http.SseHub.drain_pending() }
+    fn subscriber_count(topic: str) -> u64 { http.SseHub.subscriber_count(topic) }
+    fn claim_reactor(reactor_id: u64, move wake: http.OffloadWake) -> bool { http.SseHub.claim_reactor(reactor_id, move wake) }
+    fn release_reactor(reactor_id: u64) { http.SseHub.release_reactor(reactor_id) }
+}

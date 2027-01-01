@@ -1,0 +1,27 @@
+namespace bench.workers
+
+/// Slow and fast handlers, to see whether one reactor blocks the others.
+@derive(http.Api, hemotype.ApiMeta)
+service Speed {
+    /// Sleeps 500 ms.
+    @http.get(path: "/slow")
+    fn slow() -> str
+
+    /// Answers at once.
+    @http.get(path: "/fast")
+    fn fast() -> str
+}
+
+layer Speed.Impl: Speed needs { std.tasks.Tasks } {
+    fn slow() -> str {
+        std.tasks.sleep(std.time.Duration { ns: 500_000_000 }) ?? ()
+        "slow"
+    }
+    fn fast() -> str { "fast" }
+}
+
+pub fn main() fails { std.sys.IoError } {
+    provide { std.sys.Host, std.tasks.PoolTasks, Speed.Impl, Speed.Http.App, hemotype.App(move hemotype.Spec.new("Speed").version("0.1.0").api(Speed.Http.contract(), Speed.Api.meta())) } {
+        hemotype.run(18461)?
+    }
+}

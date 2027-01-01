@@ -1,0 +1,417 @@
+namespace hemotype
+
+/// A template problem: `file` and 1-based `line` point at the offending tag; `message` says what is wrong.
+/// At render time `file` is the template being rendered and `line` is 0 for lookup problems.
+pub struct TemplateError { file: str, line: u64, message: str }
+
+/// Compiled server-side HTML templates, built by [[Templates.load]] or [[Templates.from_strings]].
+///
+/// Syntax: `{{ path.to.value }}` (HTML-escaped), `{{ value | raw }}` (not escaped: only for trusted markup),
+/// `{% if path %}..{% else %}..{% endif %}` (also `{% if not path %}`; truthy means non-empty string, array or
+/// object, `true`, or a non-zero number), `{% for item in path %}..{% endfor %}` (inside, `loop.index` counts from
+/// 1, plus `loop.index0`, `loop.first`, `loop.last`) and `{% include "name.html" %}`. Paths use `.` for fields and
+/// array positions (`items.0.name`); a missing path renders as empty and is false in `if`.
+pub struct Templates {
+    priv names: Vec<str>,
+    priv bodies: Vec<Vec<TplNode>>,
+}
+
+priv enum TplNode {
+    Text(str),
+    Var { path: str, raw: bool },
+    If { path: str, negate: bool, yes: Vec<TplNode>, no: Vec<TplNode> },
+    For { var: str, path: str, body: Vec<TplNode> },
+    Include { name: str, line: u64 },
+}
+
+priv struct TplTok { kind: u8, text: str, line: u64 }
+
+priv struct TplVar { name: str, value: std.json.Value }
+
+priv const TPL_MAX_DEPTH: u64 = 16
+priv const TPL_MAX_NODES: u64 = 1000000
+priv const TPL_MAX_OUTPUT: u64 = 8388608
+
+/// Compiles `(name, source)` pairs, for tests and embedded templates. Names look like `"page.html"`.
+pub fn Templates.from_strings(sources: Vec<(str, str)>) -> Templates fails { TemplateError } {
+    let t = Templates { names: [], bodies: [] }
+    for pair in sources {
+        let nodes = tpl_compile(pair.0, pair.1)?
+        t.names.push(pair.0.clone())
+        t.bodies.push(nodes)
+    }
+    tpl_check_includes(t)?
+    tpl_check_cycles(t)?
+    t
+}
+
+/// Reads and compiles every `*.html` file under `dir` (sub folders included; names are paths relative to `dir`,
+/// such as `"admin/home.html"`). Syntax errors and unknown includes fail here, with file and line.
+pub fn Templates.load(dir: str) -> Templates needs { std.sys.Fs } fails { TemplateError } {
+    let sources: Vec<(str, str)> = []
+    tpl_collect(dir, "", mut sources, 0)?
+    Templates.from_strings(sources)?
+}
+
+/// Names of the compiled templates.
+pub fn Templates.names(t: Templates) -> Vec<str> {
+    t.names.clone()
+}
+
+/// Renders template `name` with `context_json` (the JSON of any `@derive(std.Json)` value) and returns the HTML.
+pub fn Templates.render(t: Templates, name: str, context_json: str) -> str fails { TemplateError } {
+    if !hemotype.schema.json_depth_ok(context_json, 64) {
+        fail TemplateError { file: name.clone(), line: 0, message: "context nesting too deep" }
+    }
+    let root = try { std.json.Value.parse(context_json)? } catch {
+        std.json.Bad { .. } => fail TemplateError { file: name.clone(), line: 0, message: "context is not valid JSON" },
+    }
+    let out = ""
+    let scope: Vec<TplVar> = []
+    let budget: u64 = 0
+    tpl_render_named(t, name, root, mut scope, mut out, 0, mut budget)?
+    out
+}
+
+/// `200 text/html; charset=utf-8` page from template `name`; a missing template or render error gives a 500
+/// problem (the error text is not shown to the client).
+pub fn page(t: Templates, name: str, context_json: str) -> http.Response {
+    match try t.render(name, context_json) {
+        .Ok(body) => hemotype.html(200, body),
+        .Err(_) => http.problem(500, "template error"),
+    }
+}
+
+priv fn tpl_err(file: str, line: u64, message: str) -> TemplateError {
+    TemplateError { file: file.clone(), line, message: message.clone() }
+}
+
+priv fn tpl_collect(root: str, rel: str, mut out: Vec<(str, str)>, depth: u64) needs { std.sys.Fs } fails { TemplateError } {
+    let dir = if rel == "" { root.clone() } else { "${root}/${rel}" }
+    let entries = try { std.sys.Fs.list(dir)? } catch {
+        std.sys.IoError { .. } => fail tpl_err(dir, 0, "cannot list template folder"),
+    }
+    for e in entries {
+        let child = if rel == "" { e.name.clone() } else { "${rel}/${e.name}" }
+        if e.kind == .Dir {
+            if depth < 8 { tpl_collect(root, child, mut out, depth + 1)? }
+        } else if e.name.ends_with(".html") {
+            let src = try { std.sys.Fs.read_text("${root}/${child}")? } catch {
+                std.sys.IoError { .. } | std.Malformed { .. } => fail tpl_err(child, 0, "cannot read template"),
+            }
+            out.push((child, src))
+        }
+    }
+}
+
+priv fn tpl_count_lines(s: str) -> u64 {
+    let n: u64 = 0
+    let b: [u8] = s
+    for i in 0..b.len() { if b[i] == 10 { n = n + 1 } }
+    n
+}
+
+priv fn tpl_min(a: u64, b: u64) -> u64 { if a < b { a } else { b } }
+
+/// Splits `src` into text, `{{ }}` and `{% %}` tokens with the line each starts on.
+priv fn tpl_tokenize(file: str, src: str) -> Vec<TplTok> fails { TemplateError } {
+    let toks: Vec<TplTok> = []
+    let pos: u64 = 0
+    let line: u64 = 1
+    while pos < src.len() {
+        let rest = src[pos..src.len()]
+        let v = std.text.find(rest, "{{") ?? rest.len()
+        let s = std.text.find(rest, "{%") ?? rest.len()
+        let at = tpl_min(v, s)
+        if at > 0 {
+            let chunk = rest[0..at].clone()
+            toks.push(TplTok { kind: 0, text: chunk.clone(), line })
+            line = line + tpl_count_lines(chunk)
+            pos = pos + at
+        } else {
+            let is_var = v == 0
+            let close = if is_var { "}}" } else { "%}" }
+            let inner = src[pos + 2..src.len()]
+            let end = std.text.find(inner, close) ?? inner.len()
+            if end == inner.len() { fail tpl_err(file, line, "unclosed tag, expected ${close}") }
+            let body = inner[0..end].clone()
+            toks.push(TplTok { kind: if is_var { 1 } else { 2 }, text: std.text.trim(body), line })
+            line = line + tpl_count_lines(body)
+            pos = pos + 2 + end + 2
+        }
+    }
+    toks
+}
+
+priv fn tpl_valid_path(p: str) -> bool {
+    if p.len() == 0 { return false }
+    let prev_dot = true
+    let b: [u8] = p
+    for i in 0..b.len() {
+        let c = b[i]
+        if c == 46 {
+            if prev_dot { return false }
+            prev_dot = true
+        } else {
+            let ok = (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 95
+            if !ok { return false }
+            prev_dot = false
+        }
+    }
+    !prev_dot
+}
+
+priv fn tpl_words(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for w in std.text.split(s, " ") { if w.len() > 0 { out.push(w.clone()) } }
+    out
+}
+
+/// Parses tokens from `idx` until one of the closing statements; returns the nodes and leaves `idx` on the closer.
+priv fn tpl_block(file: str, toks: Vec<TplTok>, mut idx: u64, depth: u64) -> Vec<TplNode> fails { TemplateError } {
+    if depth > 32 { fail tpl_err(file, 0, "blocks nested too deeply") }
+    let nodes: Vec<TplNode> = []
+    while idx < toks.len() {
+        let t = toks[idx].clone()
+        if t.kind == 0 {
+            nodes.push(TplNode.Text(t.text.clone()))
+            idx = idx + 1
+        } else if t.kind == 1 {
+            let parts = std.text.split(t.text, "|")
+            let path = std.text.trim(parts[0])
+            if !tpl_valid_path(path) { fail tpl_err(file, t.line, "bad value path `${path}`") }
+            let raw = false
+            if parts.len() > 2 { fail tpl_err(file, t.line, "only one filter is supported") }
+            if parts.len() == 2 {
+                if std.text.trim(parts[1]) != "raw" { fail tpl_err(file, t.line, "unknown filter `${std.text.trim(parts[1])}`") }
+                raw = true
+            }
+            nodes.push(TplNode.Var { path, raw })
+            idx = idx + 1
+        } else {
+            let w = tpl_words(t.text)
+            let head = if w.len() > 0 { w[0].clone() } else { "" }
+            if head == "else" || head == "endif" || head == "endfor" { return nodes }
+            idx = idx + 1
+            if head == "if" {
+                let negate = w.len() == 3 && w[1] == "not"
+                let path = if negate { w[2].clone() } else if w.len() == 2 { w[1].clone() } else { "" }
+                if !tpl_valid_path(path) { fail tpl_err(file, t.line, "`if` needs a value path") }
+                let yes = tpl_block(file, toks, mut idx, depth + 1)?
+                let no: Vec<TplNode> = []
+                if idx < toks.len() && tpl_words(toks[idx].text).len() > 0 && toks[idx].kind == 2 && tpl_words(toks[idx].text)[0] == "else" {
+                    idx = idx + 1
+                    no = tpl_block(file, toks, mut idx, depth + 1)?
+                }
+                if !(idx < toks.len() && toks[idx].kind == 2 && toks[idx].text == "endif") {
+                    fail tpl_err(file, t.line, "`if` has no matching `endif`")
+                }
+                idx = idx + 1
+                nodes.push(TplNode.If { path, negate, yes, no })
+            } else if head == "for" {
+                if !(w.len() == 4 && w[2] == "in" && tpl_valid_path(w[1]) && tpl_valid_path(w[3])) {
+                    fail tpl_err(file, t.line, "`for` needs `for item in path`")
+                }
+                let body = tpl_block(file, toks, mut idx, depth + 1)?
+                if !(idx < toks.len() && toks[idx].kind == 2 && toks[idx].text == "endfor") {
+                    fail tpl_err(file, t.line, "`for` has no matching `endfor`")
+                }
+                idx = idx + 1
+                nodes.push(TplNode.For { var: w[1].clone(), path: w[3].clone(), body })
+            } else if head == "include" {
+                let arg = std.text.trim(t.text[7..t.text.len()])
+                if !(arg.len() >= 3 && arg.starts_with("\"") && arg.ends_with("\"")) {
+                    fail tpl_err(file, t.line, "`include` needs a quoted template name")
+                }
+                nodes.push(TplNode.Include { name: arg[1..arg.len() - 1].clone(), line: t.line })
+            } else {
+                fail tpl_err(file, t.line, "unknown tag `${head}`")
+            }
+        }
+    }
+    nodes
+}
+
+priv fn tpl_compile(file: str, src: str) -> Vec<TplNode> fails { TemplateError } {
+    let toks = tpl_tokenize(file, src)?
+    let idx: u64 = 0
+    let nodes = tpl_block(file, toks, mut idx, 0)?
+    if idx < toks.len() {
+        fail tpl_err(file, toks[idx].line, "`${toks[idx].text}` without an opening tag")
+    }
+    nodes
+}
+
+priv fn tpl_index_of(t: Templates, name: str) -> Option<u64> {
+    for i in 0..t.names.len() { if t.names[i] == name { return .Some(i) } }
+    .None
+}
+
+priv fn tpl_includes_in(t: Templates, file: str, nodes: Vec<TplNode>) fails { TemplateError } {
+    for n in nodes {
+        match n {
+            .Include { name, line } => { if tpl_index_of(t, name) is .None { fail tpl_err(file, line, "include of unknown template `${name}`") } },
+            .If { yes, no, .. } => { tpl_includes_in(t, file, yes)?; tpl_includes_in(t, file, no)? },
+            .For { body, .. } => tpl_includes_in(t, file, body)?,
+            .Text(_) | .Var { .. } => {},
+        }
+    }
+}
+
+priv fn tpl_check_includes(t: Templates) fails { TemplateError } {
+    for i in 0..t.names.len() { tpl_includes_in(t, t.names[i], t.bodies[i])? }
+}
+
+priv fn tpl_direct_includes(nodes: Vec<TplNode>, mut out: Vec<str>) {
+    for n in nodes {
+        match n {
+            .Include { name, .. } => out.push(name.clone()),
+            .If { yes, no, .. } => { tpl_direct_includes(yes, mut out); tpl_direct_includes(no, mut out) },
+            .For { body, .. } => tpl_direct_includes(body, mut out),
+            .Text(_) | .Var { .. } => {},
+        }
+    }
+}
+
+/// Depth-first walk over includes; `state` is 0 unseen, 1 on the current path, 2 finished.
+priv fn tpl_visit(t: Templates, i: u64, mut state: Vec<u8>, mut path: Vec<str>) fails { TemplateError } {
+    state[i] = 1
+    path.push(t.names[i].clone())
+    let next: Vec<str> = []
+    tpl_direct_includes(t.bodies[i], mut next)
+    for name in next {
+        if tpl_index_of(t, name) is .Some(j) {
+            if state[j] == 1 {
+                path.push(name.clone())
+                fail tpl_err(t.names[i], 0, "include cycle: ${std.text.join(path, " -> ")}")
+            }
+            if state[j] == 0 { tpl_visit(t, j, mut state, mut path)? }
+        }
+    }
+    path.truncate(path.len() - 1)
+    state[i] = 2
+}
+
+priv fn tpl_check_cycles(t: Templates) fails { TemplateError } {
+    let state: Vec<u8> = []
+    for _i in 0..t.names.len() { state.push(0) }
+    for i in 0..t.names.len() {
+        if state[i] == 0 {
+            let path: Vec<str> = []
+            tpl_visit(t, i, mut state, mut path)?
+        }
+    }
+}
+
+priv fn tpl_parse_index(seg: str) -> Option<u64> {
+    let b: [u8] = seg
+    if b.len() == 0 || b.len() > 15 { return .None }
+    let n: u64 = 0
+    for i in 0..b.len() {
+        if b[i] < 48 || b[i] > 57 { return .None }
+        n = n * 10 + (b[i] - 48).to_u64()
+    }
+    .Some(n)
+}
+
+priv fn tpl_step(cur: std.json.Value, seg: str) -> Option<std.json.Value> {
+    if cur.is_object() {
+        return try { .Some(cur.get(seg)?) } catch { std.NotFound { .. } => .None }
+    }
+    if cur.is_array() {
+        let .Some(n) = tpl_parse_index(seg) else { return .None }
+        return try { .Some(cur.at(n)?) } catch { std.NotFound { .. } => .None }
+    }
+    .None
+}
+
+priv fn tpl_lookup(root: std.json.Value, scope: Vec<TplVar>, path: str) -> Option<std.json.Value> {
+    let segs = std.text.split(path, ".")
+    let cur = root.clone()
+    let start: u64 = 0
+    let i = scope.len()
+    while i > 0 {
+        i = i - 1
+        if scope[i].name == segs[0] {
+            cur = scope[i].value.clone()
+            start = 1
+            i = 0
+        }
+    }
+    for k in start..segs.len() {
+        match tpl_step(cur, segs[k]) {
+            .Some(next) => { cur = next },
+            .None => return .None,
+        }
+    }
+    .Some(cur)
+}
+
+priv fn tpl_truthy(v: std.json.Value) -> bool {
+    match v.kind() {
+        .Null => false,
+        .Bool => v.as_bool() ?? false,
+        .Number => (v.as_f64() ?? 0.0f64) != 0.0f64,
+        .Str => (v.as_str() ?? "").len() > 0,
+        .Array | .Object => v.len() > 0,
+    }
+}
+
+priv fn tpl_show(v: std.json.Value) -> str {
+    match v.kind() {
+        .Null => "",
+        .Str => v.as_str() ?? "",
+        _ => v.encode(),
+    }
+}
+
+priv fn tpl_render_named(t: Templates, name: str, root: std.json.Value, mut scope: Vec<TplVar>, mut out: str, depth: u64, mut budget: u64) fails { TemplateError } {
+    if depth > TPL_MAX_DEPTH { fail tpl_err(name, 0, "includes nested too deeply (cycle?)") }
+    let .Some(i) = tpl_index_of(t, name) else { fail tpl_err(name, 0, "template not found") }
+    tpl_render(t, name, t.bodies[i], root, mut scope, mut out, depth, mut budget)?
+}
+
+priv fn tpl_render(t: Templates, file: str, nodes: Vec<TplNode>, root: std.json.Value, mut scope: Vec<TplVar>, mut out: str, depth: u64, mut budget: u64) fails { TemplateError } {
+    for n in nodes {
+        budget = budget + 1
+        if budget > TPL_MAX_NODES || out.len() > TPL_MAX_OUTPUT { fail tpl_err(file, 0, "render limit exceeded") }
+        match n {
+            .Text(s) => out.push(s),
+            .Var { path, raw } => {
+                let shown = match tpl_lookup(root, scope, path) { .Some(v) => tpl_show(v), .None => "" }
+                if raw { out.push(shown) } else { out.push(html.escape_text(shown)) }
+            },
+            .If { path, negate, yes, no } => {
+                let truthy = match tpl_lookup(root, scope, path) { .Some(v) => tpl_truthy(v), .None => false }
+                if truthy != negate {
+                    tpl_render(t, file, yes, root, mut scope, mut out, depth, mut budget)?
+                } else {
+                    tpl_render(t, file, no, root, mut scope, mut out, depth, mut budget)?
+                }
+            },
+            .For { var, path, body } => {
+                let items = tpl_lookup(root, scope, path)
+                if items is .Some(list) {
+                    let count = if list.is_array() { list.len() } else { 0 }
+                    for k in 0..count {
+                        let item = try { list.at(k)? } catch { std.NotFound { .. } => std.json.Value.parse("null") ?? list }
+                        let meta = tpl_loop_value(k, count)
+                        scope.push(TplVar { name: var.clone(), value: item })
+                        scope.push(TplVar { name: "loop", value: meta })
+                        tpl_render(t, file, body, root, mut scope, mut out, depth, mut budget)?
+                        scope.truncate(scope.len() - 2)
+                    }
+                }
+            },
+            .Include { name, line } => {
+                if tpl_index_of(t, name) is .None { fail tpl_err(file, line, "include of unknown template `${name}`") }
+                tpl_render_named(t, name, root, mut scope, mut out, depth + 1, mut budget)?
+            },
+        }
+    }
+}
+
+priv fn tpl_loop_value(k: u64, count: u64) -> std.json.Value {
+    let text = "{\"index\":${k + 1},\"index0\":${k},\"first\":${k == 0},\"last\":${k + 1 == count}}"
+    std.json.Value.parse(text) ?? std.json.Value.from_u64(k)
+}

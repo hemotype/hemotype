@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 400" width="760" height="400" role="img" aria-label="Requests per second, new-connection connections">
+<title>Requests per second, new-connection connections</title>
+<style>text{font-family:Helvetica,Arial,sans-serif;fill:#1d2733}.t{font-size:18px;font-weight:bold}.s{font-size:12px}.v{font-size:12px;text-anchor:middle}.l{font-size:12px;text-anchor:middle}.axis{stroke:#8795a6;stroke-width:1}</style>
+<rect class="bg" x="0" y="0" width="760" height="400" fill="#ffffff"/>
+<text class="t" x="70" y="32">Requests per second, new-connection connections</text>
+<text class="s" x="70" y="72">req/s, higher is better</text>
+<rect class="key" x="70" y="42" width="12" height="12" fill="#1f5fbf"/>
+<text class="s" x="88" y="53">GET /health</text>
+<rect class="key" x="187" y="42" width="12" height="12" fill="#d9822b"/>
+<text class="s" x="205" y="53">POST /hello</text>
+<line class="axis" x1="70" y1="340" x2="740" y2="340"/>
+<rect class="bar" x="76" y="80" width="49" height="260" fill="#1f5fbf"><title>Hemotype --workers 1 (1 reactor), GET /health: 16,985</title></rect>
+<text class="v" x="100" y="74">16,985</text>
+<rect class="bar" x="137" y="83" width="49" height="257" fill="#d9822b"><title>Hemotype --workers 1 (1 reactor), POST /hello: 16,808</title></rect>
+<text class="v" x="161" y="77">16,808</text>
+<text class="l" x="131" y="362">Hemotype --workers 1 (1 reactor)</text>
+<rect class="bar" x="259" y="149" width="49" height="191" fill="#1f5fbf"><title>Hemotype --workers auto, GET /health: 12,507</title></rect>
+<text class="v" x="283" y="143">12,507</text>
+<rect class="bar" x="320" y="150" width="49" height="190" fill="#d9822b"><title>Hemotype --workers auto, POST /hello: 12,437</title></rect>
+<text class="v" x="344" y="144">12,437</text>
+<text class="l" x="314" y="362">Hemotype --workers auto</text>
+<rect class="bar" x="442" y="154" width="49" height="186" fill="#1f5fbf"><title>FastAPI uvicorn --workers 1, GET /health: 12,131</title></rect>
+<text class="v" x="466" y="148">12,131</text>
+<rect class="bar" x="502" y="183" width="49" height="157" fill="#d9822b"><title>FastAPI uvicorn --workers 1, POST /hello: 10,243</title></rect>
+<text class="v" x="526" y="177">10,243</text>
+<text class="l" x="496" y="362">FastAPI uvicorn --workers 1</text>
+<rect class="bar" x="624" y="173" width="49" height="167" fill="#1f5fbf"><title>FastAPI uvicorn --workers 14, GET /health: 10,920</title></rect>
+<text class="v" x="648" y="167">10,920</text>
+<rect class="bar" x="685" y="170" width="49" height="170" fill="#d9822b"><title>FastAPI uvicorn --workers 14, POST /hello: 11,089</title></rect>
+<text class="v" x="709" y="164">11,089</text>
+<text class="l" x="679" y="362">FastAPI uvicorn --workers 14</text>
+</svg>

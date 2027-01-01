@@ -1,0 +1,338 @@
+namespace hemotype.mcp
+
+/// One MCP tool: an operation of the API, or the built-in `search` tool.
+@derive(Eq, Show)
+pub struct Tool {
+    pub name: str,
+    pub title: str,
+    pub description: str,
+    pub input_schema_json: str,
+    pub output_schema_json: str,
+    pub read_only: bool,
+    pub destructive: bool,
+    pub idempotent: bool,
+    pub open_world: bool,
+}
+
+/// A tool together with the operation it runs (`search` has no operation).
+priv struct Entry {
+    tool: Tool,
+    op: hemotype.schema.Operation,
+}
+
+priv fn is_name_byte(b: u8) -> bool {
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 || b == 45
+}
+
+priv fn sanitize_name(raw: str) -> str {
+    let out = ""
+    for i in 0..raw.len() {
+        let b = raw.byte(i)
+        if is_name_byte(b) { out.push(raw[i..i + 1]) } else { out.push("_") }
+    }
+    if out.len() == 0 { out = "operation" }
+    if out.len() > 64 { out = out[0..64].clone() }
+    out
+}
+
+priv fn unique_name(base: str, used: Vec<str>) -> str {
+    if !used.contains(base.clone()) { return base.clone() }
+    let n: u64 = 2
+    while true {
+        let suffix = "_$n"
+        let keep = if base.len() + suffix.len() > 64 { 64 - suffix.len() } else { base.len() }
+        let cand = "${base[0..keep]}$suffix"
+        if !used.contains(cand.clone()) { return cand }
+        n = n + 1
+    }
+    base.clone()
+}
+
+priv fn is_hidden(op: hemotype.schema.Operation) -> bool {
+    for e in op.extensions {
+        if (e.0 == "x-mcp-hidden" || e.0 == "x-hidden") && e.1 == "true" { return true }
+    }
+    false
+}
+
+priv fn exposed(op: hemotype.schema.Operation, cfg: McpConfig) -> bool {
+    if is_hidden(op) { return false }
+    if cfg.include.len() > 0 && !cfg.include.contains(op.operation_id.clone()) { return false }
+    if cfg.exclude.contains(op.operation_id.clone()) { return false }
+    true
+}
+
+priv fn reason(status: str, fallback: str) -> str {
+    match status {
+        "400" => "Bad Request",
+        "401" => "Unauthorized",
+        "402" => "Payment Required",
+        "403" => "Forbidden",
+        "404" => "Not Found",
+        "405" => "Method Not Allowed",
+        "406" => "Not Acceptable",
+        "408" => "Request Timeout",
+        "409" => "Conflict",
+        "410" => "Gone",
+        "412" => "Precondition Failed",
+        "413" => "Payload Too Large",
+        "415" => "Unsupported hemotype.schema.Media Type",
+        "422" => "Unprocessable Entity",
+        "423" => "Locked",
+        "428" => "Precondition Required",
+        "429" => "Too Many Requests",
+        "500" => "Internal Server Error",
+        "501" => "Not Implemented",
+        "502" => "Bad Gateway",
+        "503" => "Service Unavailable",
+        "504" => "Gateway Timeout",
+        _ => fallback.clone(),
+    }
+}
+
+priv fn describe(op: hemotype.schema.Operation) -> str {
+    let out = ""
+    if op.summary != "" { out.push(op.summary) }
+    if op.description != "" && op.description != op.summary {
+        if out.len() > 0 { out.push("\n\n") }
+        out.push(op.description)
+    }
+    if out.len() == 0 { out = "${op.method} ${op.path}" }
+    let errs: Vec<str> = []
+    for r in op.responses {
+        if r.status.starts_with("4") || r.status.starts_with("5") {
+            let why = reason(r.status, r.description)
+            if why == "" { errs.push(r.status.clone()) } else { errs.push("${r.status} $why") }
+        }
+    }
+    if errs.len() > 0 { out.push("\n\nErrors: ${std.text.join(errs, ", ")}") }
+    out
+}
+
+priv fn collect_refs(s: hemotype.schema.Schema, mut out: Vec<str>) {
+    if s.ref_name != "" && !out.contains(s.ref_name.clone()) { out.push(s.ref_name.clone()) }
+    for p in s.properties { collect_refs(p.schema, mut out) }
+    for a in s.additional { collect_refs(a, mut out) }
+    for a in s.items { collect_refs(a, mut out) }
+    for a in s.any_of { collect_refs(a, mut out) }
+    for a in s.one_of { collect_refs(a, mut out) }
+}
+
+/// Adds to `names` every component reachable from the ones already listed.
+priv fn close_refs(doc: hemotype.schema.OpenApi, mut names: Vec<str>) {
+    let i: u64 = 0
+    while i < names.len() {
+        let n = names[i].clone()
+        if doc.schema(n) is .Some(s) { collect_refs(s, mut names) }
+        i = i + 1
+    }
+}
+
+priv fn schema_json(s: hemotype.schema.Schema) -> str {
+    std.text.replace(s.to_json(), "\"$$ref\":\"#/components/schemas/", "\"$$ref\":\"#/$$defs/")
+}
+
+priv fn defs_json(doc: hemotype.schema.OpenApi, names: Vec<str>) -> str {
+    let o = hemotype.schema.JsonObject.new()
+    for n in names {
+        if doc.schema(n) is .Some(s) { o.put_raw(n, schema_json(s)) }
+    }
+    o.finish()
+}
+
+priv fn json_media(content: Vec<hemotype.schema.Media>) -> Vec<hemotype.schema.Media> {
+    let out: Vec<hemotype.schema.Media> = []
+    for m in content {
+        if m.media_type == "application/json" || m.media_type.ends_with("+json") {
+            out.push(m.clone())
+            return out
+        }
+    }
+    if content.len() > 0 { out.push(content[0].clone()) }
+    out
+}
+
+priv fn body_of(op: hemotype.schema.Operation) -> Vec<(hemotype.schema.Media, bool, str)> {
+    let out: Vec<(hemotype.schema.Media, bool, str)> = []
+    if op.request_body.len() > 0 {
+        let rb = op.request_body[0].clone()
+        let m = json_media(rb.content)
+        if m.len() > 0 { out.push((m[0].clone(), rb.required, rb.description.clone())) }
+    }
+    out
+}
+
+/// Property name of each parameter (aligned with `op.parameters`; `""` for cookies). A name already
+/// taken (by the request body, or by an earlier parameter in another location) gets a location suffix.
+priv fn input_names(op: hemotype.schema.Operation) -> Vec<str> {
+    let used: Vec<str> = []
+    if body_of(op).len() > 0 { used.push("body") }
+    let out: Vec<str> = []
+    for p in op.parameters {
+        if p.location == .Cookie {
+            out.push("")
+        } else {
+            let name = p.name.clone()
+            if used.contains(name.clone()) {
+                name = "${p.name}_${param_in_label(p.location)}"
+                let n: u64 = 2
+                while used.contains(name.clone()) {
+                    name = "${p.name}_${param_in_label(p.location)}_$n"
+                    n = n + 1
+                }
+            }
+            used.push(name.clone())
+            out.push(name)
+        }
+    }
+    out
+}
+
+priv fn param_in_label(l: hemotype.schema.ParamIn) -> str {
+    match l {
+        .Path => "path",
+        .Query => "query",
+        .Header => "header",
+        .Cookie => "cookie",
+    }
+}
+
+priv fn input_schema(doc: hemotype.schema.OpenApi, op: hemotype.schema.Operation) -> str {
+    let props = hemotype.schema.JsonObject.new()
+    let required: Vec<str> = []
+    let seen: Vec<str> = []
+    let refs: Vec<str> = []
+    let names = input_names(op)
+    for i in 0..op.parameters.len() {
+        let p = op.parameters[i].clone()
+        if p.location != .Cookie {
+            seen.push(names[i].clone())
+            let sc = p.schema.clone()
+            if sc.description == "" && sc.ref_name == "" { sc.description = p.description.clone() }
+            collect_refs(sc, mut refs)
+            props.put_raw(names[i], schema_json(sc))
+            if p.required || p.location == .Path { required.push(hemotype.schema.quote(names[i])) }
+        }
+    }
+    let body = body_of(op)
+    if body.len() > 0 {
+        seen.push("body")
+        let sc = body[0].0.schema.clone()
+        if sc.description == "" && sc.ref_name == "" { sc.description = body[0].2.clone() }
+        collect_refs(sc, mut refs)
+        props.put_raw("body", schema_json(sc))
+        if body[0].1 { required.push("\"body\"") }
+    }
+    let o = hemotype.schema.JsonObject.new()
+    o.put_str("type", "object")
+    if seen.len() > 0 {
+        o.put_raw("properties", props.finish())
+        if required.len() > 0 { o.put_raw("required", hemotype.schema.json_array(required)) }
+    } else {
+        o.put_bool("additionalProperties", false)
+    }
+    close_refs(doc, mut refs)
+    if refs.len() > 0 { o.put_raw("$$defs", defs_json(doc, refs)) }
+    o.finish()
+}
+
+priv fn is_object_schema(doc: hemotype.schema.OpenApi, s: hemotype.schema.Schema) -> bool {
+    if s.ref_name != "" {
+        if doc.schema(s.ref_name) is .Some(t) { return t.kind == .Object && !t.nullable }
+        return false
+    }
+    s.kind == .Object && !s.nullable
+}
+
+priv fn output_schema(doc: hemotype.schema.OpenApi, op: hemotype.schema.Operation) -> str {
+    for r in op.responses {
+        if r.status.starts_with("2") {
+            let m = json_media(r.content)
+            if m.len() > 0 {
+                if !is_object_schema(doc, m[0].schema) { return "" }
+                let refs: Vec<str> = []
+                let s = m[0].schema.clone()
+                collect_refs(s, mut refs)
+                close_refs(doc, mut refs)
+                let body = schema_json(s)
+                if s.ref_name != "" { body = "{\"type\":\"object\",${body[1..body.len()]}" }
+                if refs.len() == 0 { return body }
+                return "${body[0..body.len() - 1]},\"$$defs\":${defs_json(doc, refs)}}"
+            }
+        }
+    }
+    ""
+}
+
+priv fn make_tool(doc: hemotype.schema.OpenApi, op: hemotype.schema.Operation, name: str) -> Tool {
+    let m = op.method
+    let read_only = m == "get" || m == "head" || m == "options"
+    let destructive = m == "delete" || m == "put"
+    let idempotent = read_only || m == "delete" || m == "put"
+    Tool {
+        name: name.clone(),
+        title: op.summary.clone(),
+        description: describe(op),
+        input_schema_json: input_schema(doc, op),
+        output_schema_json: output_schema(doc, op),
+        read_only: read_only,
+        destructive: destructive,
+        idempotent: idempotent,
+        open_world: false,
+    }
+}
+
+priv fn entries(doc: hemotype.schema.OpenApi, cfg: McpConfig) -> Vec<Entry> {
+    let used: Vec<str> = []
+    if cfg.search_tool { used.push("search") }
+    let out: Vec<Entry> = []
+    for op in doc.operations {
+        if exposed(op, cfg) {
+            let raw = if op.operation_id != "" { op.operation_id.clone() } else { "${op.method}_${op.path}" }
+            let name = unique_name(sanitize_name(raw), used)
+            used.push(name.clone())
+            out.push(Entry { tool: make_tool(doc, op, name), op: op.clone() })
+        }
+    }
+    out
+}
+
+priv fn search_tool() -> Tool {
+    Tool {
+        name: "search",
+        title: "Search the API",
+        description: "Find operations of this API by keywords. Returns the matching tools with their TypeScript signatures and the types they use. Call the tool by the name shown.",
+        input_schema_json: r#"{"type":"object","properties":{"query":{"type":"string","description":"Keywords matched against operation ids, summaries, descriptions, tags and paths"},"limit":{"type":"integer","description":"Maximum number of operations to return (default 5, at most 20)"}},"required":["query"]}"#,
+        output_schema_json: "",
+        read_only: true,
+        destructive: false,
+        idempotent: true,
+        open_world: false,
+    }
+}
+
+/// The tools exposed for `doc`: `search` first (when enabled), then one tool per exposed operation.
+pub fn tools(doc: hemotype.schema.OpenApi, cfg: McpConfig) -> Vec<Tool> {
+    let out: Vec<Tool> = []
+    if cfg.search_tool { out.push(search_tool()) }
+    for e in entries(doc, cfg) { out.push(e.tool.clone()) }
+    out
+}
+
+/// The `tools/list` JSON object of a tool (`name`, `title`, `description`, schemas, `annotations`).
+pub fn Tool.to_json(t: Tool) -> str {
+    let o = hemotype.schema.JsonObject.new()
+    o.put_str("name", t.name)
+    if t.title != "" { o.put_str("title", t.title) }
+    o.put_str("description", t.description)
+    o.put_raw("inputSchema", t.input_schema_json)
+    if t.output_schema_json != "" { o.put_raw("outputSchema", t.output_schema_json) }
+    let a = hemotype.schema.JsonObject.new()
+    if t.title != "" { a.put_str("title", t.title) }
+    a.put_bool("readOnlyHint", t.read_only)
+    a.put_bool("destructiveHint", t.destructive)
+    a.put_bool("idempotentHint", t.idempotent)
+    a.put_bool("openWorldHint", t.open_world)
+    o.put_raw("annotations", a.finish())
+    o.finish()
+}

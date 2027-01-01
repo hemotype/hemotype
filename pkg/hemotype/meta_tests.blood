@@ -1,0 +1,29 @@
+namespace hemotype
+
+test "merge dedupes models and errors by name and concatenates ops" {
+    let a = ServiceMeta {
+        name: "A",
+        tags: ["x"],
+        models: [ModelEntry { name: "Note", schema_json: "{}" }],
+        errors: [ErrorEntry { name: "Conflict", status: 409, title: "Conflict" }],
+        ops: [OpMeta { op: "one" }],
+    }
+    let b = ServiceMeta {
+        name: "B",
+        tags: ["x", "y"],
+        description: "second",
+        models: [ModelEntry { name: "Note", schema_json: "{\"other\":1}" }, ModelEntry { name: "Person", schema_json: "{}" }],
+        errors: [ErrorEntry { name: "Conflict", status: 409, title: "Conflict" }, ErrorEntry { name: "NotFound", status: 404, title: "Not Found" }],
+        ops: [OpMeta { op: "two" }],
+    }
+    let m = ServiceMeta.merge(move a, move b)
+    assert m.name == "A"
+    assert m.description == "second"
+    assert m.tags == ["x", "y"]
+    assert m.models.len() == 2
+    assert m.models[0].schema_json == "{}"
+    assert m.models[1].name == "Person"
+    assert m.errors.len() == 2
+    assert m.ops.len() == 2
+    assert m.ops[1].op == "two"
+}

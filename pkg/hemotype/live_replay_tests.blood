@@ -1,0 +1,138 @@
+namespace hemotype
+
+test "sse: sse_event renders fields and sse_last_event_id reads the header case-insensitively" {
+    assert sse_event("7", "tick", "a\nb", .Some(3000)) == "event: tick\nid: 7\nretry: 3000\ndata: a\ndata: b\n\n"
+    assert sse_last_event_id("Host: x\r\nlast-event-id:  42 \r\nAccept: */*\r\n") == .Some("42")
+    assert sse_last_event_id("Host: x\r\n") == .None
+}
+
+/// App-driven resume: a pull stream that starts after the `Last-Event-ID` of the request (ids 1..=5).
+priv layer SrStreamer: Streamer {
+    let pos: std.sync.Mutex<u64> = std.sync.Mutex.new(0u64)
+
+    fn open(route: str, _query: str, headers: str) -> Option<u64> {
+        if route != "events" { return Option.None }
+        let from: u64 = std.text.parse_u64(sse_last_event_id(headers) ?? "0") catch { std.Malformed { .. } | std.Overflow { .. } => 0u64 }
+        std.sync.Mutex.with(pos) { mut p => p = from }
+        Option.Some(1u64)
+    }
+
+    fn next(_id: u64, mut out: std.bytes.Bytes) -> http.PullStep {
+        std.sync.Mutex.with(pos) { mut p =>
+            if p >= 5 { return http.PullStep.Done }
+            p += 1
+            out.push_str(sse_event("$p", "n", "value $p", .None))
+            http.PullStep.More
+        }
+    }
+
+    fn close(_id: u64) {}
+}
+
+priv fn sr_client(port: u16, header: str, finish: str) -> str needs { std.sys.Net } {
+    try {
+        let fd = lv_connect(port)?
+        defer std.sys.Net.close_quiet(move fd)
+        if !lv_send(fd, "GET /resume HTTP/1.1\r\nHost: x\r\n${header}\r\n") { return "send" }
+        let buf = std.bytes.Bytes.new()
+        if !lv_read_until(fd, mut buf, finish) { return "missing $finish: ${lv_text(buf)}" }
+        let t = lv_text(buf)
+        if !t.contains("text/event-stream") { return "media type: $t" }
+        if header.contains("Last-Event-ID: 3") {
+            if t.contains("id: 3\n") || t.contains("id: 2\n") { return "replayed old events: $t" }
+            if !t.contains("id: 4\n") { return "no id 4: $t" }
+        } else if !t.contains("id: 1\n") { return "no id 1: $t" }
+        "ok"
+    } catch {
+        std.sys.IoError { .. } => "io error",
+    }
+}
+
+priv fn sr_run(header: str, finish: str) -> (bool, str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.tasks.Tasks } fails { std.sys.IoError } {
+    provide {
+        http.SseHub.Memory(http.SseHubConfig {}), SrStreamer, LvWs, LivePool(1),
+        LvNotes.Mem, LvNotes.Http.App, App(move lv_spec()), http.Exchange.FromApp,
+        crypto.Unaudited, Live(move LiveConfig.new().pull("/resume", "events", "text/event-stream")),
+    } {
+        let listener = lv_listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        scope {
+            let tok = std.tasks.scope_token()
+            let cli = fork {
+                let r = sr_client(port, header, finish)
+                std.tasks.CancelToken.cancel(tok)
+                r
+            }
+            let once: Option<()> = try serve_live_on(listener, http.ServeOptions { drain_ms: 100 })
+            let r = std.tasks.Task.join<str, std.tasks.NoError>(move cli).ok() ?? "task-err"
+            (once is .Some, r)
+        }
+    }
+}
+
+@timeout(ms: 20000)
+test "sse resume (app-driven): a pull stream continues after Last-Event-ID" {
+    provide { std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Signals.Test, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let (served, res) = sr_run("Last-Event-ID: 3\r\n", "data: value 5\n\n")?
+        assert served
+        assert res == "ok"
+        let (served2, res2) = sr_run("", "data: value 5\n\n")?
+        assert served2
+        assert res2 == "ok"
+    }
+}
+
+priv fn sh_client(port: u16) -> str needs { std.sys.Net, http.SseHub } {
+    try {
+        let fd = lv_connect(port)?
+        defer std.sys.Net.close_quiet(move fd)
+        if !lv_send(fd, "GET /events HTTP/1.1\r\nHost: x\r\nLast-Event-ID: 1\r\n\r\n") { return "send" }
+        let buf = std.bytes.Bytes.new()
+        if !lv_read_until(fd, mut buf, "data: two\n\n") { return "no replay of 2: ${lv_text(buf)}" }
+        if !lv_read_until(fd, mut buf, "data: three\n\n") { return "no replay of 3: ${lv_text(buf)}" }
+        if http.SseHub.subscriber_count("news") != 1 { return "not subscribed to the plain topic" }
+        let n = http.SseHub.publish("news", http.SseFrame { event: "", id: "4", data: "four" })
+        if n != 1 { return "publish count $n" }
+        if !lv_read_until(fd, mut buf, "data: four\n\n") { return "no live event: ${lv_text(buf)}" }
+        let t = lv_text(buf)
+        if t.contains("data: one\n") { return "replayed an event the client already had: $t" }
+        let at3 = std.text.find(t, "data: three") ?? 0
+        let at4 = std.text.find(t, "data: four") ?? 0
+        if at3 == 0 || at4 < at3 { return "order: $t" }
+        "ok"
+    } catch {
+        std.sys.IoError { .. } => "io error",
+    }
+}
+
+@timeout(ms: 20000)
+test "sse resume (hub replay): a reconnecting client gets the missed events before live ones" {
+    provide {
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Signals.Test,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        http.SseHub.Memory(http.SseHubConfig {}), SseReplay(10),
+        LvNotes.Mem, LvNotes.Http.App, App(move lv_spec()),
+        NoStreams, LvWs, LivePool(1), http.Exchange.FromApp, crypto.Unaudited, Live(move LiveConfig.new().sse_replay("/events", "news")),
+    } {
+        let _ = http.SseHub.publish("news", http.SseFrame { event: "", id: "1", data: "one" })
+        let _ = http.SseHub.publish("news", http.SseFrame { event: "", id: "2", data: "two" })
+        let _ = http.SseHub.publish("news", http.SseFrame { event: "", id: "3", data: "three" })
+        let listener = lv_listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let (served, res): (bool, str) = scope {
+            let tok = std.tasks.scope_token()
+            let cli = fork {
+                let r = sh_client(port)
+                std.tasks.CancelToken.cancel(tok)
+                r
+            }
+            let once: Option<()> = try serve_live_on(listener, http.ServeOptions { drain_ms: 100 })
+            let r = std.tasks.Task.join<str, std.tasks.NoError>(move cli).ok() ?? "task-err"
+            (once is .Some, r)
+        }
+        assert served
+        assert res == "ok"
+    }
+}

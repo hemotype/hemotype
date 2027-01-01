@@ -1,0 +1,84 @@
+namespace hemotype
+
+test "flags: not ready, ready after started, not ready after stopping" {
+    provide { Lifecycle.Flags } {
+        assert !Lifecycle.is_ready()
+        assert !Lifecycle.is_stopping()
+        Lifecycle.started()
+        assert Lifecycle.is_ready()
+        Lifecycle.stopping()
+        assert !Lifecycle.is_ready()
+        assert Lifecycle.is_stopping()
+    }
+}
+
+/// Tiny service for the serving tests.
+@derive(http.Api)
+priv service Ping {
+    /// Answers pong.
+    @http.get(path: "/ping")
+    fn ping() -> str
+}
+
+priv layer Ping.Impl: Ping {
+    fn ping() -> str { "pong" }
+}
+
+priv fn wait_ready() needs { Lifecycle, std.tasks.Tasks } {
+    for _i in 0..500 {
+        if Lifecycle.is_ready() { return }
+        let _ = try std.tasks.sleep(std.time.Duration { ns: 10_000_000 })
+    }
+}
+
+priv fn serve_one() needs { http.App, Lifecycle, std.sys.Net, std.sys.Poll, std.sys.Clock }
+    fails { std.sys.IoError, http.RouteConflict } {
+    let l = http.listen(0)?
+    defer std.sys.Net.close_quiet(move l)
+    hemotype.serve_on_until_stopped(l, http.ServeOptions {})?
+}
+
+test "serve_on_until_stopped turns ready, then returns after stopping()" {
+    provide {
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.tasks.Tasks = std.tasks.PoolTasks,
+        Lifecycle.Flags, Ping.Impl, Ping.Http.App,
+    } {
+        assert !Lifecycle.is_ready()
+        let (was_ready, after) = scope {
+            let srv = fork { let r: Option<()> = try serve_one(); r.is_some() }
+            wait_ready()
+            let r = Lifecycle.is_ready()
+            Lifecycle.stopping()
+            let served = srv.join_ok()
+            assert served
+            (r, Lifecycle.is_ready())
+        }
+        assert was_ready
+        assert !after
+    }
+}
+
+priv fn serve_signalled()
+    needs { http.App, Lifecycle, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals }
+    fails { std.sys.IoError, http.RouteConflict } {
+    hemotype.serve_until_signalled(0, http.ServeOptions {})?
+}
+
+test "serve_until_signalled drains on SIGTERM and drops readiness" {
+    provide {
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Signals.Test,
+        std.tasks.Tasks = std.tasks.PoolTasks, Lifecycle.Flags, Ping.Impl, Ping.Http.App,
+    } {
+        let (was_ready, after) = scope {
+            let srv = fork { let r: Option<()> = try serve_signalled(); r.is_some() }
+            wait_ready()
+            let r = Lifecycle.is_ready()
+            std.sys.Signals.Test.inject(std.sys.Signal.Term)
+            let served = srv.join_ok()
+            assert served
+            (r, Lifecycle.is_ready())
+        }
+        assert was_ready
+        assert !after
+    }
+}

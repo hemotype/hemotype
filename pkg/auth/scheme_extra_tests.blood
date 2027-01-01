@@ -1,0 +1,109 @@
+namespace hemotype.auth.tests
+
+priv const XS_SECRET: str = "0123456789abcdef0123456789abcdef"
+
+priv fn xs_req(method: str, path: str, headers: str) -> hemotype.auth.RequestView {
+    hemotype.auth.RequestView { method: method.clone(), path: path.clone(), headers: headers.clone(), query: "" }
+}
+
+priv fn xs_token(scope: str, exp: u64) -> str needs { crypto.Crypto } {
+    let c = hemotype.auth.Claims { sub: "ada", iss: "idp", exp, scope: scope.clone(), ..hemotype.auth.Claims.new() }
+    hemotype.auth.sign_hs256(c, XS_SECRET) ?? ""
+}
+
+priv fn xs_op(scopes: Vec<str>) -> hemotype.auth.OpAuth {
+    hemotype.auth.OpAuth { public: false, scopes: scopes.clone() }
+}
+
+priv fn xs_status(d: hemotype.auth.Decision) -> u16 {
+    match d {
+        .Allow(_) => 0,
+        .Deny(x) => x.status,
+    }
+}
+
+priv fn xs_challenge(d: hemotype.auth.Decision) -> str {
+    match d {
+        .Allow(_) => "allowed",
+        .Deny(x) => x.www_authenticate.clone(),
+    }
+}
+
+priv fn xs_subject(d: hemotype.auth.Decision) -> str {
+    match d {
+        .Allow(p) => p.subject.clone(),
+        .Deny(_) => "DENIED",
+    }
+}
+
+priv fn xs_flow_scopes() -> Vec<(str, str)> {
+    [("read", "Read")]
+}
+
+test "oauth2 authorization code: missing, invalid, scoped and forbidden tokens" {
+    provide { crypto.Unaudited } {
+        let cfg = hemotype.auth.AuthConfig.new().oauth2_code("oa", hemotype.auth.OAuthUrls { authorization: "https://idp/authorize", token: "https://idp/token", refresh: "https://idp/refresh" }, xs_flow_scopes(), hemotype.auth.JwtVerifier { secret: XS_SECRET, issuer: "idp" })
+        let none = hemotype.auth.decide(cfg, xs_op(["read"]), xs_req("GET", "/x", ""), 100)
+        assert xs_status(none) == 401
+        assert xs_challenge(none) == "Bearer realm=\"api\""
+        let bad = hemotype.auth.decide(cfg, xs_op(["read"]), xs_req("GET", "/x", "Authorization: Bearer nope\r\n"), 100)
+        assert xs_challenge(bad) == "Bearer error=\"invalid_token\""
+        let ok = hemotype.auth.decide(cfg, xs_op(["read"]), xs_req("GET", "/x", "Authorization: Bearer ${xs_token("read", 500)}\r\n"), 100)
+        assert xs_subject(ok) == "ada"
+        let low = hemotype.auth.decide(cfg, xs_op(["write"]), xs_req("GET", "/x", "Authorization: Bearer ${xs_token("read", 500)}\r\n"), 100)
+        assert xs_status(low) == 403
+        assert xs_challenge(low) == "Bearer error=\"insufficient_scope\", scope=\"write\""
+    }
+}
+
+test "oauth2 client credentials and openid connect verify bearer tokens" {
+    provide { crypto.Unaudited } {
+        let cc = hemotype.auth.AuthConfig.new().oauth2_client_credentials("cc", hemotype.auth.OAuthUrls { authorization: "", token: "https://idp/token", refresh: "" }, xs_flow_scopes(), hemotype.auth.JwtVerifier { secret: XS_SECRET, issuer: "idp" })
+        let oidc = hemotype.auth.AuthConfig.new().openid_connect("oidc", "https://idp/.well-known/openid-configuration", hemotype.auth.JwtVerifier { secret: XS_SECRET, issuer: "idp" })
+        let hdr = "Authorization: Bearer ${xs_token("read", 500)}\r\n"
+        assert xs_subject(hemotype.auth.decide(cc, xs_op(["read"]), xs_req("GET", "/x", hdr), 100)) == "ada"
+        assert xs_subject(hemotype.auth.decide(oidc, xs_op(["read"]), xs_req("GET", "/x", hdr), 100)) == "ada"
+        assert xs_status(hemotype.auth.decide(oidc, xs_op([]), xs_req("GET", "/x", ""), 100)) == 401
+        assert xs_status(hemotype.auth.decide(cc, xs_op(["read"]), xs_req("GET", "/x", "Authorization: Bearer ${xs_token("read", 50)}\r\n"), 100)) == 401
+    }
+}
+
+priv fn xs_hex(s: str) -> str {
+    let raw: [u8] = s
+    std.enc.hex_str(std.crypto.sha256(raw))
+}
+
+priv fn xs_digest_header(challenge: str, user: str, password: str, uri: str) -> str {
+    let start = std.text.find(challenge, "nonce=\"") ?? 0
+    let tail = challenge[start + 7..challenge.len()]
+    let nonce = tail[0..(std.text.find(tail, "\"") ?? 0)].clone()
+    let ha1 = hemotype.auth.digest_ha1(user, "api", password)
+    let ha2 = xs_hex("GET:${uri}")
+    let response = xs_hex("${ha1}:${nonce}:00000001:cn:auth:${ha2}")
+    "Authorization: Digest username=\"${user}\", realm=\"api\", nonce=\"${nonce}\", uri=\"${uri}\", qop=auth, nc=00000001, cnonce=\"cn\", response=\"${response}\", algorithm=SHA-256\r\n"
+}
+
+test "digest: challenge, correct response, wrong password, forged and stale nonce" {
+    provide { crypto.Unaudited } {
+        let users: Vec<hemotype.auth.DigestUser> = [hemotype.auth.DigestUser { user: "ada", ha1: hemotype.auth.digest_ha1("ada", "api", "pw"), scopes: ["read"] }]
+        let cfg = hemotype.auth.AuthConfig.new().digest("dg", "api", hemotype.auth.JwtVerifier { secret: XS_SECRET, issuer: "" }, users)
+        let none = hemotype.auth.decide(cfg, xs_op(["read"]), xs_req("GET", "/x", ""), 100)
+        assert xs_status(none) == 401
+        let ch = xs_challenge(none)
+        assert ch.starts_with("Digest realm=\"api\"")
+        assert ch.contains("algorithm=SHA-256")
+        assert ch.contains("qop=\"auth\"")
+        let good = xs_digest_header(ch, "ada", "pw", "/x")
+        let ok = hemotype.auth.decide(cfg, xs_op(["read"]), xs_req("GET", "/x", good), 120)
+        assert xs_subject(ok) == "ada"
+        let wrong = hemotype.auth.decide(cfg, xs_op(["read"]), xs_req("GET", "/x", xs_digest_header(ch, "ada", "bad", "/x")), 120)
+        assert xs_status(wrong) == 401
+        assert xs_challenge(wrong).starts_with("Digest realm")
+        assert xs_status(hemotype.auth.decide(cfg, xs_op(["read"]), xs_req("GET", "/other", good), 120)) == 401
+        assert xs_status(hemotype.auth.decide(cfg, xs_op(["read"]), xs_req("GET", "/x", good), 1000)) == 401
+        let forged = hemotype.auth.decide(cfg, xs_op(["read"]), xs_req("GET", "/x", "Authorization: Digest username=\"ada\", realm=\"api\", nonce=\"abc\", uri=\"/x\", qop=auth, nc=00000001, cnonce=\"cn\", response=\"00\"\r\n"), 120)
+        assert xs_status(forged) == 401
+        let scope = hemotype.auth.decide(cfg, xs_op(["write"]), xs_req("GET", "/x", good), 120)
+        assert xs_status(scope) == 403
+    }
+}

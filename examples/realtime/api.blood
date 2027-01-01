@@ -1,0 +1,31 @@
+namespace realtime
+
+/// Messages of the room.
+@derive(http.Api, hemotype.ApiMeta)
+@hemotype.Api(tags: "messages", description: "Post a message; every live client receives it.")
+pub service Messages {
+    /// Post a message. It is published to `/events` and shows up in `/feed.jsonl`.
+    @http.post(path: "/messages", status: 201)
+    @http.body(message)
+    fn post(message: NewMessage) -> Message
+
+    /// The newest messages, oldest first.
+    @http.get(path: "/messages")
+    @hemotype.param(limit, ge: 1, le: 100)
+    @http.query_params(limit)
+    fn list(limit: Option<u64>) -> Vec<Message>
+
+    /// The live demo page (HTML, not part of the JSON API).
+    @http.get(path: "/")
+    @hemotype.op(hidden: true)
+    fn page() -> http.Response
+}
+
+/// Posts through the board.
+pub layer Messages.Impl: Messages needs { Board } {
+    fn post(message: NewMessage) -> Message { Board.post(message.text) }
+
+    fn list(limit: Option<u64>) -> Vec<Message> { Board.recent(limit ?? 20) }
+
+    fn page() -> http.Response { hemotype.html(200, PAGE) }
+}

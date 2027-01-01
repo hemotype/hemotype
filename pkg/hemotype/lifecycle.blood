@@ -1,0 +1,66 @@
+namespace hemotype
+
+/// Process lifecycle flags: a probe (`/ready`) answers 503 until `started()` and again after `stopping()`.
+service Lifecycle {
+    /// Marks the application as ready to take traffic.
+    fn started()
+    /// Marks the application as shutting down (readiness drops, `is_stopping` turns true).
+    fn stopping()
+    /// True between `started()` and `stopping()`.
+    fn is_ready() -> bool
+    /// True once `stopping()` was called.
+    fn is_stopping() -> bool
+}
+
+/// Atomic flags, safe to read from every reactor thread.
+layer Lifecycle.Flags: Lifecycle {
+    let up: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    let down: std.sync.Atomic<bool> = std.sync.Atomic.new(false)
+    fn started() { up.store(true, std.sync.Ordering.Release) }
+    fn stopping() { down.store(true, std.sync.Ordering.Release) }
+    fn is_ready() -> bool {
+        up.load(std.sync.Ordering.Acquire) && !down.load(std.sync.Ordering.Acquire)
+    }
+    fn is_stopping() -> bool { down.load(std.sync.Ordering.Acquire) }
+}
+
+/// Default tick period (ms) of the serve helpers: how fast a stop request is noticed.
+pub const STOP_POLL_MS: u64 = 20
+
+priv fn stop_options(options: http.ServeOptions) -> http.ServeOptions {
+    http.ServeOptions { tick_ms: .Some(STOP_POLL_MS), ..options }
+}
+
+priv fn stop_tick() -> http.TickAction needs { Lifecycle } {
+    if !Lifecycle.is_ready() && !Lifecycle.is_stopping() { Lifecycle.started() }
+    if Lifecycle.is_stopping() { http.TickAction.Stop } else { http.TickAction.Continue }
+}
+
+/// Serves on an already bound listener until `Lifecycle.stopping()` is called (from a signal handler task,
+/// another request, a test). Calls `started()` on the first tick, then drains open connections
+/// (`options.drain_ms`) and returns. `stopping()` is also called on the way out, so readiness is 503 afterwards.
+/// A cancelled task scope ends the server too (without a drain). `options.tick_ms` is replaced by `STOP_POLL_MS`.
+pub fn serve_on_until_stopped(listener: std.os.Fd, options: http.ServeOptions)
+    needs { http.App, Lifecycle, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, http.RouteConflict } {
+    defer Lifecycle.stopping()
+    http.serve_on(listener, stop_options(options), |_ms: u64| -> http.TickAction { stop_tick() })?
+}
+
+/// Binds `port` and serves until `Lifecycle.stopping()` (see [[serve_on_until_stopped]]).
+pub fn serve_until_stopped(port: u16, options: http.ServeOptions)
+    needs { http.App, Lifecycle, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError, http.RouteConflict } {
+    defer Lifecycle.stopping()
+    http.serve_with(port, stop_options(options), |_ms: u64| -> http.TickAction { stop_tick() })?
+}
+
+/// Like [[serve_until_stopped]] and also drains and returns on SIGTERM or SIGINT (container stop, Ctrl-C).
+pub fn serve_until_signalled(port: u16, options: http.ServeOptions)
+    needs { http.App, Lifecycle, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals }
+    fails { std.sys.IoError, http.RouteConflict } {
+    defer Lifecycle.stopping()
+    let listener = http.listen(port)?
+    defer std.sys.Net.close_quiet(move listener)
+    let signals = std.sys.Signals.open([std.sys.Signal.Term, std.sys.Signal.Int])?
+    defer { std.sys.Signals.close(move signals) ?? () }
+    http.serve_on_signals(listener, signals, stop_options(options), |_ms: u64| -> http.TickAction { stop_tick() })?
+}

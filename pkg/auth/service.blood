@@ -1,0 +1,92 @@
+/// WARNING: Blood crypto is unaudited. Terminate TLS in nginx.
+///
+/// The "current user" dependency as an effect: handlers ask `needs { hemotype.auth.Auth }` and a
+/// layer decides how credentials are checked, so tests can swap in `Auth.Fixed`.
+namespace hemotype.auth
+
+/// No valid credentials were presented (HTTP 401).
+@derive(Eq, Show)
+pub struct Unauthorized {
+    pub detail: str
+}
+
+/// The caller is authenticated but lacks required scopes (HTTP 403).
+@derive(Eq, Show)
+pub struct Forbidden {
+    pub detail: str
+    /// The scopes that were required.
+    pub scopes: Vec<str>
+}
+
+impl http.Status for Unauthorized {
+    fn status(_e: Self) -> u16 { 401 }
+}
+
+impl http.Status for Forbidden {
+    fn status(_e: Self) -> u16 { 403 }
+}
+
+/// Resolves the caller from the value of the `Authorization` header (`""` when absent).
+pub service Auth {
+    /// The authenticated caller; fails `Unauthorized` when the credentials are missing or invalid.
+    fn user(authorization: str) -> Principal fails { Unauthorized }
+
+    /// Like `user`, and also fails `Forbidden` unless the caller holds every scope in `scopes`.
+    fn require(authorization: str, scopes: Vec<str>) -> Principal fails { Unauthorized, Forbidden }
+}
+
+priv fn now_seconds() -> u64 needs { std.sys.Clock } {
+    let ns = std.sys.Clock.wall().ns
+    if ns < 0 { return 0 }
+    ns.to_u64() / 1000000000
+}
+
+priv fn header_safe(s: str) -> bool {
+    !std.text.contains(s, "\r") && !std.text.contains(s, "\n")
+}
+
+priv fn user_with(cfg: AuthConfig, authorization: str, now: u64) -> Principal
+    needs { crypto.Crypto } fails { Unauthorized } {
+    if authorization.trim() == "" || !header_safe(authorization) {
+        fail Unauthorized { detail: "authentication required" }
+    }
+    let view = RequestView { method: "", path: "", headers: "Authorization: ${authorization}\r\n", query: "" }
+    match authenticate(cfg, view, now) {
+        .Valid(p) => p,
+        .Invalid { .. } => fail Unauthorized { detail: "invalid credentials" },
+        .NoCredentials => fail Unauthorized { detail: "authentication required" },
+    }
+}
+
+priv fn check_scopes(p: Principal, scopes: Vec<str>) -> Principal fails { Forbidden } {
+    let missing = missing_scopes(p.scopes, scopes)
+    if missing.len() > 0 {
+        fail Forbidden { detail: "missing required scope: ${join_scopes(missing)}", scopes: scopes.clone() }
+    }
+    p.clone()
+}
+
+/// Verifies bearer JWTs, Basic credentials and API keys sent in `Authorization` using `cfg`.
+/// Query-string and cookie schemes need the whole request: use `decide` for those.
+/// The current time comes from `std.sys.Clock.wall()` (Unix seconds).
+layer Auth.Of(move cfg: AuthConfig): Auth needs { crypto.Crypto, std.sys.Clock } {
+    fn user(authorization: str) -> Principal fails { Unauthorized } {
+        user_with(cfg, authorization, now_seconds())?
+    }
+
+    fn require(authorization: str, scopes: Vec<str>) -> Principal fails { Unauthorized, Forbidden } {
+        let p = user_with(cfg, authorization, now_seconds())?
+        check_scopes(p, scopes)?
+    }
+}
+
+/// Always authenticates as `p` (for tests). `require` still enforces scopes against `p.scopes`.
+layer Auth.Fixed(move p: Principal): Auth {
+    fn user(_authorization: str) -> Principal fails { Unauthorized } {
+        p.clone()
+    }
+
+    fn require(_authorization: str, scopes: Vec<str>) -> Principal fails { Unauthorized, Forbidden } {
+        check_scopes(p, scopes)?
+    }
+}

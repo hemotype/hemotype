@@ -1,0 +1,463 @@
+namespace hemotype
+
+/// `@derive(hemotype.Model)`: JSON Schema text and model entries of a struct or enum, computed at
+/// expansion time. Emits `T.Model.name()`, `T.Model.schema()` and `T.Model.entries()`.
+///
+/// Every nested user type must derive `hemotype.Model` too (the generated `entries()` calls
+/// `X.Model.entries()`); a nested type without it is a compile error. The schema mirrors the
+/// `std.Json` wire format of the type; `@std.Json(..)` attributes (rename, flatten, omit_empty)
+/// are invisible to this deriver.
+@deriver(
+    derive_model,
+    attrs: Model.Attrs,
+    outputs: [
+        "default",
+        "struct {T}.Model",
+        "fn {T}.Model.name",
+        "fn {T}.Model.schema",
+        "fn {T}.Model.entries",
+    ],
+    uses: [
+        ModelEntry,
+        std.Vec,
+        hemotype.internal.model_parts,
+        hemotype.internal.model_part,
+        hemotype.internal.model_entries,
+    ],
+)
+pub trait Model {
+    /// The short type name (`Note.Draft` -> `Draft`).
+    fn name() -> str
+    /// JSON Schema (2020-12) of `Self` as compact text; nested models are `$ref`s.
+    fn schema() -> str
+    /// `Self` first, then every nested model type, deduplicated by name.
+    fn entries() -> Vec<ModelEntry>
+}
+
+/// Attribute keys of `@hemotype.Model(..)`. On a field: `description`, `title`, `min_len`, `max_len`,
+/// `pattern`, `format`, `ge`, `gt`, `le`, `lt`, `multiple_of`, `min_items`, `max_items`, `unique`,
+/// `example`, `default`, `deprecated`, `read_only`, `write_only`. On a struct or enum:
+/// `description`, `title`, `example`, and `forbid_extra` (structs only). `example` and `default`
+/// are raw JSON text. A key that is absent means "no rule".
+pub struct Model.Attrs {
+    pub description: str = "",
+    pub title: str = "",
+    pub min_len: i64 = 0,
+    pub max_len: i64 = 0,
+    pub pattern: str = "",
+    pub format: str = "",
+    pub ge: i64 = 0,
+    pub gt: i64 = 0,
+    pub le: i64 = 0,
+    pub lt: i64 = 0,
+    pub multiple_of: i64 = 0,
+    pub min_items: i64 = 0,
+    pub max_items: i64 = 0,
+    pub unique: bool = false,
+    pub example: str = "",
+    pub default: str = "",
+    pub deprecated: bool = false,
+    pub read_only: bool = false,
+    pub write_only: bool = false,
+    pub forbid_extra: bool = false,
+}
+
+pub fn hemotype.internal.model_parts() -> Vec<Vec<ModelEntry>> { Vec.new() }
+
+pub fn hemotype.internal.model_part<T: Model>(mut parts: Vec<Vec<ModelEntry>>) {
+    parts.push(Model.entries<T>())
+}
+
+pub fn hemotype.internal.model_entries(name: str, schema: str, parts: Vec<Vec<ModelEntry>>) -> Vec<ModelEntry> {
+    let out: Vec<ModelEntry> = [ModelEntry { name: name.clone(), schema_json: schema.clone() }]
+    for part in parts {
+        for e in part {
+            let seen: bool = for x in out { if x.name == e.name { break true } } else { false }
+            if !seen { out.push(e.clone()) }
+        }
+    }
+    out
+}
+
+/// One schema node under construction. `kind` is a JSON Schema type name, or `ref` (a reference
+/// to a named model), or `any` (no type keyword). Constraint fields hold JSON text, `""` = absent.
+priv struct MSch {
+    priv kind: str,
+    priv format: str = "",
+    priv encoding: str = "",
+    priv ref_name: str = "",
+    priv nullable: bool = false,
+    priv inner: Vec<MSch> = [],
+    priv title: str = "",
+    priv description: str = "",
+    priv min_len: str = "",
+    priv max_len: str = "",
+    priv pattern: str = "",
+    priv minimum: str = "",
+    priv excl_min: str = "",
+    priv maximum: str = "",
+    priv excl_max: str = "",
+    priv multiple_of: str = "",
+    priv min_items: str = "",
+    priv max_items: str = "",
+    priv unique: bool = false,
+    priv default: str = "",
+    priv example: str = "",
+    priv deprecated: bool = false,
+    priv read_only: bool = false,
+    priv write_only: bool = false,
+}
+
+/// Nested user types met while walking a model: their types (for the generated `entries()`
+/// calls) and their definition ids (to emit each once).
+priv struct MNest {
+    priv tys: Vec<std.meta.Ty>,
+    priv ids: Vec<u64>,
+}
+
+priv fn mdl_render(m: MSch) -> str {
+    let parts: Vec<str> = []
+    let is_ref: bool = m.kind == "ref"
+    let ref_text: str = "{\"$$ref\":\"#/components/schemas/${m.ref_name}\"}"
+    if is_ref {
+        if m.nullable {
+            parts.push("\"anyOf\":[${ref_text},{\"type\":\"null\"}]")
+        } else {
+            parts.push("\"$$ref\":\"#/components/schemas/${m.ref_name}\"")
+        }
+    } else if m.kind != "any" {
+        if m.nullable {
+            parts.push("\"type\":[\"${m.kind}\",\"null\"]")
+        } else {
+            parts.push("\"type\":\"${m.kind}\"")
+        }
+    }
+    if m.format.len() > 0u64 { parts.push("\"format\":${dsup_quote(m.format)}") }
+    if m.encoding.len() > 0u64 { parts.push("\"contentEncoding\":${dsup_quote(m.encoding)}") }
+    if m.title.len() > 0u64 { parts.push("\"title\":${dsup_quote(m.title)}") }
+    if m.description.len() > 0u64 { parts.push("\"description\":${dsup_quote(m.description)}") }
+    if m.min_len.len() > 0u64 { parts.push("\"minLength\":${m.min_len}") }
+    if m.max_len.len() > 0u64 { parts.push("\"maxLength\":${m.max_len}") }
+    if m.pattern.len() > 0u64 { parts.push("\"pattern\":${dsup_quote(m.pattern)}") }
+    if m.minimum.len() > 0u64 { parts.push("\"minimum\":${m.minimum}") }
+    if m.excl_min.len() > 0u64 { parts.push("\"exclusiveMinimum\":${m.excl_min}") }
+    if m.maximum.len() > 0u64 { parts.push("\"maximum\":${m.maximum}") }
+    if m.excl_max.len() > 0u64 { parts.push("\"exclusiveMaximum\":${m.excl_max}") }
+    if m.multiple_of.len() > 0u64 { parts.push("\"multipleOf\":${m.multiple_of}") }
+    if m.min_items.len() > 0u64 { parts.push("\"minItems\":${m.min_items}") }
+    if m.max_items.len() > 0u64 { parts.push("\"maxItems\":${m.max_items}") }
+    if m.unique { parts.push("\"uniqueItems\":true") }
+    if m.kind == "array" && m.inner.len() > 0u64 { parts.push("\"items\":${mdl_render(m.inner[0])}") }
+    if m.kind == "object" && m.inner.len() > 0u64 { parts.push("\"additionalProperties\":${mdl_render(m.inner[0])}") }
+    if m.default.len() > 0u64 { parts.push("\"default\":${m.default}") }
+    if m.example.len() > 0u64 { parts.push("\"examples\":[${m.example}]") }
+    if m.deprecated { parts.push("\"deprecated\":true") }
+    if m.read_only { parts.push("\"readOnly\":true") }
+    if m.write_only { parts.push("\"writeOnly\":true") }
+    "{${std.text.join(parts, ",")}}"
+}
+
+priv fn mdl_scalar_sch(kind: std.meta.Scalar) -> MSch {
+    match kind {
+        std.meta.Scalar.U8 => MSch { kind: "integer", minimum: "0", maximum: "255" },
+        std.meta.Scalar.U16 => MSch { kind: "integer", minimum: "0", maximum: "65535" },
+        std.meta.Scalar.U32 => MSch { kind: "integer", minimum: "0", maximum: "4294967295" },
+        std.meta.Scalar.U64 => MSch { kind: "integer", minimum: "0" },
+        std.meta.Scalar.I8 => MSch { kind: "integer", minimum: "-128", maximum: "127" },
+        std.meta.Scalar.I16 => MSch { kind: "integer", minimum: "-32768", maximum: "32767" },
+        std.meta.Scalar.I32 => MSch { kind: "integer", minimum: "-2147483648", maximum: "2147483647" },
+        std.meta.Scalar.I64 => MSch { kind: "integer" },
+        _ => MSch { kind: "number" },
+    }
+}
+
+priv fn mdl_rich(path: str) -> Option<MSch> {
+    if path == "hemotype.Email" { return .Some(MSch { kind: "string", format: "email" }) }
+    if path == "hemotype.Url" { return .Some(MSch { kind: "string", format: "uri" }) }
+    if path == "hemotype.Uuid" { return .Some(MSch { kind: "string", format: "uuid" }) }
+    if path == "hemotype.Date" { return .Some(MSch { kind: "string", format: "date" }) }
+    if path == "hemotype.DateTime" { return .Some(MSch { kind: "string", format: "date-time" }) }
+    if path == "hemotype.Time" { return .Some(MSch { kind: "string", format: "time" }) }
+    if path == "hemotype.Duration" { return .Some(MSch { kind: "string", format: "duration" }) }
+    if path == "hemotype.Decimal" { return .Some(MSch { kind: "string", format: "decimal" }) }
+    if path == "hemotype.Base64" { return .Some(MSch { kind: "string", encoding: "base64" }) }
+    .None
+}
+
+priv fn mdl_nullable(move m: MSch) -> MSch {
+    MSch { nullable: true, ..m }
+}
+
+/// The schema node of a field type; user types become `$ref`s and are recorded in `nest`.
+priv fn mdl_ty(s: std.meta.Schema, ty: std.meta.Ty, mut nest: MNest, owner: str) -> MSch fails { std.meta.Refused } {
+    if std.meta.instance_item(s, ty, "std.Option") is .Some(inner) {
+        let m: MSch = mdl_ty(s, inner, mut nest, owner)?
+        return mdl_nullable(move m)
+    }
+    if std.meta.instance_item(s, ty, "hemotype.Patch") is .Some(inner) {
+        let m: MSch = mdl_ty(s, inner, mut nest, owner)?
+        return mdl_nullable(move m)
+    }
+    if std.meta.instance_item(s, ty, "std.Vec") is .Some(inner) {
+        let m: MSch = mdl_ty(s, inner, mut nest, owner)?
+        return MSch { kind: "array", inner: [m] }
+    }
+    match std.meta.ty_node(s, ty) {
+        std.meta.TyNode.Str => MSch { kind: "string" },
+        std.meta.TyNode.Bool => MSch { kind: "boolean" },
+        std.meta.TyNode.Scalar { kind } => mdl_scalar_sch(kind),
+        std.meta.TyNode.Named { def, args } => {
+            let info = std.meta.def_info(s, def)
+            if info.path == "std.Map" || info.generic_path == "std.Map" {
+                if args.len() != 2u64 || !std.meta.is_str(s, args[0]) {
+                    fail dsup_refuse(owner, "std.Map fields need `str` keys to have a JSON object wire form")
+                }
+                let m: MSch = mdl_ty(s, args[1], mut nest, owner)?
+                return MSch { kind: "object", inner: [m] }
+            }
+            if info.path == "std.json.Value" {
+                return MSch { kind: "any" }
+            }
+            if mdl_rich(info.path) is .Some(r) {
+                return r
+            }
+            match info.shape {
+                std.meta.DefShape.Struct { .. } | std.meta.DefShape.Enum { .. } => {
+                    if info.path.starts_with("std.") || info.generic_path.len() > 0u64 {
+                        fail dsup_refuse(owner, "type `${info.path}` has no JSON Schema mapping")
+                    }
+                    if def.id != s.target.id && !nest.ids.contains(def.id) {
+                        nest.ids.push(def.id)
+                        nest.tys.push(ty)
+                    }
+                    MSch { kind: "ref", ref_name: info.name.clone() }
+                },
+                _ => fail dsup_refuse(owner, "type `${info.path}` has no JSON Schema mapping"),
+            }
+        },
+        _ => fail dsup_refuse(owner, "unsupported field type for hemotype.Model"),
+    }
+}
+
+priv fn mdl_int_text(attrs: Vec<std.meta.AttrArg>, key: str) -> str fails { std.meta.Refused } {
+    "${std.meta.attr_int(attrs, key, 0)?}"
+}
+
+/// Applies the scalar constraints (`min_len`, `ge`, ...) to the innermost element of `m`.
+priv fn mdl_scalar(move m: MSch, attrs: Vec<std.meta.AttrArg>, owner: str) -> MSch fails { std.meta.Refused } {
+    let text_keys: Vec<str> = ["min_len", "max_len", "pattern", "format"]
+    let num_keys: Vec<str> = ["ge", "gt", "le", "lt", "multiple_of"]
+    let has_text: bool = false
+    for k in text_keys { if std.meta.has_attr(attrs, k)? { has_text = true } }
+    let has_num: bool = false
+    for k in num_keys { if std.meta.has_attr(attrs, k)? { has_num = true } }
+    if !has_text && !has_num { return m }
+    if (m.kind == "array" || m.kind == "object") && m.inner.len() > 0u64 {
+        let first: MSch = m.inner[0].clone()
+        let inner: MSch = mdl_scalar(move first, attrs, owner)?
+        return MSch { inner: [inner], ..m }
+    }
+    if has_text {
+        if m.kind != "string" {
+            fail dsup_refuse(owner, "min_len, max_len, pattern and format need a string field, found ${m.kind}")
+        }
+        let min_len: str = if std.meta.has_attr(attrs, "min_len")? { mdl_int_text(attrs, "min_len")? } else { m.min_len.clone() }
+        let max_len: str = if std.meta.has_attr(attrs, "max_len")? { mdl_int_text(attrs, "max_len")? } else { m.max_len.clone() }
+        let pattern: str = std.meta.attr_str(attrs, "pattern", m.pattern)?
+        let format: str = std.meta.attr_str(attrs, "format", m.format)?
+        return MSch { min_len, max_len, pattern, format, ..m }
+    }
+    if m.kind != "integer" && m.kind != "number" {
+        fail dsup_refuse(owner, "ge, gt, le, lt and multiple_of need a numeric field, found ${m.kind}")
+    }
+    let minimum: str = if std.meta.has_attr(attrs, "ge")? { mdl_int_text(attrs, "ge")? } else { m.minimum.clone() }
+    let maximum: str = if std.meta.has_attr(attrs, "le")? { mdl_int_text(attrs, "le")? } else { m.maximum.clone() }
+    let excl_min: str = if std.meta.has_attr(attrs, "gt")? { mdl_int_text(attrs, "gt")? } else { m.excl_min.clone() }
+    let excl_max: str = if std.meta.has_attr(attrs, "lt")? { mdl_int_text(attrs, "lt")? } else { m.excl_max.clone() }
+    let multiple_of: str = if std.meta.has_attr(attrs, "multiple_of")? { mdl_int_text(attrs, "multiple_of")? } else { m.multiple_of.clone() }
+    MSch { minimum, maximum, excl_min, excl_max, multiple_of, ..m }
+}
+
+/// Field-level attribute keys.
+priv fn mdl_field_keys() -> Vec<str> {
+    [
+        "description", "title", "min_len", "max_len", "pattern", "format", "ge", "gt", "le", "lt", "multiple_of",
+        "min_items", "max_items", "unique", "example", "default", "deprecated", "read_only", "write_only",
+    ]
+}
+
+/// Applies field attributes and the doc comment to `m`.
+priv fn mdl_apply(move m: MSch, attrs: Vec<std.meta.AttrArg>, doc: str, owner: str) -> MSch fails { std.meta.Refused } {
+    dsup_check_keys(attrs, mdl_field_keys(), owner, "on a field")?
+    let description: str = std.meta.attr_str(attrs, "description", dsup_doc(doc))?
+    let title: str = std.meta.attr_str(attrs, "title", "")?
+    let default: str = std.meta.attr_str(attrs, "default", "")?
+    let example: str = std.meta.attr_str(attrs, "example", "")?
+    if default.len() > 0u64 { dsup_check_json(default, owner, "default")? }
+    if example.len() > 0u64 { dsup_check_json(example, owner, "example")? }
+    let deprecated: bool = std.meta.attr_bool(attrs, "deprecated")?
+    let read_only: bool = std.meta.attr_bool(attrs, "read_only")?
+    let write_only: bool = std.meta.attr_bool(attrs, "write_only")?
+    let has_items: bool = std.meta.has_attr(attrs, "min_items")? || std.meta.has_attr(attrs, "max_items")? || std.meta.has_attr(attrs, "unique")?
+    let min_items: str = ""
+    let max_items: str = ""
+    let unique: bool = false
+    if has_items {
+        if m.kind != "array" {
+            fail dsup_refuse(owner, "min_items, max_items and unique need a Vec field, found ${m.kind}")
+        }
+        if std.meta.has_attr(attrs, "min_items")? { min_items = mdl_int_text(attrs, "min_items")? }
+        if std.meta.has_attr(attrs, "max_items")? { max_items = mdl_int_text(attrs, "max_items")? }
+        unique = std.meta.attr_bool(attrs, "unique")?
+    }
+    let scaled: MSch = mdl_scalar(move m, attrs, owner)?
+    MSch { description, title, default, example, deprecated, read_only, write_only, min_items, max_items, unique, ..scaled }
+}
+
+/// An object schema for a list of fields. `head` keywords go after `type`, `tail` ones last.
+priv fn mdl_object(s: std.meta.Schema, fields: Vec<std.meta.Field>, mut nest: MNest, owner: str, head: Vec<str>, tail: Vec<str>) -> str fails { std.meta.Refused } {
+    let props: Vec<str> = []
+    let req: Vec<str> = []
+    for f in fields {
+        let m: MSch = mdl_ty(s, f.ty, mut nest, "${owner}.${f.name}")?
+        let m2: MSch = mdl_apply(move m, f.attrs, f.doc, "${owner}.${f.name}")?
+        props.push("${dsup_quote(f.name)}:${mdl_render(m2)}")
+        let optional: bool = std.meta.instance_item(s, f.ty, "std.Option") is .Some(_) || std.meta.instance_item(s, f.ty, "hemotype.Patch") is .Some(_)
+        let defaulted: bool = match f.default {
+            std.meta.Default.Required => false,
+            _ => true,
+        }
+        if !optional && !defaulted { req.push(dsup_quote(f.name)) }
+    }
+    let parts: Vec<str> = ["\"type\":\"object\""]
+    for e in head { parts.push(e.clone()) }
+    parts.push("\"properties\":{${std.text.join(props, ",")}}")
+    if req.len() > 0u64 { parts.push("\"required\":[${std.text.join(req, ",")}]") }
+    for e in tail { parts.push(e.clone()) }
+    "{${std.text.join(parts, ",")}}"
+}
+
+/// Header keywords (`title`, `description`, `example`) shared by structs and enums.
+priv fn mdl_header(attrs: Vec<std.meta.AttrArg>, doc: str, owner: str, is_struct: bool) -> (Vec<str>, Vec<str>) fails { std.meta.Refused } {
+    let allowed: Vec<str> = ["description", "title", "example"]
+    if is_struct { allowed.push("forbid_extra") }
+    dsup_check_keys(attrs, allowed, owner, if is_struct { "on a struct" } else { "on an enum" })?
+    let head: Vec<str> = []
+    let title: str = std.meta.attr_str(attrs, "title", "")?
+    if title.len() > 0u64 { head.push("\"title\":${dsup_quote(title)}") }
+    let description: str = std.meta.attr_str(attrs, "description", dsup_doc(doc))?
+    if description.len() > 0u64 { head.push("\"description\":${dsup_quote(description)}") }
+    let tail: Vec<str> = []
+    if std.meta.attr_bool(attrs, "forbid_extra")? { tail.push("\"additionalProperties\":false") }
+    let example: str = std.meta.attr_str(attrs, "example", "")?
+    if example.len() > 0u64 {
+        dsup_check_json(example, owner, "example")?
+        tail.push("\"examples\":[${example}]")
+    }
+    (head, tail)
+}
+
+priv fn mdl_enum(s: std.meta.Schema, variants: Vec<std.meta.Variant>, mut nest: MNest, owner: str, head: Vec<str>, tail: Vec<str>) -> str fails { std.meta.Refused } {
+    let all_unit: bool = true
+    for v in variants { if v.fields.len() > 0u64 { all_unit = false } }
+    if all_unit {
+        let names: Vec<str> = [dsup_quote(v.name) for v in variants]
+        let parts: Vec<str> = ["\"type\":\"string\""]
+        for e in head { parts.push(e.clone()) }
+        parts.push("\"enum\":[${std.text.join(names, ",")}]")
+        for e in tail { parts.push(e.clone()) }
+        return "{${std.text.join(parts, ",")}}"
+    }
+    let alts: Vec<str> = []
+    for v in variants {
+        if v.fields.len() == 0u64 {
+            alts.push("{\"type\":\"string\",\"const\":${dsup_quote(v.name)}}")
+        } else {
+            let vhead: Vec<str> = []
+            let body: str = mdl_object(s, v.fields, mut nest, "${owner}.${v.name}", vhead, [])?
+            let vdesc: str = dsup_doc(v.doc)
+            let dtext: str = if vdesc.len() > 0u64 { ",\"description\":${dsup_quote(vdesc)}" } else { "" }
+            alts.push("{\"type\":\"object\"${dtext},\"properties\":{${dsup_quote(v.name)}:${body}},\"required\":[${dsup_quote(v.name)}],\"additionalProperties\":false}")
+        }
+    }
+    let parts: Vec<str> = []
+    for e in head { parts.push(e.clone()) }
+    parts.push("\"oneOf\":[${std.text.join(alts, ",")}]")
+    for e in tail { parts.push(e.clone()) }
+    "{${std.text.join(parts, ",")}}"
+}
+
+
+priv fn build_model(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    std.meta.check_target_non_generic(s, "hemotype.Model")?
+    let info = std.meta.def_info(s, s.target)
+    let attrs: Vec<std.meta.AttrArg> = std.meta.def_attrs(s, s.target)
+    let nest: MNest = MNest { tys: [], ids: [] }
+    let schema_text: str = match info.shape {
+        std.meta.DefShape.Struct { linear: false, fields } => {
+            let (head, tail) = mdl_header(attrs, info.doc, info.name, true)?
+            mdl_object(s, fields, mut nest, info.name, head, tail)?
+        },
+        std.meta.DefShape.Enum { linear: false, variants } => {
+            let (head, tail) = mdl_header(attrs, info.doc, info.name, false)?
+            mdl_enum(s, variants, mut nest, info.name, head, tail)?
+        },
+        _ => fail dsup_refuse(info.name, "hemotype.Model can only be derived for a non-linear struct or enum"),
+    }
+
+    let b: std.meta.Builder = std.meta.builder(s)
+    let vec_def: std.meta.Def = std.meta.declared_use(s, "std.Vec")?
+    let me_def: std.meta.Def = std.meta.declared_use(s, "hemotype.ModelEntry")?
+    let parts_fn: std.meta.Def = std.meta.declared_use(s, "hemotype.internal.model_parts")?
+    let part_fn: std.meta.Def = std.meta.declared_use(s, "hemotype.internal.model_part")?
+    let entries_fn: std.meta.Def = std.meta.declared_use(s, "hemotype.internal.model_entries")?
+    let me_ty: std.meta.Ty = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: me_def, args: [] })
+    let row_ty: std.meta.Ty = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: vec_def, args: [me_ty] })
+    let parts_ty: std.meta.Ty = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: vec_def, args: [row_ty] })
+    let str_ty: std.meta.Ty = std.meta.push_ty(mut b, std.meta.TyNode.Str)
+    let target_ty: std.meta.Ty = std.meta.named_ty(mut b, s.target)
+
+    let impl_fns: Vec<std.meta.ImplFn> = []
+    let free_fns: Vec<std.meta.Item> = []
+    for round in 0u64..2u64 {
+        let steps: Vec<std.meta.Step> = []
+        let new_parts: std.meta.Expr = std.meta.fn_call(mut b, parts_fn, [])
+        steps.push(std.meta.Step.Let { name: "parts", ty: parts_ty, value: new_parts })
+        for t in nest.tys {
+            let pl: std.meta.Expr = std.meta.local(mut b, "parts")
+            let call: std.meta.Expr = std.meta.push_expr(mut b, std.meta.ExprNode.Call { callee: part_fn, type_args: [t], has_member: false, member: "", args: [std.meta.inout_arg(pl)] })
+            steps.push(std.meta.Step.Do { expr: call })
+        }
+        let name_l: std.meta.Expr = std.meta.str_lit(mut b, info.name)
+        let schema_l: std.meta.Expr = std.meta.str_lit(mut b, schema_text)
+        let parts_l: std.meta.Expr = std.meta.local(mut b, "parts")
+        let tail: std.meta.Expr = std.meta.fn_call(mut b, entries_fn, [std.meta.read_arg(name_l), std.meta.read_arg(schema_l), std.meta.read_arg(parts_l)])
+        let entries_body: std.meta.Expr = std.meta.seq(mut b, steps, tail)
+        let name_body: std.meta.Expr = std.meta.str_lit(mut b, info.name)
+        let schema_body: std.meta.Expr = std.meta.str_lit(mut b, schema_text)
+        if round == 0u64 {
+            impl_fns.push(std.meta.ImplFn { name: "name", overflow: .Default, body: name_body })
+            impl_fns.push(std.meta.ImplFn { name: "schema", overflow: .Default, body: schema_body })
+            impl_fns.push(std.meta.ImplFn { name: "entries", overflow: .Default, body: entries_body })
+        } else {
+            free_fns.push(std.meta.Item.Fn { name: "${info.name}.Model.name", params: [], return_type: str_ty, needs: [], overflow: .Default, body: name_body })
+            free_fns.push(std.meta.Item.Fn { name: "${info.name}.Model.schema", params: [], return_type: str_ty, needs: [], overflow: .Default, body: schema_body })
+            free_fns.push(std.meta.Item.Fn { name: "${info.name}.Model.entries", params: [], return_type: row_ty, needs: [], overflow: .Default, body: entries_body })
+        }
+    }
+    let items: Vec<std.meta.Item> = [
+        std.meta.Item.Impl { trait_def: s.trait_def, self_type: target_ty, fns: impl_fns },
+        std.meta.Item.Struct { name: "${info.name}.Model", fields: [] },
+    ]
+    for f in free_fns { items.push(f.clone()) }
+    std.meta.DerivePlan.Items { types: b.types, pats: b.pats, exprs: b.exprs, items }
+}
+
+@budget(max_steps: 20000000)
+pub fn derive_model(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try {
+        build_model(s)?
+    } catch {
+        std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason },
+    }
+}

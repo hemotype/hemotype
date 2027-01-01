@@ -1,0 +1,140 @@
+namespace hemotype.schema
+
+priv fn is_plain_int(t: str) -> bool {
+    let i = 0u64
+    if t.len() > 0 && std.text.byte(t, 0) == 45u8 {
+        i = 1
+    }
+    if i >= t.len() {
+        return false
+    }
+    while i < t.len() {
+        let b = std.text.byte(t, i)
+        if b < 48u8 || b > 57u8 {
+            return false
+        }
+        i = i + 1
+    }
+    true
+}
+
+priv fn is_negative(t: str) -> bool {
+    t.len() > 0 && std.text.byte(t, 0) == 45u8
+}
+
+/// Digits of a plain integer text without sign and leading zeros (`"0"` for zero).
+priv fn int_magnitude(t: str) -> str {
+    let i = if is_negative(t) { 1u64 } else { 0u64 }
+    while i + 1 < t.len() && std.text.byte(t, i) == 48u8 {
+        i = i + 1
+    }
+    t[i..t.len()].clone()
+}
+
+priv fn int_is_zero(t: str) -> bool {
+    int_magnitude(t) == "0"
+}
+
+priv fn cmp_magnitude(a: str, b: str) -> i64 {
+    if a.len() != b.len() {
+        return if a.len() < b.len() { -1i64 } else { 1i64 }
+    }
+    let c = std.text.cmp(a, b)
+    if c == .Less { -1i64 } else if c == .Greater { 1i64 } else { 0i64 }
+}
+
+priv fn cmp_ints(a: str, b: str) -> i64 {
+    let na = is_negative(a) && !int_is_zero(a)
+    let nb = is_negative(b) && !int_is_zero(b)
+    if na && !nb { return -1i64 }
+    if !na && nb { return 1i64 }
+    let m = cmp_magnitude(int_magnitude(a), int_magnitude(b))
+    if na { 0i64 - m } else { m }
+}
+
+/// `+inf`/`-inf` for a number text whose exponent overflows f64, `0` when it underflows.
+priv fn overflow_f64(t: str) -> f64 {
+    let exp_at = t.len()
+    for i in 0..t.len() {
+        let c = std.text.byte(t, i)
+        if exp_at == t.len() && (c == 101u8 || c == 69u8) {
+            exp_at = i
+        }
+    }
+    if exp_at + 1 >= t.len() || std.text.byte(t, exp_at + 1) == 45u8 {
+        return 0.0f64
+    }
+    let big = 1.0e308f64 * 10.0f64
+    if is_negative(t) { 0.0f64 - big } else { big }
+}
+
+priv fn as_f64(t: str) -> f64 {
+    match try std.num.parse_f64(t) {
+        .Ok(x) => x,
+        .Err(_) => overflow_f64(t),
+    }
+}
+
+/// Three-way comparison of two JSON number texts: -1, 0 or 1. Integers of any size compare
+/// exactly; anything else compares as f64.
+priv fn num_cmp(a: str, b: str) -> i64 {
+    if is_plain_int(a) && is_plain_int(b) {
+        return cmp_ints(a, b)
+    }
+    let x = as_f64(a)
+    let y = as_f64(b)
+    if x < y { -1i64 } else if x > y { 1i64 } else { 0i64 }
+}
+
+/// Whether number text `v` is a multiple of `d` (exact for integers that fit u64, f64 otherwise).
+priv fn num_multiple_of(v: str, d: str) -> bool {
+    if is_plain_int(v) && is_plain_int(d) {
+        let dm = std.num.parse_u64(int_magnitude(d)) ?? 0
+        let vm = std.num.parse_u64(int_magnitude(v)) ?? 0
+        if dm != 0 && (int_magnitude(v).len() < 20 || vm != 0) {
+            return vm % dm == 0
+        }
+    }
+    let y = as_f64(d)
+    if y == 0.0f64 {
+        return true
+    }
+    let q = as_f64(v) / y
+    let frac = q - std.f64.floor(q)
+    let eps = 1.0e-9f64 * (1.0f64 + std.f64.abs(q))
+    frac < eps || (1.0f64 - frac) < eps
+}
+
+/// Whether `t` is integral: plain integer text, or a number such as `3.0` or `1e2` that is a whole value.
+priv fn num_is_integral(t: str) -> bool {
+    if is_plain_int(t) {
+        return true
+    }
+    let x = as_f64(t)
+    std.f64.is_finite(x) && x == std.f64.floor(x)
+}
+
+/// JSON number syntax: `-?digits(.digits)?([eE][+-]?digits)?` without leading zeros.
+priv fn is_json_number(t: str) -> bool {
+    let i = 0u64
+    let n = t.len()
+    if i < n && std.text.byte(t, i) == 45u8 { i = i + 1 }
+    let start = i
+    while i < n && std.text.byte(t, i) >= 48u8 && std.text.byte(t, i) <= 57u8 { i = i + 1 }
+    if i == start { return false }
+    if i - start > 1 && std.text.byte(t, start) == 48u8 { return false }
+    if i < n && std.text.byte(t, i) == 46u8 {
+        i = i + 1
+        let f = i
+        while i < n && std.text.byte(t, i) >= 48u8 && std.text.byte(t, i) <= 57u8 { i = i + 1 }
+        if i == f { return false }
+    }
+    if i < n && (std.text.byte(t, i) == 101u8 || std.text.byte(t, i) == 69u8) {
+        i = i + 1
+        if i < n && (std.text.byte(t, i) == 43u8 || std.text.byte(t, i) == 45u8) { i = i + 1 }
+        let e = i
+        while i < n && std.text.byte(t, i) >= 48u8 && std.text.byte(t, i) <= 57u8 { i = i + 1 }
+        if i == e { return false }
+    }
+    i == n
+}

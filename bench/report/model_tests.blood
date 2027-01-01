@@ -1,0 +1,32 @@
+namespace report
+
+priv fn model_fixture(name: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    std.sys.Fs.read_text("bench/report/testdata/$name.json")?
+}
+
+test "parse_run reads a schema 1 file" {
+    provide { std.sys.Host } {
+        let text = model_fixture("hemotype-w1")?
+        let run = parse_run(text)?
+        assert run.server == "Hemotype"
+        assert run.results.len() == 4
+        assert run.workers == 1
+        assert run.machine.cores == 14
+        assert run.versions.blood == "0.0.28"
+        assert run.peak_rss_kb == 30000
+        assert run.results[0].endpoint == "GET /health"
+        assert run.results[0].ok
+    }
+}
+
+test "parse_run refuses another schema" {
+    provide { std.sys.Host } {
+        let text = model_fixture("hemotype-w1")?
+        let other = std.text.replace(text, "\"schema\": 1", "\"schema\": 2")
+        assert (try parse_run(other)) is .Err(_)
+    }
+}
+
+test "parse_run refuses text that is not JSON" {
+    assert (try parse_run("not json")) is .Err(_)
+}

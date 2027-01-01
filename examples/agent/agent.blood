@@ -1,0 +1,135 @@
+namespace hemotype_example_agent
+
+// WARNING: Blood crypto is unaudited. This example only uses API keys; terminate TLS in nginx.
+
+/// A support ticket.
+@derive(std.Json, Eq, Show, hemotype.Model)
+pub struct Ticket {
+    pub id: u64,
+    pub title: str,
+    /// `open` or `closed`.
+    pub status: str,
+}
+
+/// What an agent sends to open a ticket.
+@derive(std.Json, Eq, Show, hemotype.Model)
+pub struct NewTicket {
+    @hemotype.Model(min_len: 3, max_len: 120, description: "One line describing the problem")
+    pub title: str,
+}
+
+/// The ticket is already closed.
+@derive(Copy, Show, hemotype.Problem)
+@hemotype.Problem(status: 409, description: "The ticket is already closed.")
+pub struct AlreadyClosed { pub id: u64 }
+
+/// A small ticket tracker. Every operation is also an MCP tool at `/mcp`: the tool name is the `operation_id`,
+/// its description comes from the doc comment, its input schema from the parameters and the body model.
+@derive(http.Api, hemotype.ApiMeta)
+@hemotype.Api(tags: "tickets")
+pub service Tickets {
+    /// Lists tickets, newest first. `status` may be `open` or `closed`.
+    @http.get(path: "/tickets")
+    @http.query_params(status)
+    @hemotype.op(operation_id: "list_tickets", scopes: "read")
+    fn list(status: Option<str>) -> Vec<Ticket>
+
+    /// Reads one ticket by id.
+    @http.get(path: "/tickets/{id}")
+    @hemotype.op(operation_id: "get_ticket", scopes: "read")
+    fn get(id: u64) -> Ticket fails { std.NotFound }
+
+    /// Opens a ticket.
+    @http.post(path: "/tickets", status: 201)
+    @http.body(ticket)
+    @hemotype.op(operation_id: "open_ticket", scopes: "write")
+    fn open(ticket: NewTicket) -> Ticket
+
+    /// Closes a ticket. Fails when it is already closed.
+    @http.post(path: "/tickets/{id}/close")
+    @hemotype.op(operation_id: "close_ticket", scopes: "write")
+    fn close(id: u64) -> Ticket fails { std.NotFound, AlreadyClosed }
+}
+
+/// Keeps the tickets in memory; swap this layer for a database one later.
+pub layer Tickets.Memory: Tickets {
+    let items: std.sync.Shared<std.sync.Mutex<Vec<Ticket>>> = std.sync.Shared.new_mutex<Vec<Ticket>>([])
+
+    fn list(status: Option<str>) -> Vec<Ticket> {
+        let wanted = status ?? ""
+        std.sync.Shared.with_mutex(items, { all =>
+            let out: Vec<Ticket> = []
+            for i in 0..all.len() {
+                let t = all[all.len() - 1 - i].clone()
+                if wanted == "" || t.status == wanted { out.push(t) }
+            }
+            out
+        })
+    }
+
+    fn get(id: u64) -> Ticket fails { std.NotFound } {
+        let found = std.sync.Shared.with_mutex(items, { all => all.find({ t => t.id == id }) })
+        found ?? fail std.NotFound {}
+    }
+
+    fn open(ticket: NewTicket) -> Ticket {
+        std.sync.Shared.with_mutex(items, { mut all =>
+            let made = Ticket { id: all.len() + 1, title: ticket.title.clone(), status: "open" }
+            all.push(made.clone())
+            made
+        })
+    }
+
+    fn close(id: u64) -> Ticket fails { std.NotFound, AlreadyClosed } {
+        let state = std.sync.Shared.with_mutex(items, { mut all =>
+            let r: u8 = 0
+            for i in 0..all.len() {
+                if all[i].id == id {
+                    if all[i].status == "closed" { r = 2 } else {
+                        all[i].status = "closed"
+                        r = 1
+                    }
+                }
+            }
+            r
+        })
+        if state == 2 { fail AlreadyClosed { id } }
+        let found = std.sync.Shared.with_mutex(items, { all => all.find({ t => t.id == id }) })
+        found ?? fail std.NotFound {}
+    }
+}
+
+/// Two API keys: `reader-key` can read, `agent-key` can read and write.
+pub fn auth_config() -> hemotype.auth.AuthConfig {
+    hemotype.auth.AuthConfig.new()
+        .api_key("key", .Header, "X-API-Key", [
+            hemotype.auth.ApiKey { key: "reader-key", subject: "dashboard", scopes: ["read"] },
+            hemotype.auth.ApiKey { key: "agent-key", subject: "agent", scopes: ["read", "write"] },
+        ])
+}
+
+/// The API description. `.mcp(..)` turns the operations into tools at `/mcp`; `with_require_auth(true)` puts the
+/// endpoint behind the same API keys as REST, so a tool call runs with the caller's own scopes.
+pub fn spec() -> hemotype.Spec {
+    let mcp = hemotype.mcp.McpConfig.new()
+        .with_name("tickets")
+        .with_instructions("Tickets API. Use `search` to find a tool, then call it.")
+        .with_require_auth(true)
+    hemotype.Spec.new("Tickets API")
+        .version("0.1.0")
+        .api(Tickets.Http.contract(), Tickets.Api.meta())
+        .security(auth_config())
+        .mcp(mcp)
+}
+
+/// Serve on port 8000: REST, `/docs` and `/mcp` on one port.
+pub fn main() -> u8 needs { std.sys.Host } {
+    try {
+        provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks, crypto.Unaudited, Tickets.Memory, Tickets.Http.App, hemotype.SecureApp(move spec()) } {
+            hemotype.run_with(spec(), 8000)?
+        }
+        0
+    } catch {
+        std.sys.IoError { .. } => 1
+    }
+}

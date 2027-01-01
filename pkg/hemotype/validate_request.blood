@@ -1,0 +1,247 @@
+namespace hemotype
+
+/// A request reduced to plain data, so the same checks run for HTTP requests, MCP tool calls and the
+/// docs try-it page. `method` is lowercase text, `query` has no leading `?`, `headers` is CRLF separated
+/// `Name: value` lines (only the ones the checks read are needed: `Content-Type`, `Cookie` and the
+/// operation's header parameters).
+@derive(Eq, Show)
+pub struct RequestParts {
+    pub method: str,
+    pub path: str,
+    pub query: str,
+    pub headers: str = "",
+    pub body: Vec<u8> = [],
+}
+
+priv fn vr_hex(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10u8) }
+    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10u8) }
+    .None
+}
+
+/// Percent-decodes `s` (`+` becomes a space when `plus`); invalid escapes or UTF-8 leave `s` unchanged.
+priv fn vr_pct(s: str, plus: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let n = s.len()
+    let i = 0u64
+    while i < n {
+        let b = std.text.byte(s, i)
+        if b == '%' && i + 2u64 < n {
+            let hi = vr_hex(std.text.byte(s, i + 1u64))
+            let lo = vr_hex(std.text.byte(s, i + 2u64))
+            if hi is .Some(h) {
+                if lo is .Some(l) {
+                    out.push_byte(h * 16u8 + l)
+                    i += 3u64
+                    continue
+                }
+            }
+            return s.clone()
+        }
+        if b == '+' && plus { out.push_byte(' ') } else { out.push_byte(b) }
+        i += 1u64
+    }
+    match try out.to_str() {
+        .Ok(t) => t,
+        .Err(_) => s.clone(),
+    }
+}
+
+/// Decoded `key=value` pairs of a query string, in order; repeated keys repeat.
+pub fn query_pairs(query: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for part in std.text.split(query, "&") {
+        if part.len() == 0 { continue }
+        let eq = std.text.find(part, "=") ?? part.len()
+        let key = vr_pct(part[0..eq].clone(), true)
+        let value: str = if eq < part.len() { vr_pct(part[eq + 1..part.len()].clone(), true) } else { "" }
+        out.push((key, value))
+    }
+    out
+}
+
+/// Value of the first header `name` (case-insensitive) in CRLF separated header lines.
+pub fn header_value(headers: str, name: str) -> Option<str> {
+    let want = std.text.lower(name)
+    for line in std.text.split(headers, "\n") {
+        let colon = std.text.find(line, ":") ?? line.len()
+        if colon >= line.len() { continue }
+        if std.text.lower(std.text.trim(line[0..colon])) == want {
+            return .Some(std.text.trim(line[colon + 1..line.len()]))
+        }
+    }
+    .None
+}
+
+priv fn vr_cookie(headers: str, name: str) -> Option<str> {
+    let raw = header_value(headers, "Cookie") ?? ""
+    for part in std.text.split(raw, ";") {
+        let t = std.text.trim(part)
+        let eq = std.text.find(t, "=") ?? t.len()
+        if eq < t.len() && t[0..eq] == name { return .Some(t[eq + 1..t.len()].clone()) }
+    }
+    .None
+}
+
+/// Whether the media type in `content_type` is JSON (`application/json` or `+json`, parameters ignored).
+pub fn is_json_media(content_type: str) -> bool {
+    let semi = std.text.find(content_type, ";") ?? content_type.len()
+    let mt = std.text.lower(std.text.trim(content_type[0..semi]))
+    mt == "application/json" || std.text.ends_with(mt, "+json")
+}
+
+priv fn vr_json_body(op: hemotype.schema.Operation) -> Option<hemotype.schema.Media> {
+    if op.request_body.len() > 0 && op.request_body[0].content.len() > 0 {
+        let m = op.request_body[0].content[0]
+        if m.media_type == "application/json" { return .Some(m.clone()) }
+    }
+    .None
+}
+
+/// The 415 decision: a JSON-body operation got a non-empty body whose `Content-Type` is not JSON.
+pub fn unsupported_media(op: hemotype.schema.Operation, parts: RequestParts, strict_json: bool) -> bool {
+    if !strict_json || parts.body.len() == 0 { return false }
+    if vr_json_body(op) is .None { return false }
+    let ct = header_value(parts.headers, "Content-Type") ?? ""
+    !is_json_media(ct)
+}
+
+priv fn vr_loc(l: hemotype.schema.ParamIn) -> str {
+    match l {
+        .Path => "path",
+        .Query => "query",
+        .Header => "header",
+        .Cookie => "cookie",
+    }
+}
+
+priv fn vr_values(p: hemotype.schema.Parameter, path_params: Vec<(str, str)>, pairs: Vec<(str, str)>, parts: RequestParts) -> Vec<str> {
+    let out: Vec<str> = []
+    if p.location == .Path {
+        for kv in path_params {
+            if kv.0 == p.name { out.push(kv.1.clone()) }
+        }
+    } else if p.location == .Query {
+        for kv in pairs {
+            if kv.0 == p.name { out.push(kv.1.clone()) }
+        }
+    } else if p.location == .Header {
+        if header_value(parts.headers, p.name) is .Some(v) { out.push(v) }
+    } else {
+        if vr_cookie(parts.headers, p.name) is .Some(v) { out.push(v) }
+    }
+    out
+}
+
+/// Switches of [[validate_parts]]: `forbid_unknown_query` reports undeclared query keys, `strict_json` makes a
+/// non-JSON body of a JSON operation a 415 (the caller's decision) instead of validating it.
+@derive(Copy, Eq, Show)
+pub struct ValidateOptions {
+    pub forbid_unknown_query: bool = false,
+    pub strict_json: bool = true,
+}
+
+/// Checks every parameter and the JSON body of `op` against its schemas and returns ALL errors
+/// (empty when the request is valid). Required parameters that are absent give a `required` error;
+/// with `forbid_unknown_query` an undeclared query key gives an `extra` error. A non-JSON request
+/// body is left to the caller (see [[unsupported_media]]).
+pub fn validate_parts(
+    doc: hemotype.schema.OpenApi,
+    reg: hemotype.schema.Registry,
+    op: hemotype.schema.Operation,
+    path_params: Vec<(str, str)>,
+    parts: RequestParts,
+    opts: ValidateOptions,
+) -> Vec<hemotype.schema.FieldError> {
+    let forbid_unknown_query = opts.forbid_unknown_query
+    let strict_json = opts.strict_json
+    let errs: Vec<hemotype.schema.FieldError> = []
+    let pairs = query_pairs(parts.query)
+    let known: Vec<str> = []
+    for p in op.parameters {
+        if p.location == .Query { known.push(p.name.clone()) }
+        let values = vr_values(p, path_params, pairs, parts)
+        if values.len() == 0 {
+            if p.required { errs.push(hemotype.schema.missing(vr_loc(p.location), p.name)) }
+        } else {
+            for e in hemotype.schema.validate_param(p.schema, reg, vr_loc(p.location), p.name, values) { errs.push(e.clone()) }
+        }
+    }
+    if forbid_unknown_query {
+        for kv in pairs {
+            if !known.contains(kv.0) {
+                errs.push(hemotype.schema.FieldError {
+                    loc: ["query", kv.0.clone()],
+                    field: kv.0.clone(),
+                    rule: "extra",
+                    message: "is not a known query parameter",
+                    input_json: "",
+                })
+            }
+        }
+    }
+    if vr_json_body(op) is .Some(m) {
+        if parts.body.len() == 0 {
+            if op.request_body[0].required {
+                errs.push(hemotype.schema.FieldError {
+                    loc: ["body"],
+                    field: "body",
+                    rule: "required",
+                    message: "is required",
+                    input_json: "",
+                })
+            }
+        } else if !unsupported_media(op, parts, strict_json) {
+            for e in hemotype.schema.validate_json(m.schema, reg, "body", parts.body) { errs.push(e.clone()) }
+        }
+    }
+    errs
+}
+
+/// Splits `path` into segments and matches it against an OpenAPI template; returns the path parameters.
+priv fn vr_match_path(template: str, path: str) -> Option<Vec<(str, str)>> {
+    let t: Vec<str> = []
+    for s in std.text.split(template, "/") { t.push(s.clone()) }
+    let a: Vec<str> = []
+    for s in std.text.split(path, "/") { a.push(s.clone()) }
+    if t.len() != a.len() { return .None }
+    let out: Vec<(str, str)> = []
+    for i in 0..t.len() {
+        let seg = t[i]
+        if seg.len() > 2 && std.text.byte(seg, 0) == '{' && std.text.byte(seg, seg.len() - 1u64) == '}' {
+            if a[i].len() == 0 { return .None }
+            out.push((seg[1..seg.len() - 1].clone(), vr_pct(a[i], false)))
+        } else if seg != a[i] {
+            return .None
+        }
+    }
+    .Some(out)
+}
+
+/// Finds the operation of `doc` for lowercase `method` and a concrete `path` (query string excluded)
+/// and returns it with the decoded path parameters. A `head` request matches a `get` operation; static
+/// paths win over templated ones. A catch-all `{rest}` matches one segment only here.
+pub fn match_operation(doc: hemotype.schema.OpenApi, method: str, path: str) -> Option<(hemotype.schema.Operation, Vec<(str, str)>)> {
+    let found: Option<(hemotype.schema.Operation, Vec<(str, str)>)> = .None
+    let best = 0u64
+    for op in doc.operations {
+        if op.method != method && !(method == "head" && op.method == "get") { continue }
+        if vr_match_path(op.path, path) is .Some(params) {
+            let statics = vr_static_count(op.path)
+            if found is .None || statics > best {
+                best = statics
+                found = .Some((op.clone(), params))
+            }
+        }
+    }
+    found
+}
+
+priv fn vr_static_count(template: str) -> u64 {
+    let n = 0u64
+    for s in std.text.split(template, "/") {
+        if !(s.len() > 0 && std.text.byte(s, 0) == '{') { n += 1 }
+    }
+    n
+}

@@ -1,0 +1,339 @@
+namespace hemotype
+
+@derive(Copy, std.Json, Eq, Show, hemotype.Model)
+priv enum E2eKind { Todo, Done }
+
+@derive(std.Json, Eq, Show, hemotype.Model)
+priv struct E2eOwner { name: str }
+
+@derive(std.Json, Eq, Show, hemotype.Model)
+priv struct E2eDraft {
+    @hemotype.Model(min_len: 3, max_len: 10, description: "Short title")
+    title: str,
+    @hemotype.Model(ge: 1, le: 5)
+    priority: u8,
+    @hemotype.Model(max_items: 2, min_len: 2)
+    tags: Vec<str>,
+    kind: E2eKind,
+    owner: Option<E2eOwner>,
+}
+
+@derive(std.Json, Eq, Show, hemotype.Model)
+priv struct E2eNote {
+    id: u64,
+    title: str,
+    priority: u8,
+    kind: E2eKind,
+    owner: Option<E2eOwner>,
+}
+
+@derive(Copy, Show, hemotype.Problem)
+@hemotype.Problem(status: 409, description: "The title is already used.")
+priv struct E2eTaken { n: u64 }
+
+/// Notes with validation.
+@derive(http.Api, hemotype.ApiMeta)
+@hemotype.Api(tags: "notes", description: "Notes service")
+priv service E2eNotes {
+    /// Lists notes.
+    @http.get(path: "/notes")
+    @http.query_params(limit, q)
+    @hemotype.param(limit, ge: 1, le: 50, description: "Page size", example: "10")
+    fn list(limit: Option<u64>, q: Option<str>) -> Vec<E2eNote>
+
+    /// Adds a note.
+    @http.post(path: "/notes", status: 201)
+    @http.body(draft)
+    @hemotype.op(operation_id: "create_note", response_description: "The created note")
+    fn add(draft: E2eDraft) -> E2eNote fails { E2eTaken }
+
+    /// Reads a note.
+    @http.get(path: "/notes/{id}")
+    @hemotype.param(id, ge: 1)
+    fn get(id: u64) -> E2eNote fails { std.NotFound }
+
+    /// Old listing.
+    @http.get(path: "/old")
+    @hemotype.op(deprecated: true)
+    fn old() -> str
+
+    /// Hidden from the docs.
+    @http.get(path: "/internal")
+    @hemotype.op(hidden: true)
+    fn internal() -> str
+
+    /// Needs a token header.
+    @http.get(path: "/whoami")
+    @http.headers(token: "X-Token")
+    fn whoami(token: str) -> str fails { http.Answered }
+}
+
+layer E2eNotes.Mem: E2eNotes {
+    fn list(limit: Option<u64>, q: Option<str>) -> Vec<E2eNote> { [] }
+    fn add(draft: E2eDraft) -> E2eNote fails { E2eTaken } {
+        if draft.title == "taken" { fail E2eTaken { n: 1 } }
+        E2eNote { id: 1, title: draft.title.clone(), priority: draft.priority, kind: draft.kind, owner: draft.owner.clone() }
+    }
+    fn get(id: u64) -> E2eNote fails { std.NotFound } {
+        if id != 7 { fail std.NotFound {} }
+        E2eNote { id, title: "seven", priority: 1, kind: E2eKind.Todo, owner: .None }
+    }
+    fn old() -> str { "old" }
+    fn internal() -> str { "internal" }
+    fn whoami(token: str) -> str fails { http.Answered } {
+        if token == "bad" { fail hemotype.problem_with(401, "bad token", [("WWW-Authenticate", "Bearer")]) }
+        "user-${token}"
+    }
+}
+
+@derive(std.Json, Eq, Show, hemotype.Model)
+priv struct E2eTag { name: str }
+
+/// Tags.
+@derive(http.Api, hemotype.ApiMeta)
+@hemotype.Api(tags: "tags")
+priv service E2eTags {
+    /// Lists tags.
+    @http.get(path: "/tags")
+    fn all() -> Vec<E2eTag>
+}
+
+layer E2eTags.Fixed: E2eTags {
+    fn all() -> Vec<E2eTag> { [E2eTag { name: "a" }] }
+}
+
+/// Root that mounts both services.
+@derive(http.Api)
+priv service E2eRoot {
+    @http.mount(path: "/")
+    fn notes(mut r: http.At<E2eNotes.Http.Routes>) -> http.Response
+
+    @http.mount(path: "/")
+    fn tags(mut r: http.At<E2eTags.Http.Routes>) -> http.Response
+}
+
+layer E2eRoot.Live: E2eRoot needs { E2eNotes, E2eTags } {
+    fn notes(mut r: http.At<E2eNotes.Http.Routes>) -> http.Response { E2eNotes.Http.handle(mut r) }
+    fn tags(mut r: http.At<E2eTags.Http.Routes>) -> http.Response { E2eTags.Http.handle(mut r) }
+}
+
+priv fn e2e_meta() -> ServiceMeta {
+    let m = ServiceMeta.merge(ServiceMeta.with_op_tags(E2eNotes.Api.meta()), ServiceMeta.with_op_tags(E2eTags.Api.meta()))
+    for o in mut m.ops {
+        if o.op == "add" { o.examples_json.push(("basic", "{\"title\":\"milk\",\"priority\":2,\"tags\":[],\"kind\":\"Todo\"}")) }
+    }
+    m
+}
+
+priv fn e2e_spec() -> Spec {
+    Spec.new("Notes API").version("1.2.3").summary("Notes").description("A **notes** API")
+        .license("MIT License").license_id("MIT").root_path("/api").tag("tags", "Tag things").tag("notes", "Note things")
+        .api(E2eRoot.Http.contract(), e2e_meta())
+}
+
+priv const E2E_JSON: str = "Content-Type: application/json"
+
+/// Walks `path` (object keys; array indexes written `#0`, `#1`) in `text` and returns the raw JSON found, or `<none>`.
+priv fn e2e_at(text: str, path: Vec<str>) -> str {
+    let v = match try std.json.Value.parse(text) {
+        .Ok(x) => x,
+        .Err(_) => return "<bad json>",
+    }
+    for key in path {
+        if std.text.starts_with(key, "#") {
+            let i: u64 = std.text.parse_u64(key[1..key.len()]) ?? 0
+            v = match try v.at(i) {
+                .Ok(x) => x,
+                .Err(_) => return "<none>",
+            }
+        } else {
+            v = match try v.get(key) {
+                .Ok(x) => x,
+                .Err(_) => return "<none>",
+            }
+        }
+    }
+    v.encode()
+}
+
+priv fn e2e_body(r: http.Response) -> str {
+    match r.body {
+        .Text(t) => t.clone(),
+        _ => "",
+    }
+}
+
+test "e2e: openapi document paths, parameters, bodies and responses" {
+    provide { E2eNotes.Mem, E2eTags.Fixed, E2eRoot.Live, E2eRoot.Http.App, App(move e2e_spec()) } {
+        let r = http.call(.Get, "/openapi.json")
+        assert r.status == 200
+        assert r.content_type.starts_with("application/json")
+        let j = e2e_body(r)
+        assert e2e_at(j, ["openapi"]) == "\"3.1.0\""
+        assert e2e_at(j, ["info", "title"]) == "\"Notes API\""
+        assert e2e_at(j, ["info", "license", "identifier"]) == "\"MIT\""
+        assert e2e_at(j, ["servers", "#0", "url"]) == "\"/api\""
+        assert e2e_at(j, ["tags", "#0", "name"]) == "\"tags\""
+        assert e2e_at(j, ["tags", "#1", "name"]) == "\"notes\""
+        assert e2e_at(j, ["paths", "/notes", "get", "parameters", "#0", "in"]) == "\"query\""
+        assert e2e_at(j, ["paths", "/notes", "get", "parameters", "#0", "schema", "maximum"]) == "50"
+        assert e2e_at(j, ["paths", "/notes", "get", "parameters", "#0", "example"]) == "10"
+        assert e2e_at(j, ["paths", "/notes/{id}", "get", "parameters", "#0", "in"]) == "\"path\""
+        assert e2e_at(j, ["paths", "/whoami", "get", "parameters", "#0", "name"]) == "\"X-Token\""
+        assert e2e_at(j, ["paths", "/whoami", "get", "parameters", "#0", "in"]) == "\"header\""
+        assert e2e_at(j, ["paths", "/notes", "post", "operationId"]) == "\"create_note\""
+        assert e2e_at(j, ["paths", "/notes", "post", "requestBody", "content", "application/json", "schema", "$$ref"]) == "\"#/components/schemas/E2eDraft\""
+        assert e2e_at(j, ["paths", "/notes", "post", "requestBody", "content", "application/json", "examples", "basic", "value", "title"]) == "\"milk\""
+        assert e2e_at(j, ["paths", "/notes", "post", "responses", "201", "description"]) == "\"The created note\""
+        assert e2e_at(j, ["paths", "/notes", "post", "responses", "409", "content", "application/problem+json", "schema", "$$ref"]) == "\"#/components/schemas/Problem\""
+        assert e2e_at(j, ["paths", "/notes", "post", "responses", "422", "content", "application/problem+json", "schema", "$$ref"]) == "\"#/components/schemas/ValidationProblem\""
+        assert e2e_at(j, ["paths", "/notes/{id}", "get", "responses", "404", "description"]) == "\"Not Found\""
+        assert e2e_at(j, ["paths", "/old", "get", "deprecated"]) == "true"
+        assert e2e_at(j, ["paths", "/internal"]) == "<none>"
+        assert e2e_at(j, ["paths", "/tags", "get", "tags", "#0"]) == "\"tags\""
+        assert e2e_at(j, ["components", "schemas", "E2eNote", "type"]) == "\"object\""
+        assert e2e_at(j, ["components", "schemas", "E2eDraft", "properties", "title", "minLength"]) == "3"
+        assert e2e_at(j, ["components", "schemas", "Problem", "type"]) == "\"object\""
+        assert e2e_at(j, ["components", "schemas", "FieldError", "type"]) == "\"object\""
+        assert e2e_at(j, ["components", "schemas", "ValidationProblem", "type"]) == "\"object\""
+    }
+}
+
+test "e2e: health and ready" {
+    provide { E2eNotes.Mem, E2eTags.Fixed, E2eRoot.Live, E2eRoot.Http.App, App(move e2e_spec()) } {
+        let h = http.call(.Get, "/health")
+        assert h.status == 200
+        assert e2e_body(h) == "{\"status\":\"ok\"}"
+        let r = http.call(.Get, "/ready")
+        assert r.status == 200
+        assert e2e_body(r) == "{\"status\":\"ready\"}"
+    }
+}
+
+test "e2e: valid requests reach the handlers" {
+    provide { E2eNotes.Mem, E2eTags.Fixed, E2eRoot.Live, E2eRoot.Http.App, App(move e2e_spec()) } {
+        let made = http.call(.Post, "/notes", E2E_JSON, "{\"title\":\"milk\",\"priority\":2,\"tags\":[\"ab\"],\"kind\":\"Todo\"}")
+        assert made.status == 201
+        assert e2e_at(e2e_body(made), ["title"]) == "\"milk\""
+        assert http.call(.Get, "/notes/7").status == 200
+        assert http.call(.Get, "/notes?limit=10&q=a").status == 200
+        assert http.call(.Get, "/tags").status == 200
+    }
+}
+
+test "e2e: one body breaking three rules gives one 422 with three errors" {
+    provide { E2eNotes.Mem, E2eTags.Fixed, E2eRoot.Live, E2eRoot.Http.App, App(move e2e_spec()) } {
+        let r = http.call(.Post, "/notes", E2E_JSON, "{\"title\":\"ab\",\"priority\":9,\"tags\":[\"ab\"],\"kind\":\"Bogus\"}")
+        assert r.status == 422
+        assert r.content_type.starts_with("application/problem+json")
+        let j = e2e_body(r)
+        assert e2e_at(j, ["status"]) == "422"
+        assert e2e_at(j, ["errors", "#2", "rule"]) != "<none>"
+        assert e2e_at(j, ["errors", "#3"]) == "<none>"
+        assert e2e_at(j, ["errors", "#0", "field"]) == "\"title\""
+        assert e2e_at(j, ["errors", "#0", "rule"]) == "\"min_len\""
+        assert e2e_at(j, ["errors", "#1", "rule"]) == "\"le\""
+    }
+}
+
+test "e2e: query constraint, path constraint and missing required header" {
+    provide { E2eNotes.Mem, E2eTags.Fixed, E2eRoot.Live, E2eRoot.Http.App, App(move e2e_spec()) } {
+        let q = http.call(.Get, "/notes?limit=99")
+        assert q.status == 422
+        assert e2e_at(e2e_body(q), ["errors", "#0", "loc", "#0"]) == "\"query\""
+        assert e2e_at(e2e_body(q), ["errors", "#0", "rule"]) == "\"le\""
+        let t = http.call(.Get, "/notes?limit=abc")
+        assert t.status == 422
+        assert e2e_at(e2e_body(t), ["errors", "#0", "rule"]) == "\"type\""
+        let p = http.call(.Get, "/notes/0")
+        assert p.status == 422
+        assert e2e_at(e2e_body(p), ["errors", "#0", "loc", "#0"]) == "\"path\""
+        let h = http.call(.Get, "/whoami")
+        assert h.status == 422
+        assert e2e_at(e2e_body(h), ["errors", "#0", "rule"]) == "\"required\""
+        assert e2e_at(e2e_body(h), ["errors", "#0", "loc", "#0"]) == "\"header\""
+        assert http.call(.Get, "/whoami", "X-Token: me").status == 200
+    }
+}
+
+test "e2e: non-JSON content type answers 415" {
+    provide { E2eNotes.Mem, E2eTags.Fixed, E2eRoot.Live, E2eRoot.Http.App, App(move e2e_spec()) } {
+        let r = http.call(.Post, "/notes", "Content-Type: text/plain", "{\"title\":\"milk\"}")
+        assert r.status == 415
+        assert r.content_type.starts_with("application/problem+json")
+    }
+}
+
+test "e2e: unknown query keys are rejected only when enabled" {
+    provide { E2eNotes.Mem, E2eTags.Fixed, E2eRoot.Live, E2eRoot.Http.App, App(move e2e_spec()) } {
+        assert http.call(.Get, "/notes?bogus=1").status == 200
+    }
+    provide { E2eNotes.Mem, E2eTags.Fixed, E2eRoot.Live, E2eRoot.Http.App, App(move e2e_spec().forbid_unknown_query(true)) } {
+        let r = http.call(.Get, "/notes?bogus=1")
+        assert r.status == 422
+        assert e2e_at(e2e_body(r), ["errors", "#0", "rule"]) == "\"extra\""
+        assert http.call(.Get, "/notes?limit=3").status == 200
+    }
+}
+
+test "e2e: typed failures and hemotype.problem_with" {
+    provide { E2eNotes.Mem, E2eTags.Fixed, E2eRoot.Live, E2eRoot.Http.App, App(move e2e_spec()) } {
+        let t = http.call(.Post, "/notes", E2E_JSON, "{\"title\":\"taken\",\"priority\":2,\"tags\":[],\"kind\":\"Todo\"}")
+        assert t.status == 409
+        assert http.call(.Get, "/notes/8").status == 404
+        let b = http.call(.Get, "/whoami", "X-Token: bad")
+        assert b.status == 401
+        assert b.content_type.starts_with("application/problem+json")
+        assert b.header("WWW-Authenticate") == .Some("Bearer")
+        assert e2e_at(e2e_body(b), ["detail"]) == "\"bad token\""
+    }
+}
+
+test "e2e: unmatched routes answer problem+json" {
+    provide { E2eNotes.Mem, E2eTags.Fixed, E2eRoot.Live, E2eRoot.Http.App, App(move e2e_spec()) } {
+        let n = http.call(.Get, "/nope")
+        assert n.status == 404
+        assert n.content_type.starts_with("application/problem+json")
+        let m = http.call(.Delete, "/tags")
+        assert m.status == 405
+        assert m.content_type.starts_with("application/problem+json")
+        assert m.header("Allow") is .Some(_)
+    }
+}
+
+test "e2e: disabled routes and custom paths" {
+    let spec = e2e_spec().openapi_url("").health_url("/_h").ready_url("")
+    provide { E2eNotes.Mem, E2eTags.Fixed, E2eRoot.Live, E2eRoot.Http.App, App(move spec) } {
+        assert http.call(.Get, "/openapi.json").status == 404
+        assert http.call(.Get, "/health").status == 404
+        assert http.call(.Get, "/_h").status == 200
+    }
+}
+
+test "e2e: a broken spec answers 500 problem+json everywhere" {
+    let spec = e2e_spec()
+    spec.meta.models.push(ModelEntry { name: "E2eNote", schema_json: "{\"type\":\"string\"}" })
+    provide { E2eNotes.Mem, E2eTags.Fixed, E2eRoot.Live, E2eRoot.Http.App, App(move spec) } {
+        let r = http.call(.Get, "/tags")
+        assert r.status == 500
+        assert r.content_type.starts_with("application/problem+json")
+        assert !e2e_body(r).contains("E2eNote")
+        assert e2e_body(r).contains("not configured correctly")
+    }
+}
+
+test "run: openapi and routes text come from the served document" {
+    provide { E2eNotes.Mem, E2eTags.Fixed, E2eRoot.Live, E2eRoot.Http.App, App(move e2e_spec()) } {
+        let compact = openapi_text(false)
+        assert compact.starts_with("{\"openapi\":\"3.1.0\"")
+        let pretty = openapi_text(true)
+        assert pretty.contains("\n")
+        assert pretty.len() > compact.len()
+        let routes = routes_text()
+        assert routes.contains("GET /notes list\n")
+        assert routes.contains("POST /notes create_note\n")
+        assert routes.contains("GET /notes/{id} get\n")
+        assert routes.contains("GET /tags all\n")
+        assert !routes.contains("/internal")
+    }
+}

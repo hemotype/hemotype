@@ -1,0 +1,115 @@
+namespace hemotype
+
+/// Cross-origin policy for [[Cors]]. Build it fluently: `CorsConfig.new().allow_origin("https://a.dev")`.
+///
+/// An origin entry is an exact origin (`https://a.dev`), `*`, or a suffix rule with one star
+/// (`https://*.example.com`; the star must match a non-empty `[a-z0-9.-]` label). With `credentials`
+/// on, a `*` entry is ignored (it would reflect every origin): list origins explicitly. The `null`
+/// origin is never allowed through a wildcard. `Vary: Origin` is sent on every response when
+/// origin rules exist. An empty `headers` list reflects `Access-Control-Request-Headers`.
+pub struct CorsConfig {
+    pub origins: Vec<str> = [],
+    pub methods: Vec<str> = ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    pub headers: Vec<str> = [],
+    pub expose: Vec<str> = [],
+    pub credentials: bool = false,
+    pub max_age: Option<u64> = .None,
+}
+
+/// A policy that allows no origin (fail closed).
+pub fn CorsConfig.new() -> CorsConfig { CorsConfig {} }
+
+/// Allows one more origin (exact, `*`, or `https://*.example.com`).
+pub fn CorsConfig.allow_origin(move c: CorsConfig, origin: str) -> CorsConfig {
+    c.origins.push(origin.clone())
+    c
+}
+
+/// Replaces the allowed method list.
+pub fn CorsConfig.allow_methods(move c: CorsConfig, methods: Vec<str>) -> CorsConfig {
+    c.methods = methods.clone()
+    c
+}
+
+/// Allows one more request header on preflight (otherwise requested headers are reflected).
+pub fn CorsConfig.allow_header(move c: CorsConfig, name: str) -> CorsConfig {
+    c.headers.push(name.clone())
+    c
+}
+
+/// Exposes one more response header to browser scripts.
+pub fn CorsConfig.expose_header(move c: CorsConfig, name: str) -> CorsConfig {
+    c.expose.push(name.clone())
+    c
+}
+
+/// Turns credentialed requests on or off.
+pub fn CorsConfig.allow_credentials(move c: CorsConfig, on: bool) -> CorsConfig {
+    c.credentials = on
+    c
+}
+
+/// Sets how long (seconds) browsers may cache a preflight answer.
+pub fn CorsConfig.with_max_age(move c: CorsConfig, secs: u64) -> CorsConfig {
+    c.max_age = .Some(secs)
+    c
+}
+
+/// Value for `Access-Control-Allow-Origin`, or `None` when `origin` is not allowed.
+priv fn cors_allow_value(cfg: CorsConfig, origin: str) -> Option<str> {
+    for rule in cfg.origins {
+        if rule == "*" {
+            if cfg.credentials || origin == "null" { continue }
+            return .Some("*")
+        }
+        if mw_pattern_match(rule, origin) { return .Some(origin.clone()) }
+    }
+    .None
+}
+
+priv fn cors_join(items: Vec<str>) -> str {
+    let out = ""
+    for i in 0..items.len() {
+        if i > 0 { out.push(", ") }
+        out.push(items[i])
+    }
+    out
+}
+
+priv fn cors_vary(cfg: CorsConfig, move r: http.Response) -> http.Response {
+    if cfg.origins.len() > 0 { mw_vary(r, "Origin") } else { r }
+}
+
+priv fn cors_decorate(cfg: CorsConfig, move r: http.Response, allow: str) -> http.Response {
+    r = mw_with(r, "Access-Control-Allow-Origin", allow)
+    if cfg.credentials { r = mw_with(r, "Access-Control-Allow-Credentials", "true") }
+    r
+}
+
+/// CORS layer: answers preflight itself (204) and adds allow headers to simple requests.
+layer Cors(move cfg: CorsConfig): http.App needs { http.App } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        http.App.routes(mut b)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let origin = req.header("Origin") ?? ""
+        if origin.len() == 0 { return cors_vary(cfg, http.App.handle(mut req)) }
+        let allow = cors_allow_value(cfg, origin)
+        let preflight = req.head.method == .Options && req.header("Access-Control-Request-Method") is .Some(_)
+        if preflight {
+            let .Some(value) = allow else { return cors_vary(cfg, mw_problem(403, "cross-origin request not allowed")) }
+            let r = cors_decorate(cfg, http.Response.no_content(), value)
+            r = mw_with(r, "Access-Control-Allow-Methods", cors_join(cfg.methods))
+            let wanted = if cfg.headers.len() > 0 { cors_join(cfg.headers) } else { req.header("Access-Control-Request-Headers") ?? "" }
+            if wanted.len() > 0 { r = mw_with(r, "Access-Control-Allow-Headers", wanted) }
+            if cfg.max_age is .Some(secs) { r = mw_with(r, "Access-Control-Max-Age", mw_u64_str(secs)) }
+            return cors_vary(cfg, r)
+        }
+        let resp = cors_vary(cfg, http.App.handle(mut req))
+        let .Some(value) = allow else { return resp }
+        let out = cors_decorate(cfg, resp, value)
+        if cfg.expose.len() > 0 { out = mw_with(out, "Access-Control-Expose-Headers", cors_join(cfg.expose)) }
+        out
+    }
+}

@@ -1,0 +1,199 @@
+namespace hemotype
+
+/// Test work: "ok" succeeds; "flaky:N" fails N times then succeeds; "perm" fails with retry: false;
+/// "always" fails and asks for retries; "slow" holds its slot for 30 ms and tracks simultaneous runs.
+/// `calls` counts every attempt, `live`/`peak` the simultaneous runs, `log` the order of events.
+priv shareable service Probe {
+    fn calls() -> u64
+    fn peak() -> u64
+    fn note(s: str)
+    fn log() -> Vec<str>
+    fn enter() -> u64
+    fn leave()
+}
+
+priv layer Probe.Memory: Probe {
+    let n: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    let live: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    let top: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    let lines: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+    fn calls() -> u64 { n.load(std.sync.Ordering.SeqCst) }
+    fn peak() -> u64 { top.load(std.sync.Ordering.SeqCst) }
+    fn note(s: str) { lines.with { mut v => v.push(s.clone()) } }
+    fn log() -> Vec<str> { lines.with { mut v => v.clone() } }
+    fn enter() -> u64 {
+        let _ = n.fetch_add(1, std.sync.Ordering.SeqCst)
+        let now = live.fetch_add(1, std.sync.Ordering.SeqCst) + 1
+        let seen = top.load(std.sync.Ordering.SeqCst)
+        while now > seen {
+            let (_, swapped) = top.compare_exchange(seen, now, std.sync.Ordering.SeqCst, std.sync.Ordering.SeqCst)
+            if swapped { break }
+            seen = top.load(std.sync.Ordering.SeqCst)
+        }
+        now
+    }
+    fn leave() { let _ = live.fetch_sub(1, std.sync.Ordering.SeqCst) }
+}
+
+priv layer Work.Test: Work needs { Probe, std.tasks.Tasks } {
+    fn run(name: str, payload: str) fails { JobFailed } {
+        let attempt = Probe.enter()
+        defer Probe.leave()
+        Probe.note("run:$name")
+        if name == "slow" {
+            let _ = try std.tasks.sleep(std.time.Duration { ns: 30_000_000 })
+        }
+        if name == "perm" {
+            fail JobFailed { reason: "bad input", retry: false }
+        }
+        if name == "always" {
+            fail JobFailed { reason: "down", retry: true }
+        }
+        if name == "flaky" {
+            let want = std.num.parse_u64(payload) ?? 0
+            if Probe.calls() <= want {
+                fail JobFailed { reason: "try again", retry: true }
+            }
+        }
+        let _ = attempt
+    }
+}
+
+priv fn cfg0() -> JobsConfig {
+    JobsConfig.new().with_base_delay_ms(1).with_max_delay_ms(4).with_jitter(false)
+}
+
+test "inline: a successful job is Done after drain" {
+    provide { Probe.Memory, std.tasks.Tasks = std.tasks.PoolTasks, Work.Test, Jobs.Inline(cfg0()) } {
+        let id = Jobs.enqueue("ok", "")
+        assert id == 1
+        assert Jobs.status(id) == JobStatus.Queued
+        assert Jobs.drain() == 1
+        assert Jobs.status(id) == JobStatus.Done
+        assert Probe.calls() == 1
+        assert Jobs.status(99) == JobStatus.Unknown
+    }
+}
+
+test "inline: retry then success counts every attempt" {
+    provide { Probe.Memory, std.tasks.Tasks = std.tasks.PoolTasks, Work.Test, Jobs.Inline(cfg0()) } {
+        let id = Jobs.enqueue("flaky", "2")
+        assert Jobs.drain() == 1
+        assert Jobs.status(id) == JobStatus.Done
+        assert Probe.calls() == 3
+    }
+}
+
+test "inline: a job that keeps failing ends Failed after max_attempts" {
+    provide { Probe.Memory, std.tasks.Tasks = std.tasks.PoolTasks, Work.Test, Jobs.Inline(cfg0().with_max_attempts(4)) } {
+        let id = Jobs.enqueue("always", "")
+        assert Jobs.drain() == 1
+        assert Jobs.status(id) == JobStatus.Failed { reason: "down" }
+        assert Probe.calls() == 4
+    }
+}
+
+test "inline: retry false stops at the first attempt" {
+    provide { Probe.Memory, std.tasks.Tasks = std.tasks.PoolTasks, Work.Test, Jobs.Inline(cfg0()) } {
+        let id = Jobs.enqueue("perm", "")
+        let _ = Jobs.drain()
+        assert Jobs.status(id) == JobStatus.Failed { reason: "bad input" }
+        assert Probe.calls() == 1
+    }
+}
+
+test "backoff delays double, hit the cap and stay inside the jitter band" {
+    let c = JobsConfig.new().with_base_delay_ms(100).with_max_delay_ms(1000).with_jitter(false)
+    assert backoff_ms(c, 1, 0) == 100
+    assert backoff_ms(c, 2, 0) == 200
+    assert backoff_ms(c, 3, 0) == 400
+    assert backoff_ms(c, 4, 0) == 800
+    assert backoff_ms(c, 5, 0) == 1000
+    assert backoff_ms(c, 60, 0) == 1000
+    let j = c.with_jitter(true)
+    for e in 0..50 {
+        let d = backoff_ms(j, 3, e * 37)
+        assert d >= 200 && d <= 400
+    }
+    assert backoff_ms(j, 3, 1) != backoff_ms(j, 3, 2)
+}
+
+test "inline: a queued job can be cancelled, a finished one cannot" {
+    provide { Probe.Memory, std.tasks.Tasks = std.tasks.PoolTasks, Work.Test, Jobs.Inline(cfg0()) } {
+        let a = Jobs.enqueue("ok", "")
+        let b = Jobs.enqueue("ok", "")
+        assert Jobs.cancel(a)
+        assert Jobs.status(a) == JobStatus.Cancelled
+        let _ = Jobs.drain()
+        assert Jobs.status(b) == JobStatus.Done
+        assert !Jobs.cancel(b)
+        assert !Jobs.cancel(1234)
+        assert Probe.calls() == 1
+    }
+}
+
+test "inline: the queue limit refuses extra jobs with id 0" {
+    provide { Probe.Memory, std.tasks.Tasks = std.tasks.PoolTasks, Work.Test, Jobs.Inline(cfg0().with_queue_limit(2)) } {
+        assert Jobs.enqueue("ok", "") == 1
+        assert Jobs.enqueue("ok", "") == 2
+        assert Jobs.enqueue("ok", "") == 0
+        assert Jobs.drain() == 2
+        assert Jobs.enqueue("ok", "") == 3
+    }
+}
+
+test "pool: workers run jobs, retries wait out the backoff, drain waits for them" {
+    provide { Probe.Memory, std.tasks.Tasks = std.tasks.PoolTasks, Work.Test, Jobs.Pool(cfg0()) } {
+        scope {
+            let w = fork { run_jobs(cfg0().with_concurrency(2)) }
+            let a = Jobs.enqueue("flaky", "2")
+            let b = Jobs.enqueue("perm", "")
+            let _ = Jobs.drain()
+            assert Jobs.status(a) == JobStatus.Done
+            assert Jobs.status(b) == JobStatus.Failed { reason: "bad input" }
+            Jobs.stop()
+            w.join_ok()
+        }
+    }
+}
+
+test "pool: never more simultaneous jobs than the concurrency setting" {
+    provide { Probe.Memory, std.tasks.Tasks = std.tasks.PoolTasks, Work.Test, Jobs.Pool(cfg0()) } {
+        scope {
+            let w = fork { run_jobs(cfg0().with_concurrency(3)) }
+            for _i in 0..9 { let _ = Jobs.enqueue("slow", "") }
+            assert Jobs.drain() == 9
+            assert Probe.calls() == 9
+            assert Probe.peak() <= 3
+            assert Probe.peak() >= 2
+            Jobs.stop()
+            w.join_ok()
+        }
+    }
+}
+
+/// Handler that queues a job and records when it ran.
+@derive(http.Api)
+priv service Orders {
+    /// Places an order and queues a receipt.
+    @http.post(path: "/orders", status: 201)
+    fn place() -> str
+}
+
+priv layer Orders.Impl: Orders needs { Jobs, Probe } {
+    fn place() -> str {
+        let _ = Jobs.after_response("receipt", "")
+        Probe.note("handler")
+        "ok"
+    }
+}
+
+test "after_response: the job runs after the handler returned its response" {
+    provide { Probe.Memory, std.tasks.Tasks = std.tasks.PoolTasks, Work.Test, Jobs.Inline(cfg0()), Orders.Impl,
+        Orders.Http.App, AfterResponse } {
+        let r = http.call(http.Method.Post, "/orders")
+        assert r.status == 201u16
+        assert Probe.log() == ["handler", "run:receipt"]
+        assert Jobs.status(1) == JobStatus.Done
+    }
+}

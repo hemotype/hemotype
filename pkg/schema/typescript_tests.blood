@@ -1,0 +1,118 @@
+namespace hemotype.schema
+
+priv fn note_schema() -> hemotype.schema.Schema {
+    let o = hemotype.schema.Schema.object()
+    o.properties.push(hemotype.schema.Prop { name: "id", schema: hemotype.schema.Schema.integer(), required: true })
+    let n = hemotype.schema.Schema.string()
+    n.nullable = true
+    o.properties.push(hemotype.schema.Prop { name: "note", schema: n, required: false })
+    o
+}
+
+priv fn api() -> hemotype.schema.OpenApi {
+    let doc = hemotype.schema.OpenApi.new(hemotype.schema.Info.new("Notes", "1"))
+    let note = note_schema()
+    note.description = "A note."
+    doc.schemas.push(hemotype.schema.Named { name: "Note", schema: note })
+    let get = hemotype.schema.Operation.new("get", "/notes/{id}")
+    get.operation_id = "get_note"
+    get.parameters.push(hemotype.schema.Parameter.new("id", .Path, hemotype.schema.Schema.integer()))
+    let tags = hemotype.schema.Parameter.new("tag", .Query, hemotype.schema.Schema.array(hemotype.schema.Schema.string()))
+    get.parameters.push(tags)
+    let ok = hemotype.schema.ResponseDoc.new("200", "ok")
+    ok.content.push(hemotype.schema.Media.new("application/json", hemotype.schema.Schema.reference("Note")))
+    get.responses.push(ok)
+    doc.operations.push(get)
+    let post = hemotype.schema.Operation.new("post", "/notes")
+    post.operation_id = "createNote"
+    let body = hemotype.schema.RequestBody.new()
+    body.required = true
+    body.content.push(hemotype.schema.Media.new("application/json", hemotype.schema.Schema.reference("Note")))
+    post.request_body.push(body)
+    post.parameters.push(hemotype.schema.Parameter.new("X-Trace", .Header, hemotype.schema.Schema.string()))
+    let created = hemotype.schema.ResponseDoc.new("201", "made")
+    created.content.push(hemotype.schema.Media.new("application/json", hemotype.schema.Schema.reference("Note")))
+    post.responses.push(created)
+    doc.operations.push(post)
+    let list = hemotype.schema.Operation.new("get", "/notes")
+    list.operation_id = "listNotes"
+    list.responses.push(hemotype.schema.ResponseDoc.new("204", "none"))
+    doc.operations.push(list)
+    doc
+}
+
+test "ts_type primitives" {
+    assert hemotype.schema.ts_type(hemotype.schema.Schema.string()) == "string"
+    assert hemotype.schema.ts_type(hemotype.schema.Schema.integer()) == "number"
+    assert hemotype.schema.ts_type(hemotype.schema.Schema.number()) == "number"
+    assert hemotype.schema.ts_type(hemotype.schema.Schema.boolean()) == "boolean"
+    assert hemotype.schema.ts_type(hemotype.schema.Schema.new(.Null)) == "null"
+    assert hemotype.schema.ts_type(hemotype.schema.Schema.any()) == "unknown"
+}
+
+test "ts_type arrays, objects, maps, enums, unions, refs" {
+    assert hemotype.schema.ts_type(hemotype.schema.Schema.array(hemotype.schema.Schema.string())) == "string[]"
+    let n = hemotype.schema.Schema.integer()
+    n.nullable = true
+    assert hemotype.schema.ts_type(hemotype.schema.Schema.array(n)) == "(number | null)[]"
+    assert hemotype.schema.ts_type(note_schema()) == "{ id: number; note?: string | null }"
+    let m = hemotype.schema.Schema.object()
+    m.extra = .Typed
+    m.additional.push(hemotype.schema.Schema.integer())
+    assert hemotype.schema.ts_type(m) == "Record<string, number>"
+    let e = hemotype.schema.Schema.string()
+    e.enum_json = ["\"a\"", "\"b\""]
+    assert hemotype.schema.ts_type(e) == "\"a\" | \"b\""
+    let u = hemotype.schema.Schema.any()
+    u.any_of.push(hemotype.schema.Schema.string())
+    u.any_of.push(hemotype.schema.Schema.integer())
+    assert hemotype.schema.ts_type(u) == "string | number"
+    assert hemotype.schema.ts_type(hemotype.schema.Schema.reference("note_item")) == "NoteItem"
+}
+
+test "typescript names" {
+    assert hemotype.schema.ts_name("note_item") == "NoteItem"
+    assert hemotype.schema.ts_name("Note") == "Note"
+    assert hemotype.schema.ts_ident("get_note") == "getNote"
+    assert hemotype.schema.ts_ident("get-notes-by-id") == "getNotesById"
+    assert hemotype.schema.ts_ident("9lives") == "_9lives"
+}
+
+test "typescript ts_interfaces output" {
+    let t = hemotype.schema.ts_interfaces(api())
+    assert t == "/** A note. */\nexport interface Note {\n  id: number;\n  note?: string | null;\n}\n"
+}
+
+test "typescript ts_signature output" {
+    let doc = api()
+    assert hemotype.schema.ts_signature(doc.operations[0]) == "getNote(input: { id: number; tag?: string[] }): Promise<Note>"
+    assert hemotype.schema.ts_signature(doc.operations[1]) == "createNote(input: { \"X-Trace\"?: string; body: Note }): Promise<Note>"
+    assert hemotype.schema.ts_signature(doc.operations[2]) == "listNotes(): Promise<void>"
+}
+
+test "typescript ts_client_files output" {
+    let files = hemotype.schema.ts_client_files(api())
+    let names: Vec<str> = []
+    for f in files { names.push(f.0.clone()) }
+    assert names.contains("types.ts")
+    assert names.contains("client.ts")
+    assert names.contains("index.ts")
+    assert names.contains("ops/getNote.ts")
+    assert names.contains("ops/createNote.ts")
+    assert names.contains("ops/listNotes.ts")
+    assert names.len() == 6
+    for f in files {
+        if f.0 == "ops/getNote.ts" {
+            assert f.1.contains("encodeURIComponent")
+            assert f.1.contains("export async function getNote(client: ApiClient")
+            assert f.1.contains("import type { Note } from \"../types.js\"")
+        }
+        if f.0 == "client.ts" {
+            assert f.1.contains("class ProblemError")
+            assert f.1.contains("class ApiClient")
+        }
+        if f.0 == "index.ts" {
+            assert f.1.contains("export { getNote } from \"./ops/getNote.js\"")
+        }
+    }
+}

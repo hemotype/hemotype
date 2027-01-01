@@ -1,0 +1,133 @@
+/// WARNING: Blood crypto is unaudited. Signed session cookies use HMAC-SHA-256 from the `crypto`
+/// package. A signed cookie proves integrity only: it is not encrypted, so keep secrets out of it,
+/// and terminate TLS in nginx.
+namespace hemotype.auth
+
+/// `SameSite` attribute of a cookie.
+@derive(Copy, Eq, Show)
+pub enum SameSite {
+    Strict,
+    Lax,
+    None,
+}
+
+/// Attributes of the session cookie.
+@derive(Eq, Show)
+pub struct SessionCookie {
+    pub name: str
+    pub path: str
+    /// Lifetime in seconds; `0` makes a browser-session cookie (no `Max-Age`).
+    pub max_age: u64
+    pub http_only: bool
+    pub secure: bool
+    pub same_site: SameSite
+}
+
+/// A cookie named `name` with secure defaults: `Path=/`, `HttpOnly`, `Secure`, `SameSite=Lax`.
+pub fn SessionCookie.new(name: str) -> SessionCookie {
+    SessionCookie {
+        name: name.clone(), path: "/", max_age: 0, http_only: true, secure: true, same_site: .Lax,
+    }
+}
+
+/// Shortest secret accepted by sessions and Digest nonces (as for `sign_hs256`).
+pub const MIN_SECRET_BYTES: u64 = 32
+
+priv const LABEL_SESSION: str = "hemotype.session"
+priv const LABEL_DIGEST_NONCE: str = "hemotype.digest-nonce"
+
+priv fn signature_text(label: str, exp: u64, value: str, secret: str) -> str needs { crypto.Crypto } fails { crypto.Error } {
+    if secret.len() < MIN_SECRET_BYTES { fail crypto.Error.InvalidKeyLength }
+    let message = label.clone()
+    message.push("\n")
+    message.push_u64(exp)
+    message.push("\n")
+    message.push(value)
+    let tag = crypto.hmac.sha256(secret, message)?
+    std.enc.base64_str(tag, .UrlNoPad)
+}
+
+priv fn sign_labeled(label: str, value: str, secret: str, expires_at: u64) -> str needs { crypto.Crypto } fails { crypto.Error } {
+    let sig = signature_text(label, expires_at, value, secret)?
+    "${value}.${expires_at}.${sig}"
+}
+
+priv fn unsign_labeled(label: str, signed: str, secret: str, now: u64) -> Option<str> needs { crypto.Crypto } {
+    let dot = std.text.rfind(signed, ".") catch { std.NotFound => return .None }
+    let rest = signed[0..dot]
+    let given = signed[dot + 1..signed.len()]
+    let dot2 = std.text.rfind(rest, ".") catch { std.NotFound => return .None }
+    let value = rest[0..dot2]
+    let exp = std.text.parse_u64(rest[dot2 + 1..rest.len()]) catch { std.Malformed { .. } | std.Overflow { .. } => return .None }
+    let want = match try signature_text(label, exp, value, secret) {
+        .Ok(w) => w,
+        .Err(_) => return .None,
+    }
+    if !std.crypto.ct_eq(want, given) { return .None }
+    if exp != 0 && now >= exp { return .None }
+    .Some(value.clone())
+}
+
+/// Returns `value.0.signature` for a session that never expires (see `sign_until`).
+pub fn sign(value: str, secret: str) -> str needs { crypto.Crypto } fails { crypto.Error } {
+    sign_until(value, secret, 0)?
+}
+
+/// Returns `value.<expiry>.<signature>`. `expires_at` is Unix seconds (`0` = never expires); the
+/// signature is the unpadded base64url HMAC-SHA-256 of `"hemotype.session\n<expiry>\n<value>"`,
+/// so the expiry cannot be edited and a MAC made for another purpose (a JWT, a bare HMAC of the
+/// value, a Digest nonce, which uses the label `hemotype.digest-nonce`) is not a session. `value`
+/// should already be cookie-safe (for example a `new_session_id()`). Fails `crypto.Error.InvalidKeyLength`
+/// when `secret` is shorter than `MIN_SECRET_BYTES` (32).
+pub fn sign_until(value: str, secret: str, expires_at: u64) -> str needs { crypto.Crypto } fails { crypto.Error } {
+    sign_labeled(LABEL_SESSION, value, secret, expires_at)?
+}
+
+/// Checks a string made by `sign_until` at time `now` (Unix seconds) and returns `value`, or `.None`
+/// when the shape is wrong, the secret is shorter than `MIN_SECRET_BYTES`, the signature does not
+/// match (constant time) or the expiry has passed (`now >= expires_at`).
+pub fn unsign_at(signed: str, secret: str, now: u64) -> Option<str> needs { crypto.Crypto } {
+    unsign_labeled(LABEL_SESSION, signed, secret, now)
+}
+
+/// Like `unsign_at` for sessions that never expire: a token signed with an expiry is refused.
+pub fn unsign(signed: str, secret: str) -> Option<str> needs { crypto.Crypto } {
+    let dot = std.text.rfind(signed, ".") catch { std.NotFound => return .None }
+    let rest = signed[0..dot]
+    let dot2 = std.text.rfind(rest, ".") catch { std.NotFound => return .None }
+    if rest[dot2 + 1..rest.len()] != "0" { return .None }
+    unsign_at(signed, secret, 0)
+}
+
+priv fn attributes(c: SessionCookie, mut out: str) {
+    out.push("; Path=")
+    out.push(c.path)
+    if c.http_only { out.push("; HttpOnly") }
+    if c.secure { out.push("; Secure") }
+    out.push("; SameSite=")
+    out.push(match c.same_site { .Strict => "Strict", .Lax => "Lax", .None => "None" })
+}
+
+/// The `Set-Cookie` header value that stores `value` in the cookie.
+pub fn set_cookie(c: SessionCookie, value: str) -> str {
+    let out = "${c.name}=${value}"
+    if c.max_age > 0 {
+        out.push("; Max-Age=")
+        out.push_u64(c.max_age)
+    }
+    attributes(c, mut out)
+    out
+}
+
+/// The `Set-Cookie` header value that makes the browser drop the cookie.
+pub fn clear_cookie(c: SessionCookie) -> str {
+    let out = "${c.name}=; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT"
+    attributes(c, mut out)
+    out
+}
+
+/// A fresh random session id: 32 random bytes as unpadded base64url (43 characters).
+pub fn new_session_id() -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let raw: Vec<u8> = std.sys.Random.bytes(32)?
+    std.enc.base64_str(raw, .UrlNoPad)
+}

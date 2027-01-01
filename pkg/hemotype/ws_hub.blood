@@ -1,0 +1,131 @@
+namespace hemotype
+
+/// Broadcast between WebSocket sessions through rooms. Sessions served by [[LivePool]] run on their own tasks, so
+/// the hub is a `shareable service`: a session takes an id with `open`, joins rooms, and in its receive loop
+/// (see [[ws_hub_flush]] and [[WebSocket.receive_within]]) sends what the other sessions published.
+pub shareable service WsHub {
+    /// A new session id (1 and up).
+    fn open() -> u64
+    /// Removes the session from every room and drops its queue.
+    fn close(session: u64)
+    /// Adds the session to `room` (idempotent).
+    fn join(session: u64, room: str)
+    /// Removes the session from `room`.
+    fn leave(session: u64, room: str)
+    /// Queues `text` for every session in `room` except `except` (0 = nobody is excluded); answers how many sessions it was queued for.
+    fn publish(room: str, text: str, except: u64) -> u64
+    /// Takes (and clears) the texts queued for the session, oldest first.
+    fn take(session: u64) -> Vec<str>
+    /// Texts dropped for this session because its queue was full.
+    fn dropped(session: u64) -> u64
+    /// Sessions currently in `room`.
+    fn members(room: str) -> u64
+}
+
+priv struct WsHubState {
+    next: u64,
+    rooms: Map<str, Vec<u64>>,
+    queues: Map<u64, Vec<str>>,
+    drops: Map<u64, u64>,
+}
+
+priv fn wsh_state() -> WsHubState {
+    WsHubState { next: 0, rooms: Map.new(), queues: Map.new(), drops: Map.new() }
+}
+
+priv fn wsh_open(st: std.sync.Mutex<WsHubState>) -> u64 {
+    st.with { mut s =>
+        s.next += 1
+        let id = s.next
+        let _ = s.queues.put(id, [])
+        let _ = s.drops.put(id, 0u64)
+        id
+    }
+}
+
+priv fn wsh_without(ids: Vec<u64>, session: u64) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in ids { if i != session { out.push(i) } }
+    out
+}
+
+priv fn wsh_leave_in(mut s: WsHubState, session: u64, room: str) {
+    let ids: Vec<u64> = s.rooms.get_cloned(room) ?? []
+    let _ = s.rooms.put(room.clone(), wsh_without(ids, session))
+}
+
+priv fn wsh_close(st: std.sync.Mutex<WsHubState>, session: u64) {
+    st.with { mut s =>
+        let names: Vec<str> = []
+        for k in s.rooms.keys() { names.push(k.clone()) }
+        for n in names { wsh_leave_in(mut s, session, n) }
+        let _ = s.queues.remove(session)
+        let _ = s.drops.remove(session)
+    }
+}
+
+priv fn wsh_join(st: std.sync.Mutex<WsHubState>, session: u64, room: str) {
+    st.with { mut s =>
+        if s.queues.get_view(session) is .None { return }
+        let ids: Vec<u64> = s.rooms.get_cloned(room) ?? []
+        for i in ids { if i == session { return } }
+        ids.push(session)
+        let _ = s.rooms.put(room.clone(), ids)
+    }
+}
+
+priv fn wsh_leave(st: std.sync.Mutex<WsHubState>, session: u64, room: str) {
+    st.with { mut s => wsh_leave_in(mut s, session, room) }
+}
+
+priv fn wsh_publish(st: std.sync.Mutex<WsHubState>, limit: u64, room: str, text: str, except: u64) -> u64 {
+    st.with { mut s =>
+        let ids: Vec<u64> = s.rooms.get_cloned(room) ?? []
+        let sent = 0u64
+        for id in ids {
+            if id == except { continue }
+            let q: Vec<str> = s.queues.get_cloned(id) ?? continue
+            let kept: Vec<str> = []
+            let skip = if q.len() >= limit && limit > 0 { q.len() + 1 - limit } else { 0u64 }
+            for i in skip..q.len() { kept.push(q[i].clone()) }
+            kept.push(text.clone())
+            if skip > 0 {
+                let d: u64 = s.drops.get_cloned(id) ?? 0
+                let _ = s.drops.put(id, d + skip)
+            }
+            let _ = s.queues.put(id, kept)
+            sent += 1
+        }
+        sent
+    }
+}
+
+priv fn wsh_take(st: std.sync.Mutex<WsHubState>, session: u64) -> Vec<str> {
+    st.with { mut s =>
+        let q: Vec<str> = s.queues.get_cloned(session) ?? []
+        if q.len() > 0 { let _ = s.queues.put(session, []) }
+        q
+    }
+}
+
+/// In-memory rooms. Each session queue holds at most `queue_limit` texts (at least 1); when it is full the OLDEST
+/// text is dropped and counted (`dropped`). Publishing never blocks, so a slow client cannot stall the others.
+layer WsHub.Memory(queue_limit: u64): WsHub {
+    let st: std.sync.Mutex<WsHubState> = std.sync.Mutex.new(wsh_state())
+
+    fn open() -> u64 { wsh_open(st) }
+    fn close(session: u64) { wsh_close(st, session) }
+    fn join(session: u64, room: str) { wsh_join(st, session, room) }
+    fn leave(session: u64, room: str) { wsh_leave(st, session, room) }
+    fn publish(room: str, text: str, except: u64) -> u64 { wsh_publish(st, queue_limit, room, text, except) }
+    fn take(session: u64) -> Vec<str> { wsh_take(st, session) }
+    fn dropped(session: u64) -> u64 { st.with { s => s.drops.get_cloned(session) ?? 0 } }
+    fn members(room: str) -> u64 { st.with { s => (s.rooms.get_cloned(room) ?? []).len() } }
+}
+
+/// Sends every text queued for `session` to the client; answers how many were sent.
+pub fn ws_hub_flush(mut ws: WebSocket, session: u64) -> u64 needs { WsHub, std.sys.Net, std.sys.Clock } {
+    let texts = WsHub.take(session)
+    for t in texts { ws.send_text(t) }
+    texts.len()
+}

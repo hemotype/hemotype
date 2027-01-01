@@ -1,0 +1,76 @@
+namespace hemotype.schema
+
+test "string with length and pattern" {
+    let s = hemotype.schema.Schema.string()
+    s.min_len = .Some(1)
+    s.max_len = .Some(280)
+    s.pattern = "^a+$"
+    assert s.to_json() == r#"{"type":"string","minLength":1,"maxLength":280,"pattern":"^a+$"}"#
+}
+
+test "nullable integer with bounds" {
+    let s = hemotype.schema.Schema.integer()
+    s.nullable = true
+    s.minimum = "0"
+    s.exclusive_maximum = "100"
+    assert s.to_json() == r#"{"type":["integer","null"],"minimum":0,"exclusiveMaximum":100}"#
+}
+
+test "object with required and forbid extra" {
+    let o = hemotype.schema.Schema.object()
+    o.properties.push(hemotype.schema.Prop { name: "id", schema: hemotype.schema.Schema.integer(), required: true })
+    o.properties.push(hemotype.schema.Prop { name: "note", schema: hemotype.schema.Schema.string(), required: false })
+    o.extra = .Forbid
+    assert o.to_json() == r#"{"type":"object","properties":{"id":{"type":"integer"},"note":{"type":"string"}},"required":["id"],"additionalProperties":false}"#
+}
+
+test "array of refs" {
+    let a = hemotype.schema.Schema.array(hemotype.schema.Schema.reference("Note"))
+    assert a.to_json() == r##"{"type":"array","items":{"$ref":"#/components/schemas/Note"}}"##
+}
+
+test "enum, const and default" {
+    let s = hemotype.schema.Schema.string()
+    s.enum_json = ["\"a\"", "\"b\""]
+    s.default_json = "\"a\""
+    assert s.to_json() == r#"{"type":"string","enum":["a","b"],"default":"a"}"#
+}
+
+test "typed map" {
+    let m = hemotype.schema.Schema.object()
+    m.extra = .Typed
+    m.additional.push(hemotype.schema.Schema.integer())
+    assert m.to_json() == r#"{"type":"object","additionalProperties":{"type":"integer"}}"#
+}
+
+test "any is empty" {
+    let a = hemotype.schema.Schema.any()
+    a.nullable = true
+    assert a.to_json() == "{}"
+}
+
+test "ref keeps only description" {
+    let r = hemotype.schema.Schema.reference("Note")
+    r.description = "the note"
+    r.title = "ignored"
+    assert r.to_json() == r##"{"$ref":"#/components/schemas/Note","description":"the note"}"##
+}
+
+test "flags, examples and extensions" {
+    let s = hemotype.schema.Schema.boolean()
+    s.title = "T"
+    s.examples_json = ["true"]
+    s.deprecated = true
+    s.read_only = true
+    s.extensions.push(("x-a", "1"))
+    assert s.to_json() == r#"{"title":"T","type":"boolean","examples":[true],"deprecated":true,"readOnly":true,"x-a":1}"#
+}
+
+test "anyOf, oneOf, items limits, unique" {
+    let s = hemotype.schema.Schema.array(hemotype.schema.Schema.string())
+    s.min_items = .Some(1)
+    s.max_items = .Some(3)
+    s.unique_items = true
+    s.any_of.push(hemotype.schema.Schema.integer())
+    assert s.to_json() == r#"{"type":"array","items":{"type":"string"},"anyOf":[{"type":"integer"}],"minItems":1,"maxItems":3,"uniqueItems":true}"#
+}

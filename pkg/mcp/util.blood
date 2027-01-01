@@ -1,0 +1,46 @@
+namespace hemotype.mcp
+
+priv fn is_unreserved(b: u8) -> bool {
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 45 || b == 46 || b == 95 || b == 126
+}
+
+/// Percent-encodes every byte that is not an RFC 3986 unreserved character.
+priv fn pct(s: str) -> str {
+    let out = ""
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if is_unreserved(b) {
+            out.push(s[i..i + 1])
+        } else {
+            out.push("%")
+            std.text.push_hex_u64_upper(mut out, b.to_u64(), 2)
+        }
+    }
+    out
+}
+
+priv fn upper_method(m: str) -> str {
+    let out = ""
+    for i in 0..m.len() { out.push_byte(std.text.ascii_upper(m.byte(i) & 127)) }
+    out
+}
+
+/// Whether `v` holds a control byte a header must never carry (everything below 0x20 except tab, and 0x7F).
+priv fn has_control_byte(v: str) -> bool {
+    for i in 0..v.len() {
+        let b = v.byte(i)
+        if (b < 32u8 && b != 9u8) || b == 127u8 { return true }
+    }
+    false
+}
+
+/// The value of header `name` in raw `Name: value` lines (case-insensitive name), if present.
+priv fn header_value(headers: str, name: str) -> Option<str> {
+    for line in std.text.lines(headers) {
+        let at = std.text.find(line, ":") ?? line.len()
+        if at < line.len() && std.text.eq_ignore_ascii_case(std.text.trim(line[0..at]), name) {
+            return .Some(std.text.trim(line[at + 1..line.len()]))
+        }
+    }
+    .None
+}

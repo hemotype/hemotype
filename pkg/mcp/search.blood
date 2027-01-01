@@ -1,0 +1,91 @@
+namespace hemotype.mcp
+
+priv fn query_words(q: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = ""
+    let low = std.text.lower(q)
+    for i in 0..low.len() {
+        let b = low.byte(i)
+        if is_unreserved(b) && b != 45 && b != 46 && b != 126 {
+            cur.push(low[i..i + 1])
+        } else if cur.len() > 0 {
+            out.push(cur.clone())
+            cur = ""
+        }
+    }
+    if cur.len() > 0 { out.push(cur.clone()) }
+    out
+}
+
+priv fn score(e: Entry, words: Vec<str>) -> u64 {
+    let op = e.op.clone()
+    let id = std.text.lower("${op.operation_id} ${e.tool.name}")
+    let summary = std.text.lower(op.summary)
+    let desc = std.text.lower(op.description)
+    let tags = std.text.lower(std.text.join(op.tags, " "))
+    let path = std.text.lower("${op.method} ${op.path}")
+    let total: u64 = 0
+    for w in words {
+        if id.contains(w) { total = total + 3 }
+        if summary.contains(w) { total = total + 2 }
+        if tags.contains(w) { total = total + 2 }
+        if path.contains(w) { total = total + 1 }
+        if desc.contains(w) { total = total + 1 }
+    }
+    total
+}
+
+priv fn op_schemas(op: hemotype.schema.Operation) -> Vec<str> {
+    let refs: Vec<str> = []
+    for p in op.parameters { collect_refs(p.schema, mut refs) }
+    for rb in op.request_body {
+        for m in rb.content { collect_refs(m.schema, mut refs) }
+    }
+    for r in op.responses {
+        for m in r.content { collect_refs(m.schema, mut refs) }
+    }
+    refs
+}
+
+/// The TypeScript interfaces of the components in `names` (and the ones they reference).
+priv fn types_text(doc: hemotype.schema.OpenApi, mut names: Vec<str>) -> str {
+    close_refs(doc, mut names)
+    let sub = doc.clone()
+    sub.schemas = []
+    for n in doc.schemas {
+        if names.contains(n.name.clone()) { sub.schemas.push(n.clone()) }
+    }
+    hemotype.schema.ts_interfaces(sub)
+}
+
+/// Runs the `search` tool: operations ranked by how many query words they match.
+priv fn search_text(doc: hemotype.schema.OpenApi, cfg: McpConfig, query: str, limit: u64) -> str {
+    let words = query_words(query)
+    let all = entries(doc, cfg)
+    let ranked: Vec<u64> = []
+    for i in 0..all.len() {
+        let s = score(all[i], words)
+        if s > 0 { ranked.push((1000000 - s) * 100000 + i) }
+    }
+    ranked.sort()
+    if ranked.len() == 0 { return "No operation matches \"$query\". Try other keywords." }
+    let out = ""
+    let names: Vec<str> = []
+    let shown: u64 = 0
+    for key in ranked {
+        if shown < limit {
+            let e = all[key % 100000].clone()
+            shown = shown + 1
+            out.push("${shown}. ${e.tool.name}: ${upper_method(e.op.method)} ${e.op.path}\n")
+            out.push("   ${hemotype.schema.ts_signature(e.op)}\n")
+            if e.op.summary != "" { out.push("   ${e.op.summary}\n") }
+            for n in op_schemas(e.op) {
+                if !names.contains(n.clone()) { names.push(n.clone()) }
+            }
+        }
+    }
+    let types = types_text(doc, mut names)
+    let head = "Found ${ranked.len()} operation(s), showing $shown. Call a tool by the name before the colon.\n\n"
+    if types == "" { return "$head$out" }
+    "$head${out}\nTypes:\n$types"
+}

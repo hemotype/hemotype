@@ -1,0 +1,76 @@
+namespace hemotype
+
+@derive(std.Json, Eq, Show)
+priv struct Contact {
+    email: Email,
+    site: Option<Url>,
+    id: Uuid,
+    born: Date,
+    seen: DateTime,
+    at: Time,
+    every: Duration,
+    price: Decimal,
+    blob: Base64,
+}
+
+test "rich types encode as plain JSON strings" {
+    let c = Contact {
+        email: Email.of("a@b.co"),
+        site: .Some(Url.of("https://x.dev")),
+        id: Uuid.of("123e4567-e89b-12d3-a456-426614174000"),
+        born: Date.of("2020-01-02"),
+        seen: DateTime.of("2020-01-02T03:04:05Z"),
+        at: Time.of("03:04:05"),
+        every: Duration.of("PT15M"),
+        price: Decimal.of("19.99"),
+        blob: Base64.of([104u8, 105u8, 33u8]),
+    }
+    let text = std.json.encode(c)
+    assert text == r#"{"email":"a@b.co","site":"https://x.dev","id":"123e4567-e89b-12d3-a456-426614174000","born":"2020-01-02","seen":"2020-01-02T03:04:05Z","at":"03:04:05","every":"PT15M","price":"19.99","blob":"aGkh"}"#
+    let back: Contact = std.json.decode(text)?
+    assert back == c
+}
+
+test "rich types decode from JSON strings and a missing option" {
+    let c: Contact = std.json.decode(r#"{"email":"e","id":"u","born":"d","seen":"s","at":"t","every":"p","price":"1","blob":"AAEC"}"#)?
+    assert c.site == .None
+    assert c.email.value == "e"
+    assert c.blob.bytes == [0u8, 1u8, 2u8]
+}
+
+test "rich types reject non strings" {
+    let r: Option<Email> = try std.json.decode("12")
+    assert r is .None
+}
+
+test "base64 round trip and errors" {
+    let b = Base64.of([0u8, 255u8, 128u8, 7u8])
+    let text = std.json.encode(b)
+    assert text == "\"AP+ABw==\""
+    let back: Base64 = std.json.decode(text)?
+    assert back == b
+    let empty: Base64 = std.json.decode("\"\"")?
+    assert empty.bytes.len() == 0
+    let bad: Option<Base64> = try std.json.decode("\"***\"")
+    assert bad is .None
+    let num: Option<Base64> = try std.json.decode("5")
+    assert num is .None
+}
+
+test "rich types: parse accepts valid text and rejects the rest" {
+    assert Email.parse("a@b.dev")?.value == "a@b.dev"
+    assert (try Email.parse("nope")) is .Err(_)
+    assert Uuid.parse("123e4567-e89b-12d3-a456-426614174000")?.value.len() == 36
+    assert (try Uuid.parse("123")) is .Err(_)
+    assert Date.parse("2026-12-31")?.value == "2026-12-31"
+    assert (try Date.parse("2026-13-45")) is .Err(_)
+    assert DateTime.parse("2026-12-31T10:00:00Z")?.value.len() > 0
+    assert (try DateTime.parse("yesterday")) is .Err(_)
+    assert Time.parse("10:30:00")?.value == "10:30:00"
+    assert Duration.parse("PT15M")?.value == "PT15M"
+    assert Decimal.parse("19.99")?.value == "19.99"
+    assert (try Decimal.parse("abc")) is .Err(_)
+    assert Url.parse("https://a.dev/x")?.value == "https://a.dev/x"
+    assert Base64.parse("aGk=")?.bytes == [104u8, 105u8]
+    assert (try Base64.parse("***")) is .Err(_)
+}

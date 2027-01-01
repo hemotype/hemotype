@@ -1,0 +1,137 @@
+namespace hemotype.docs
+
+/// Why a try-it request could not be built.
+@derive(Eq, Show)
+pub struct TryError { pub detail: str }
+
+/// A request ready to be sent: `target` is the path plus query string, `headers` holds one
+/// `Name: value` line per header.
+@derive(Eq, Show)
+pub struct TryRequest { pub method: str, pub target: str, pub headers: str, pub body: str }
+
+priv fn field_value(fields: Vec<(str, str)>, name: str) -> str {
+    for f in fields {
+        if f.0 == name { return f.1.clone() }
+    }
+    ""
+}
+
+priv fn encode(s: str) -> str {
+    let out = ""
+    std.enc.push_percent(mut out, s, .Component)
+    out
+}
+
+priv fn add_query(mut query: str, key: str, value: str) {
+    if query != "" { query.push("&") }
+    query.push("${encode(key)}=${encode(value)}")
+}
+
+priv fn try_has_control(v: str) -> bool {
+    for i in 0..v.len() {
+        let b = v.byte(i)
+        if (b < 32u8 && b != 9u8) || b == 127u8 { return true }
+    }
+    false
+}
+
+/// Builds the request of the operation named by the `operation` field. Path parameters are
+/// percent-encoded and required; empty optional fields are skipped; array parameters take a
+/// comma-separated value and repeat the key. A non-empty `token` adds `Authorization: Bearer` to
+/// secured operations only.
+pub fn try_request(doc: hemotype.schema.OpenApi, fields: Vec<(str, str)>, token: str) -> TryRequest fails { TryError } {
+    let key = field_value(fields, "operation")
+    let found: Option<hemotype.schema.Operation> = .None
+    for op in doc.operations {
+        if found is .None && op_key(op) == key { found = .Some(op.clone()) }
+    }
+    let .Some(op) = found else { fail TryError { detail: "unknown operation: ${key}" } }
+    let path = op.path.clone()
+    let query = ""
+    let header_lines: Vec<str> = []
+    let cookies: Vec<str> = []
+    if try_has_control(token) { fail TryError { detail: "the token contains a control character" } }
+    let body = std.text.trim(field_value(fields, "body"))
+    if body != "" { header_lines.push("Content-Type: application/json") }
+    if token != "" && !is_public(doc, op) { header_lines.push("Authorization: Bearer ${token}") }
+    for p in op.parameters {
+        let v = std.text.trim(field_value(fields, "p.${param_in_name(p.location)}.${p.name}"))
+        if try_has_control(v) || try_has_control(p.name) {
+            fail TryError { detail: "parameter ${p.name} contains a control character" }
+        }
+        if p.location == .Path {
+            if v == "." || v == ".." { fail TryError { detail: "path parameter ${p.name} must not be . or .." } }
+            if v == "" { fail TryError { detail: "missing path parameter: ${p.name}" } }
+            path = std.text.replace(path, "{${p.name}}", encode(v))
+        } else if v != "" {
+            if p.location == .Query {
+                if p.schema.kind == .Array {
+                    for part in std.text.split(v, ",") {
+                        let t = std.text.trim(part)
+                        if t != "" { add_query(mut query, p.name, t) }
+                    }
+                } else {
+                    add_query(mut query, p.name, v)
+                }
+            } else if p.location == .Header {
+                header_lines.push("${p.name}: ${v}")
+            } else {
+                if std.text.contains(v, ";") { fail TryError { detail: "cookie ${p.name} must not contain ;" } }
+                cookies.push("${p.name}=${v}")
+            }
+        }
+    }
+    if cookies.len() > 0 { header_lines.push("Cookie: ${std.text.join(cookies, "; ")}") }
+    let target = if query == "" { path } else { "${path}?${query}" }
+    TryRequest { method: upper(op.method), target: target, headers: std.text.join(header_lines, "\n"), body: body }
+}
+
+priv fn path_matches(template: str, actual: str) -> bool {
+    let a = std.text.split(template, "/")
+    let b = std.text.split(actual, "/")
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        let seg = a[i]
+        let is_param = std.text.starts_with(seg, "{") && std.text.ends_with(seg, "}")
+        if !is_param && seg != b[i] { return false }
+    }
+    true
+}
+
+priv fn request_curl(doc: hemotype.schema.OpenApi, cfg: DocsConfig, req: TryRequest) -> str {
+    let base = trim_slash(base_of(doc, cfg))
+    let url = if base == "" { "\"$$BASE_URL\"${sh_quote(req.target)}" } else { sh_quote("${base}${req.target}") }
+    let out = "curl -X ${req.method} ${url}"
+    for line in std.text.split(req.headers, "\n") {
+        if line != "" { out.push(" \\\n  -H ${sh_quote(line)}") }
+    }
+    if req.body != "" { out.push(" \\\n  -d ${sh_quote(req.body)}") }
+    out
+}
+
+priv fn status_text(status: u16) -> str {
+    if status < 300 { "ok" } else if status < 400 { "redirect" } else if status < 500 { "client error" } else { "server error" }
+}
+
+/// The page shown after a try-it submission: request line, curl equivalent, status, content type
+/// and the (pretty-printed when JSON) body, all escaped, with a link back to the operation.
+pub fn render_try_result(doc: hemotype.schema.OpenApi, cfg: DocsConfig, req: TryRequest, status: u16, content_type: str, body: str) -> str {
+    let q = std.text.find(req.target, "?") ?? req.target.len()
+    let only_path = req.target[0..q].clone()
+    let back = cfg.docs_path.clone()
+    for op in doc.operations {
+        if upper(op.method) == req.method && path_matches(op.path, only_path) { back = "${cfg.docs_path}#${op_anchor(op)}" }
+    }
+    let shown = pretty_json(body)
+    let kind = if std.text.starts_with(std.text.ascii_lower_str(content_type), "application/json") || std.text.contains(content_type, "+json") { "json" } else { "" }
+    let out = head_html("${cfg.title} - try-it result")
+    out.push("<body><main id=\"content\" style=\"max-width:56rem;margin:0 auto;padding:2rem 1rem\"><div class=\"try-result\">")
+    out.push("<p><a href=\"${attr(back)}\">&larr; Back to the operation</a></p>")
+    out.push("<h1>Response</h1><p class=\"result-line\"><span class=\"st ${status_class("${status}")}\">${status}</span> ${esc(status_text(status))}</p>")
+    out.push("<h4>Request</h4><p>${method_badge(std.text.ascii_lower_str(req.method))} <code>${esc(req.target)}</code></p>")
+    out.push("<details class=\"panel\" open><summary>curl</summary>${code_block("shell", request_curl(doc, cfg, req))}</details>")
+    out.push("<h4>Content type</h4><p><code>${esc(content_type)}</code></p><h4>Body</h4>")
+    out.push(if kind == "json" { code_block("json", shown) } else { plain_block(body) })
+    out.push("</div></main></body></html>")
+    out
+}

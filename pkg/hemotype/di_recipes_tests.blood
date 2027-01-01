@@ -1,0 +1,326 @@
+namespace hemotype
+
+// Each test names a dependency-injection need and shows the Blood way to meet it. Dependencies are services;
+// "wiring" is the `provide { .. }` list of the root (here: the test).
+
+/// Small API used by the recipes.
+@derive(http.Api)
+priv service Shop {
+    /// Greets through the sub-dependency chain.
+    @http.get(path: "/hello")
+    fn hello() -> str
+    /// Second route, used to show per-route wrapping layers.
+    @http.get(path: "/admin")
+    fn admin() -> str
+}
+
+priv service Clock2 {
+    fn label() -> str
+}
+
+priv layer Clock2.Fixed: Clock2 {
+    fn label() -> str { "t0" }
+}
+
+/// Need: sub-dependencies. `Greeter` needs `Clock2`; the route layer needs `Greeter`.
+priv service Greeter {
+    fn greet() -> str
+}
+
+priv layer Greeter.Impl: Greeter needs { Clock2 } {
+    fn greet() -> str { "hello@${Clock2.label()}" }
+}
+
+priv layer Shop.Impl: Shop needs { Greeter } {
+    fn hello() -> str { Greeter.greet() }
+    fn admin() -> str { "admin" }
+}
+
+test "recipe: sub-dependencies (a layer that needs another service)" {
+    provide { Clock2.Fixed, Greeter.Impl, Shop.Impl, Shop.Http.App } {
+        let r = http.call(http.Method.Get, "/hello")
+        assert r.status == 200u16
+        assert r.body == http.Body.Text("hello@t0")
+    }
+}
+
+/// Second API that reuses `Greeter`.
+@derive(http.Api)
+priv service Blog {
+    /// Greets from the blog.
+    @http.get(path: "/blog")
+    fn blog() -> str
+}
+
+priv layer Blog.Impl: Blog needs { Greeter } {
+    fn blog() -> str { "blog:${Greeter.greet()}" }
+}
+
+/// One root service that mounts both APIs, so they share one `Greeter` instance.
+@derive(http.Api)
+priv service Site {
+    /// Shop routes.
+    @http.mount(path: "/")
+    fn shop(mut r: http.At<Shop.Http.Routes>) -> http.Response
+    /// Blog routes.
+    @http.mount(path: "/")
+    fn blog(mut r: http.At<Blog.Http.Routes>) -> http.Response
+}
+
+priv layer Site.Impl: Site needs { Shop, Blog } {
+    fn shop(mut r: http.At<Shop.Http.Routes>) -> http.Response { Shop.Http.handle(mut r) }
+    fn blog(mut r: http.At<Blog.Http.Routes>) -> http.Response { Blog.Http.handle(mut r) }
+}
+
+test "recipe: a reusable dependency used by two services" {
+    provide { Clock2.Fixed, Greeter.Impl, Shop.Impl, Blog.Impl, Site.Impl, Site.Http.App } {
+        assert http.call(http.Method.Get, "/hello").body == http.Body.Text("hello@t0")
+        assert http.call(http.Method.Get, "/blog").body == http.Body.Text("blog:hello@t0")
+    }
+}
+
+/// Counter service whose layer keeps state in `let` fields.
+priv service Visits {
+    fn hit() -> u64
+}
+
+priv layer Visits.Counting: Visits {
+    let n: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    fn hit() -> u64 { n.fetch_add(1, std.sync.Ordering.SeqCst) + 1 }
+}
+
+priv layer Greeter.Counted: Greeter needs { Visits } {
+    fn greet() -> str { "visit ${Visits.hit()}" }
+}
+
+test "recipe: a class-like dependency with state (layer let fields)" {
+    provide { Visits.Counting, Greeter.Counted, Shop.Impl, Shop.Http.App } {
+        assert http.call(http.Method.Get, "/hello").body == http.Body.Text("visit 1")
+        assert http.call(http.Method.Get, "/hello").body == http.Body.Text("visit 2")
+    }
+}
+
+priv layer Greeter.Named(move who: str): Greeter {
+    fn greet() -> str { "hello $who" }
+}
+
+test "recipe: a parameterized dependency (layer with parameters)" {
+    provide { Greeter.Named("ada"), Shop.Impl, Shop.Http.App } {
+        assert http.call(http.Method.Get, "/hello").body == http.Body.Text("hello ada")
+    }
+    provide { Greeter.Named("grace"), Shop.Impl, Shop.Http.App } {
+        assert http.call(http.Method.Get, "/hello").body == http.Body.Text("hello grace")
+    }
+}
+
+/// Wrapping layer on the whole app: runs for every route.
+priv layer Stamp: http.App needs { http.App } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        http.App.routes(mut b)?
+    }
+    fn handle(mut req: http.Request) -> http.Response {
+        http.App.handle(mut req).with_header("X-Stamp", "1")
+    }
+}
+
+test "recipe: a global dependency (a wrapping layer on http.App applies to every route)" {
+    provide { Clock2.Fixed, Greeter.Impl, Shop.Impl, Shop.Http.App, Stamp } {
+        assert http.call(http.Method.Get, "/hello").header("X-Stamp") == .Some("1")
+        assert http.call(http.Method.Get, "/admin").header("X-Stamp") == .Some("1")
+    }
+}
+
+priv service Audit {
+    fn record(what: str)
+    fn entries() -> Vec<str>
+}
+
+priv layer Audit.Memory: Audit {
+    let lines: std.sync.Mutex<Vec<str>> = std.sync.Mutex.new([])
+    fn record(what: str) { lines.with { mut v => v.push(what.clone()) } }
+    fn entries() -> Vec<str> { lines.with { mut v => v.clone() } }
+}
+
+/// Wraps only `admin`: every other op passes straight through (`..`).
+priv layer Shop.Audited: Shop needs { Shop, Audit } {
+    fn admin() -> str {
+        Audit.record("admin")
+        Shop.admin()
+    }
+    ..
+}
+
+test "recipe: a side-effect dependency on one route (per-service wrapping layer)" {
+    provide { Clock2.Fixed, Greeter.Impl, Audit.Memory, Shop.Impl, Shop.Audited, Shop.Http.App } {
+        let _ = http.call(http.Method.Get, "/hello")
+        assert Audit.entries().len() == 0
+        let _ = http.call(http.Method.Get, "/admin")
+        assert Audit.entries() == ["admin"]
+    }
+}
+
+/// Reports API for the yield-style recipe.
+@derive(http.Api)
+priv service Reports {
+    /// Works.
+    @http.get(path: "/report/ok")
+    fn good() -> str fails { std.NotFound }
+    /// Fails inside the resource scope.
+    @http.get(path: "/report/missing")
+    fn missing() -> str fails { std.NotFound }
+}
+
+/// Yield-style dependency: opens a resource, runs `body` with it, and always closes it (`defer` runs on
+/// success and on failure). A plain function takes the closure (closures cannot name failures, so `body`
+/// answers `None` for "not found" and the function fails).
+priv fn with_connection(body: str -> Option<str>) -> str needs { Audit } fails { std.NotFound } {
+    Audit.record("open")
+    defer Audit.record("close")
+    let out = body("conn-1")
+    if out is .Some(v) { v } else { fail std.NotFound {} }
+}
+
+priv fn report_good() -> str needs { Audit } fails { std.NotFound } {
+    with_connection({ c => Option.Some("used $c") })?
+}
+
+priv fn report_missing() -> str needs { Audit } fails { std.NotFound } {
+    with_connection({ _c => Option.None })?
+}
+
+priv layer Reports.Impl: Reports needs { Audit } {
+    fn good() -> str fails { std.NotFound } { report_good()? }
+    fn missing() -> str fails { std.NotFound } { report_missing()? }
+}
+
+test "recipe: yield-style setup and cleanup (defer runs on success and on failure)" {
+    provide { Audit.Memory, Reports.Impl, Reports.Http.App } {
+        let ok = http.call(http.Method.Get, "/report/ok")
+        assert ok.status == 200u16
+        assert Audit.entries() == ["open", "close"]
+        let bad = http.call(http.Method.Get, "/report/missing")
+        assert bad.status == 404u16
+        assert Audit.entries() == ["open", "close", "open", "close"]
+    }
+}
+
+priv service Identity {
+    fn load() -> str
+}
+
+priv layer Identity.Counting: Identity needs { Visits } {
+    fn load() -> str { "user-${Visits.hit()}" }
+}
+
+priv fn greeting_for(who: str) -> str { "hi $who" }
+priv fn farewell_for(who: str) -> str { "bye $who" }
+
+priv fn both_messages() -> str needs { Identity } {
+    let who = Identity.load()
+    "${greeting_for(who)} / ${farewell_for(who)}"
+}
+
+priv service Gate {
+    fn ping() -> str
+}
+
+priv layer Gate.Impl: Gate needs { Identity } {
+    fn ping() -> str { both_messages() }
+}
+
+priv fn di_page() -> str needs { Gate } { Gate.ping() }
+
+test "recipe: per-request reuse (load once, pass the value down; one load per request)" {
+    provide { Visits.Counting, Identity.Counting, Gate.Impl } {
+        assert di_page() == "hi user-1 / bye user-1"
+        assert di_page() == "hi user-2 / bye user-2"
+        assert Visits.hit() == 3
+    }
+}
+
+/// Test override: the same wiring with one layer swapped.
+priv layer Greeter.Fake: Greeter {
+    fn greet() -> str { "fake" }
+}
+
+test "recipe: test override (swap a layer in provide)" {
+    provide { Clock2.Fixed, Greeter.Impl, Shop.Impl, Shop.Http.App } {
+        assert http.call(http.Method.Get, "/hello").body == http.Body.Text("hello@t0")
+    }
+    provide { Greeter.Fake, Shop.Impl, Shop.Http.App } {
+        assert http.call(http.Method.Get, "/hello").body == http.Body.Text("fake")
+    }
+}
+
+/// A slow shared resource (a connection pool, an upstream API) that records simultaneous users.
+priv shareable service Upstream {
+    fn call() -> u64
+    fn peak() -> u64
+}
+
+priv layer Upstream.Slow: Upstream needs { std.tasks.Tasks } {
+    let live: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    let top: std.sync.Atomic<u64> = std.sync.Atomic.new(0u64)
+    fn call() -> u64 {
+        let now = live.fetch_add(1, std.sync.Ordering.SeqCst) + 1
+        let seen = top.load(std.sync.Ordering.SeqCst)
+        while now > seen {
+            let (_, swapped) = top.compare_exchange(seen, now, std.sync.Ordering.SeqCst, std.sync.Ordering.SeqCst)
+            if swapped { break }
+            seen = top.load(std.sync.Ordering.SeqCst)
+        }
+        let _ = try std.tasks.sleep(std.time.Duration { ns: 20_000_000 })
+        let _ = live.fetch_sub(1, std.sync.Ordering.SeqCst)
+        now
+    }
+    fn peak() -> u64 { top.load(std.sync.Ordering.SeqCst) }
+}
+
+/// Max concurrency per dependency: a wrapping layer with a semaphore of `n` permits.
+priv layer Upstream.Limited(n: u64): Upstream needs { Upstream } {
+    let gate: std.sync.Semaphore = std.sync.Semaphore.new(n)
+    fn call() -> u64 { gate.with_permit(1, { => Upstream.call() }) }
+    ..
+}
+
+test "recipe: max concurrency per dependency (semaphore in a wrapping layer, proven with tasks)" {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, Upstream.Slow, Upstream.Limited(2) } {
+        std.tasks.for_n_unordered(8, 8, { _ => let _ = Upstream.call() })
+        assert Upstream.peak() <= 2
+        assert Upstream.peak() >= 1
+    }
+    provide { std.tasks.Tasks = std.tasks.PoolTasks, Upstream.Slow } {
+        std.tasks.for_n_unordered(8, 8, { _ => let _ = Upstream.call() })
+        assert Upstream.peak() > 2
+    }
+}
+
+/// A resource opened once at the root.
+priv service Pool2 {
+    fn id() -> u64
+}
+
+priv layer Pool2.Opened: Pool2 needs { Audit } {
+    let opened: u64 = open_pool()
+    defer pool_closed()
+    fn id() -> u64 { opened }
+}
+
+priv fn pool_closed() needs { Audit } { Audit.record("pool closed") }
+
+priv fn open_pool() -> u64 { 42 }
+
+priv layer Greeter.FromPool: Greeter needs { Pool2 } {
+    fn greet() -> str { "pool ${Pool2.id()}" }
+}
+
+test "recipe: lifespan resources are created once in the root and cleaned up with defer" {
+    provide { Audit.Memory } {
+        provide { Pool2.Opened, Greeter.FromPool, Shop.Impl, Shop.Http.App } {
+            assert http.call(http.Method.Get, "/hello").body == http.Body.Text("pool 42")
+            assert http.call(http.Method.Get, "/hello").body == http.Body.Text("pool 42")
+            assert Audit.entries().len() == 0
+        }
+        assert Audit.entries() == ["pool closed"]
+    }
+}

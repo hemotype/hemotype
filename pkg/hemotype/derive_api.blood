@@ -1,0 +1,678 @@
+namespace hemotype
+
+/// Operation-level documentation marker for `@derive(hemotype.Api)`:
+/// `@hemotype.op(tags: "notes,admin", deprecated: true, operation_id: "x", summary: "..",
+/// description: "..", hidden: true, response_description: "..", scopes: "notes:write")`.
+/// Blood 0.0.28 attributes carry strings, bools and integers only, so `tags` and `scopes` are
+/// comma-separated strings.
+pub trait op {}
+
+/// Parameter-level documentation marker, one per documented parameter:
+/// `@hemotype.param(q, description: "..", min_len: 3, ge: 1, pattern: "..", deprecated: true,
+/// hidden: true, example: "\"abc\"")`. The parameter is the first bare name, or `name: "q"`.
+pub trait param {}
+
+/// Extra documented response of an operation, repeatable:
+/// `@hemotype.response(status: 409, description: "..", model: "Conflict", media_type: "application/json")`.
+pub trait response {}
+
+/// Service-level documentation marker: `@hemotype.Api(tags: "notes,core", description: "..")`.
+/// `tags` is a comma-separated string (attributes carry no lists in Blood 0.0.28).
+pub trait Api {}
+
+/// `@derive(hemotype.ApiMeta)` on a service that also derives `http.Api`: emits
+/// `{T}.Api.meta() -> hemotype.ServiceMeta` with the models, errors and per-operation metadata that
+/// the OpenAPI document joins with `{T}.Http.contract()`.
+///
+/// Every user error type in a `fails { .. }` clause must derive `hemotype.Problem` (a compile error
+/// otherwise), and every user struct or enum in a body parameter or return type must derive
+/// `hemotype.Model`; so must a `@http.query_struct` model (its fields become the documented query
+/// parameters and are validated per field). Parameters bound with `@http.form`, `@http.raw_body` or
+/// `@http.request` are not models.
+@deriver(
+    derive_api_meta,
+    outputs: [
+        "struct {T}.Api",
+        "fn {T}.Api.meta",
+    ],
+    uses: [
+        op,
+        param,
+        response,
+        Api,
+        ModelEntry,
+        ErrorEntry,
+        OpMeta,
+        ServiceMeta,
+        std.Vec,
+        http.query_struct,
+        http.form,
+        http.raw_body,
+        http.request,
+        hemotype.internal.model_parts,
+        hemotype.internal.model_part,
+        hemotype.internal.models_union,
+        hemotype.internal.new_errors,
+        hemotype.internal.add_problem,
+        hemotype.internal.add_builtin_error,
+        hemotype.internal.new_ops,
+        hemotype.internal.op_meta,
+        hemotype.internal.op_text,
+        hemotype.internal.op_flag,
+        hemotype.internal.op_param,
+        hemotype.internal.param_text,
+        hemotype.internal.param_flag,
+        hemotype.internal.op_response,
+        hemotype.internal.response_text,
+        hemotype.internal.add_op,
+        hemotype.internal.service_meta,
+        hemotype.internal.service_text,
+    ],
+)
+pub trait ApiMeta {}
+
+priv fn dapi_split(csv: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for piece in std.text.split(csv, ",") {
+        let t: str = std.text.trim(piece)
+        if t.len() > 0u64 { out.push(t) }
+    }
+    out
+}
+
+pub fn hemotype.internal.models_union(parts: Vec<Vec<ModelEntry>>) -> Vec<ModelEntry> {
+    let out: Vec<ModelEntry> = []
+    for part in parts {
+        for e in part {
+            let seen: bool = for x in out { if x.name == e.name { break true } } else { false }
+            if !seen { out.push(e.clone()) }
+        }
+    }
+    out
+}
+
+pub fn hemotype.internal.new_errors() -> Vec<ErrorEntry> { Vec.new() }
+
+pub fn hemotype.internal.add_problem<T: Problem>(mut errs: Vec<ErrorEntry>) {
+    let e: ErrorEntry = Problem.entry<T>()
+    let seen: bool = for x in errs { if x.name == e.name { break true } } else { false }
+    if !seen { errs.push(e) }
+}
+
+pub fn hemotype.internal.add_builtin_error(mut errs: Vec<ErrorEntry>, name: str, status: u64, title: str) {
+    let seen: bool = for x in errs { if x.name == name { break true } } else { false }
+    if !seen {
+        errs.push(ErrorEntry { name: name.clone(), status: status.to_u16(), title: title.clone(), description: "" })
+    }
+}
+
+pub fn hemotype.internal.new_ops() -> Vec<OpMeta> { Vec.new() }
+
+pub fn hemotype.internal.op_meta(op: str) -> OpMeta {
+    OpMeta { op: op.clone() }
+}
+
+/// Sets one text field of an operation: `tags` and `scopes` take comma-separated lists.
+pub fn hemotype.internal.op_text(mut o: OpMeta, field: str, value: str) {
+    if field == "tags" {
+        o.tags = dapi_split(value)
+    } else if field == "scopes" {
+        o.scopes = dapi_split(value)
+    } else if field == "summary" {
+        o.summary = value.clone()
+    } else if field == "description" {
+        o.description = value.clone()
+    } else if field == "operation_id" {
+        o.operation_id = value.clone()
+    } else if field == "response_description" {
+        o.response_description = value.clone()
+    }
+}
+
+pub fn hemotype.internal.op_flag(mut o: OpMeta, field: str, on: bool) {
+    if field == "deprecated" {
+        o.deprecated = on
+    } else if field == "hidden" {
+        o.hidden = on
+    }
+}
+
+pub fn hemotype.internal.op_param(mut o: OpMeta, name: str) {
+    o.params.push(ParamMeta { name: name.clone() })
+}
+
+/// Sets a text field of the last parameter pushed by `op_param`.
+pub fn hemotype.internal.param_text(mut o: OpMeta, field: str, value: str) {
+    let last: u64 = o.params.len() - 1u64
+    if field == "description" {
+        o.params[last].description = value.clone()
+    } else if field == "title" {
+        o.params[last].title = value.clone()
+    } else if field == "schema_json" {
+        o.params[last].schema_json = value.clone()
+    } else if field == "example" {
+        o.params[last].examples_json.push(value.clone())
+    }
+}
+
+pub fn hemotype.internal.param_flag(mut o: OpMeta, field: str, on: bool) {
+    let last: u64 = o.params.len() - 1u64
+    if field == "deprecated" {
+        o.params[last].deprecated = on
+    } else if field == "hidden" {
+        o.params[last].hidden = on
+    }
+}
+
+pub fn hemotype.internal.op_response(mut o: OpMeta, status: u64) {
+    o.responses.push(ResponseMeta { status: status.to_u16() })
+}
+
+/// Sets a text field of the last response pushed by `op_response`.
+pub fn hemotype.internal.response_text(mut o: OpMeta, field: str, value: str) {
+    let last: u64 = o.responses.len() - 1u64
+    if field == "description" {
+        o.responses[last].description = value.clone()
+    } else if field == "model" {
+        o.responses[last].model = value.clone()
+    } else if field == "media_type" {
+        o.responses[last].media_type = value.clone()
+    }
+}
+
+pub fn hemotype.internal.add_op(mut ops: Vec<OpMeta>, move o: OpMeta) {
+    ops.push(o)
+}
+
+pub fn hemotype.internal.service_meta(name: str, models: Vec<ModelEntry>, errors: Vec<ErrorEntry>, ops: Vec<OpMeta>) -> ServiceMeta {
+    ServiceMeta { name: name.clone(), models: models.clone(), errors: errors.clone(), ops: ops.clone() }
+}
+
+/// Sets `tags` (comma-separated) or `description` of a service.
+pub fn hemotype.internal.service_text(mut m: ServiceMeta, field: str, value: str) {
+    if field == "tags" {
+        m.tags = dapi_split(value)
+    } else if field == "description" {
+        m.description = value.clone()
+    }
+}
+
+/// The user model type behind a parameter or return type, unwrapping `Option`, `Vec`,
+/// `http.With` and `std.Map` values.
+priv fn dapi_model_ty(s: std.meta.Schema, ty: std.meta.Ty) -> Option<std.meta.Ty> {
+    if std.meta.instance_item(s, ty, "std.Option") is .Some(inner) { return dapi_model_ty(s, inner) }
+    if std.meta.instance_item(s, ty, "std.Vec") is .Some(inner) { return dapi_model_ty(s, inner) }
+    match std.meta.ty_node(s, ty) {
+        std.meta.TyNode.Named { def, args } => {
+            let info = std.meta.def_info(s, def)
+            if (info.path == "http.With" || info.generic_path == "http.With") && args.len() > 0u64 {
+                return dapi_model_ty(s, args[0])
+            }
+            if (info.path == "std.Map" || info.generic_path == "std.Map") && args.len() == 2u64 {
+                return dapi_model_ty(s, args[1])
+            }
+            if info.generic_path.len() > 0u64 || mdl_skip_path(info.path) { return .None }
+            match info.shape {
+                std.meta.DefShape.Struct { .. } | std.meta.DefShape.Enum { .. } => .Some(ty),
+                _ => .None,
+            }
+        },
+        _ => .None,
+    }
+}
+
+priv fn mdl_skip_path(path: str) -> bool {
+    path.starts_with("std.") || path.starts_with("http.") || mdl_rich(path) is .Some(_)
+}
+
+priv fn dapi_has_attr_of(attrs: Vec<std.meta.Attr>, id: u64) -> Option<Vec<std.meta.AttrArg>> {
+    for a in attrs {
+        if a.by.id == id { return .Some(a.args.clone()) }
+    }
+    .None
+}
+
+priv fn dapi_param_keys() -> Vec<str> {
+    [
+        "name", "title", "description", "deprecated", "hidden", "example", "min_len", "max_len", "pattern", "format",
+        "ge", "gt", "le", "lt", "multiple_of", "min_items", "max_items", "unique",
+    ]
+}
+
+/// The JSON object text of the constraint keywords set on `m` (and its items), or `""`.
+priv fn mdl_extra(m: MSch) -> str {
+    let parts: Vec<str> = []
+    if m.format.len() > 0u64 { parts.push("\"format\":${dsup_quote(m.format)}") }
+    if m.min_len.len() > 0u64 { parts.push("\"minLength\":${m.min_len}") }
+    if m.max_len.len() > 0u64 { parts.push("\"maxLength\":${m.max_len}") }
+    if m.pattern.len() > 0u64 { parts.push("\"pattern\":${dsup_quote(m.pattern)}") }
+    if m.minimum.len() > 0u64 { parts.push("\"minimum\":${m.minimum}") }
+    if m.excl_min.len() > 0u64 { parts.push("\"exclusiveMinimum\":${m.excl_min}") }
+    if m.maximum.len() > 0u64 { parts.push("\"maximum\":${m.maximum}") }
+    if m.excl_max.len() > 0u64 { parts.push("\"exclusiveMaximum\":${m.excl_max}") }
+    if m.multiple_of.len() > 0u64 { parts.push("\"multipleOf\":${m.multiple_of}") }
+    if m.min_items.len() > 0u64 { parts.push("\"minItems\":${m.min_items}") }
+    if m.max_items.len() > 0u64 { parts.push("\"maxItems\":${m.max_items}") }
+    if m.unique { parts.push("\"uniqueItems\":true") }
+    if m.inner.len() > 0u64 {
+        let inner: str = mdl_extra(m.inner[0])
+        if inner.len() > 0u64 {
+            parts.push(if m.kind == "array" { "\"items\":${inner}" } else { "\"additionalProperties\":${inner}" })
+        }
+    }
+    if parts.len() == 0u64 { "" } else { "{${std.text.join(parts, ",")}}" }
+}
+
+/// The same node without the bounds and format its type implies, so only user constraints remain.
+priv fn mdl_bare(move m: MSch) -> MSch {
+    let inner: Vec<MSch> = []
+    for i in m.inner { inner.push(mdl_bare(i.clone())) }
+    MSch { format: "", encoding: "", minimum: "", maximum: "", nullable: false, inner, ..m }
+}
+
+priv struct DapiOpText {
+    priv summary: str,
+    priv description: str,
+}
+
+priv fn dapi_op_text(args: Vec<std.meta.AttrArg>, doc: str) -> DapiOpText fails { std.meta.Refused } {
+    let lines: Vec<str> = []
+    for line in std.text.lines(doc) {
+        let t: str = std.text.trim(line)
+        if t.len() > 0u64 { lines.push(t) }
+    }
+    let first: str = if lines.len() > 0u64 { lines[0].clone() } else { "" }
+    let rest: Vec<str> = []
+    for i in 1u64..lines.len() { rest.push(lines[i].clone()) }
+    DapiOpText {
+        summary: std.meta.attr_str(args, "summary", first)?,
+        description: std.meta.attr_str(args, "description", std.text.join(rest, " "))?,
+    }
+}
+
+/// Appends `f(mut target, field, value)` unless `value` is empty.
+priv fn dapi_text_step(mut b: std.meta.Builder, mut steps: Vec<std.meta.Step>, f: std.meta.Def, target: str, field: str, value: str) {
+    if value.len() > 0u64 {
+        let tl: std.meta.Expr = std.meta.local(mut b, target)
+        let fl: std.meta.Expr = std.meta.str_lit(mut b, field)
+        let vl: std.meta.Expr = std.meta.str_lit(mut b, value)
+        let call: std.meta.Expr = std.meta.fn_call(mut b, f, [std.meta.inout_arg(tl), std.meta.read_arg(fl), std.meta.read_arg(vl)])
+        steps.push(std.meta.Step.Do { expr: call })
+    }
+}
+
+/// Appends `f(mut target, field, true)`.
+priv fn dapi_flag_step(mut b: std.meta.Builder, mut steps: Vec<std.meta.Step>, f: std.meta.Def, target: str, field: str) {
+    let tl: std.meta.Expr = std.meta.local(mut b, target)
+    let fl: std.meta.Expr = std.meta.str_lit(mut b, field)
+    let on: std.meta.Expr = std.meta.bool_lit(mut b, true)
+    let call: std.meta.Expr = std.meta.fn_call(mut b, f, [std.meta.inout_arg(tl), std.meta.read_arg(fl), std.meta.read_arg(on)])
+    steps.push(std.meta.Step.Do { expr: call })
+}
+
+priv struct DapiGroup {
+    priv name: str,
+    priv args: Vec<std.meta.AttrArg>,
+}
+
+priv struct DapiResp {
+    priv status: i64,
+    priv description: str,
+    priv model: str,
+    priv media_type: str,
+}
+
+priv fn dapi_group_add(mut groups: Vec<DapiGroup>, name: str, arg: std.meta.AttrArg) {
+    for i in 0u64..groups.len() {
+        if groups[i].name == name {
+            groups[i].args.push(arg.clone())
+            return
+        }
+    }
+    groups.push(DapiGroup { name: name.clone(), args: [arg.clone()] })
+}
+
+/// Splits one `@hemotype.param(..)` into per-parameter groups of plain keys. Two spellings mix
+/// freely: `q, description: ".."` (one bare parameter name, plain keys) and `q_description: ".."`
+/// (the key prefixed by the parameter name, any number of parameters). Blood 0.0.28 refuses a
+/// repeated attribute on one operation, hence the prefixed form.
+priv fn dapi_param_groups(params: Vec<std.meta.ParamSig>, args: Vec<std.meta.AttrArg>, opname: str, mut groups: Vec<DapiGroup>) fails { std.meta.Refused } {
+    let known: Vec<str> = dapi_param_keys()
+    let bare: str = std.meta.attr_str(args, "name", "")?
+    if bare.len() == 0u64 {
+        for arg in args {
+            if !known.contains(arg.key) && bare.len() == 0u64 {
+                let is_param: bool = for p in params { if p.name == arg.key { break true } } else { false }
+                if is_param && arg.value is .Bool(_) { bare = arg.key.clone() }
+            }
+        }
+    }
+    for arg in args {
+        if arg.key == "name" || arg.key == bare {
+            // the name itself
+        } else if known.contains(arg.key) {
+            if bare.len() == 0u64 {
+                fail dsup_refuse(opname, "`@hemotype.param(.., ${arg.key}: ..)` needs a parameter name: `@hemotype.param(q, ..)`, `name: \"q\"` or `q_${arg.key}: ..`")
+            }
+            dapi_group_add(mut groups, bare, arg)
+        } else {
+            let placed: bool = false
+            for k in known {
+                if !placed && arg.key.ends_with("_${k}") {
+                    let prefix: str = arg.key[0u64..(arg.key.len() - k.len() - 1u64)].clone()
+                    let is_param: bool = for p in params { if p.name == prefix { break true } } else { false }
+                    if is_param {
+                        dapi_group_add(mut groups, prefix, std.meta.AttrArg { key: k.clone(), value: arg.value.clone() })
+                        placed = true
+                    }
+                }
+            }
+            if !placed {
+                fail dsup_refuse(opname, "`@hemotype.param` key `${arg.key}` is neither a documentation key nor `<parameter>_<key>`")
+            }
+        }
+    }
+}
+
+priv fn dapi_digits(text: str) -> Option<i64> {
+    if text.len() == 0u64 { return .None }
+    let bs: [u8] = text
+    let n: i64 = 0
+    for i in 0u64..bs.len() {
+        let c: u8 = bs[i]
+        if c < 48u8 || c > 57u8 { return .None }
+        n = n * 10 + (c - 48u8).to_i64()
+    }
+    .Some(n)
+}
+
+priv fn dapi_resp_slot(mut out: Vec<DapiResp>, status: i64) -> u64 {
+    for i in 0u64..out.len() {
+        if out[i].status == status { return i }
+    }
+    out.push(DapiResp { status, description: "", model: "", media_type: "" })
+    out.len() - 1u64
+}
+
+/// Reads one `@hemotype.response(..)`: plain keys (`status: 409, description: ".."`) and/or
+/// status-suffixed keys (`description_404: ".."`, `model_404: ".."`), so one attribute can
+/// document several responses.
+priv fn dapi_resp_groups(args: Vec<std.meta.AttrArg>, opname: str, mut out: Vec<DapiResp>) fails { std.meta.Refused } {
+    let plain: i64 = std.meta.attr_int(args, "status", 0)?
+    for arg in args {
+        let key: str = arg.key.clone()
+        let target: i64 = plain
+        let field: str = key.clone()
+        if key != "status" && key != "description" && key != "model" && key != "media_type" {
+            let cut: Option<u64> = for i in 0u64..key.len() { if key.byte(key.len() - 1u64 - i) == '_' { break .Some(key.len() - 1u64 - i) } } else { .None }
+            let found: bool = false
+            if cut is .Some(at) {
+                if dapi_digits(key[(at + 1u64)..key.len()]) is .Some(code) {
+                    field = key[0u64..at].clone()
+                    target = code
+                    found = true
+                }
+            }
+            if !found || (field != "description" && field != "model" && field != "media_type") {
+                fail dsup_refuse(opname, "`@hemotype.response` key `${key}` is not `status`, `description`, `model`, `media_type` or one of them suffixed with `_<status>`")
+            }
+        }
+        if field != "status" {
+            if target < 100 || target > 599 {
+                fail dsup_refuse(opname, "`@hemotype.response(${key}: ..)` needs `status:` between 100 and 599")
+            }
+            let slot: u64 = dapi_resp_slot(mut out, target)
+            let text: str = match arg.value {
+                std.meta.AttrValue.Str { value } => value,
+                _ => fail dsup_refuse(opname, "`@hemotype.response` key `${key}` must be a string"),
+            }
+            if field == "description" { out[slot].description = text.clone() }
+            if field == "model" { out[slot].model = text.clone() }
+            if field == "media_type" { out[slot].media_type = text.clone() }
+        }
+    }
+    if plain != 0 {
+        if plain < 100 || plain > 599 {
+            fail dsup_refuse(opname, "`@hemotype.response(status: ..)` must be between 100 and 599")
+        }
+        let _ = dapi_resp_slot(mut out, plain)
+    }
+}
+
+priv fn build_api_meta(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    let (ops, svc_attrs, svc_doc) = match info.shape {
+        std.meta.DefShape.Service { ops, attrs, doc, .. } => (ops, attrs, doc),
+        _ => fail dsup_refuse(info.name, "hemotype.Api can only be derived for a service"),
+    }
+    let u_op: std.meta.Def = std.meta.declared_use(s, "hemotype.op")?
+    let u_param: std.meta.Def = std.meta.declared_use(s, "hemotype.param")?
+    let u_response: std.meta.Def = std.meta.declared_use(s, "hemotype.response")?
+    let u_form: std.meta.Def = std.meta.declared_use(s, "http.form")?
+    let u_raw: std.meta.Def = std.meta.declared_use(s, "http.raw_body")?
+    let u_req: std.meta.Def = std.meta.declared_use(s, "http.request")?
+    let f_parts: std.meta.Def = std.meta.declared_use(s, "hemotype.internal.model_parts")?
+    let f_part: std.meta.Def = std.meta.declared_use(s, "hemotype.internal.model_part")?
+    let f_union: std.meta.Def = std.meta.declared_use(s, "hemotype.internal.models_union")?
+    let f_errs: std.meta.Def = std.meta.declared_use(s, "hemotype.internal.new_errors")?
+    let f_prob: std.meta.Def = std.meta.declared_use(s, "hemotype.internal.add_problem")?
+    let f_builtin: std.meta.Def = std.meta.declared_use(s, "hemotype.internal.add_builtin_error")?
+    let f_ops: std.meta.Def = std.meta.declared_use(s, "hemotype.internal.new_ops")?
+    let f_op: std.meta.Def = std.meta.declared_use(s, "hemotype.internal.op_meta")?
+    let f_otext: std.meta.Def = std.meta.declared_use(s, "hemotype.internal.op_text")?
+    let f_oflag: std.meta.Def = std.meta.declared_use(s, "hemotype.internal.op_flag")?
+    let f_oparam: std.meta.Def = std.meta.declared_use(s, "hemotype.internal.op_param")?
+    let f_ptext: std.meta.Def = std.meta.declared_use(s, "hemotype.internal.param_text")?
+    let f_pflag: std.meta.Def = std.meta.declared_use(s, "hemotype.internal.param_flag")?
+    let f_oresp: std.meta.Def = std.meta.declared_use(s, "hemotype.internal.op_response")?
+    let f_rtext: std.meta.Def = std.meta.declared_use(s, "hemotype.internal.response_text")?
+    let f_stext: std.meta.Def = std.meta.declared_use(s, "hemotype.internal.service_text")?
+    let f_addop: std.meta.Def = std.meta.declared_use(s, "hemotype.internal.add_op")?
+    let f_svc: std.meta.Def = std.meta.declared_use(s, "hemotype.internal.service_meta")?
+    let vec_def: std.meta.Def = std.meta.declared_use(s, "std.Vec")?
+    let me_def: std.meta.Def = std.meta.declared_use(s, "hemotype.ModelEntry")?
+    let ee_def: std.meta.Def = std.meta.declared_use(s, "hemotype.ErrorEntry")?
+    let om_def: std.meta.Def = std.meta.declared_use(s, "hemotype.OpMeta")?
+    let sm_def: std.meta.Def = std.meta.declared_use(s, "hemotype.ServiceMeta")?
+
+    let u_api: std.meta.Def = std.meta.declared_use(s, "hemotype.Api")?
+    let svc_args: Vec<std.meta.AttrArg> = []
+    for a in svc_attrs { if a.by.id == u_api.id { svc_args = a.args.clone() } }
+    dsup_check_keys(svc_args, ["tags", "description"], info.name, "on a service")?
+    let svc_tags: str = std.meta.attr_str(svc_args, "tags", "")?
+    let svc_desc: str = std.meta.attr_str(svc_args, "description", dsup_doc(svc_doc))?
+
+    let b: std.meta.Builder = std.meta.builder(s)
+    let me_ty: std.meta.Ty = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: me_def, args: [] })
+    let ee_ty: std.meta.Ty = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: ee_def, args: [] })
+    let om_ty: std.meta.Ty = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: om_def, args: [] })
+    let sm_ty: std.meta.Ty = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: sm_def, args: [] })
+    let row_ty: std.meta.Ty = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: vec_def, args: [me_ty] })
+    let parts_ty: std.meta.Ty = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: vec_def, args: [row_ty] })
+    let errs_ty: std.meta.Ty = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: vec_def, args: [ee_ty] })
+    let ops_ty: std.meta.Ty = std.meta.push_ty(mut b, std.meta.TyNode.Named { def: vec_def, args: [om_ty] })
+
+    let steps: Vec<std.meta.Step> = []
+    let model_calls: Vec<std.meta.Step> = []
+    let error_calls: Vec<std.meta.Step> = []
+    let op_steps: Vec<std.meta.Step> = []
+    let model_ids: Vec<u64> = []
+    let error_ids: Vec<u64> = []
+    let nest: MNest = MNest { tys: [], ids: [] }
+
+    let ops_new: std.meta.Expr = std.meta.fn_call(mut b, f_ops, [])
+    op_steps.push(std.meta.Step.Let { name: "ops", ty: ops_ty, value: ops_new })
+
+    for oi in 0u64..ops.len() {
+        let op = ops[oi]
+        let opname: str = op.sig.name.clone()
+        let op_args: Vec<std.meta.AttrArg> = []
+        let param_attrs: Vec<Vec<std.meta.AttrArg>> = []
+        let resp_attrs: Vec<Vec<std.meta.AttrArg>> = []
+        let seen_op: bool = false
+        for a in op.attrs {
+            if a.by.id == u_op.id {
+                if seen_op { fail dsup_refuse(opname, "duplicate `@hemotype.op(..)` on operation `${opname}`") }
+                seen_op = true
+                op_args = a.args.clone()
+            } else if a.by.id == u_param.id {
+                param_attrs.push(a.args.clone())
+            } else if a.by.id == u_response.id {
+                resp_attrs.push(a.args.clone())
+            }
+        }
+        dsup_check_keys(op_args, ["tags", "summary", "description", "operation_id", "deprecated", "hidden", "response_description", "scopes"], opname, "on `@hemotype.op`")?
+        let text: DapiOpText = dapi_op_text(op_args, op.doc)?
+        let var: str = "o${oi}"
+
+        let model_tys: Vec<std.meta.Ty> = []
+        for p in op.sig.params {
+            let skip: bool = false
+            for a in op.attrs {
+                if a.by.id == u_form.id || a.by.id == u_raw.id || a.by.id == u_req.id {
+                    for arg in a.args { if arg.key == p.name { skip = true } }
+                }
+            }
+            if !skip { model_tys.push(p.ty) }
+        }
+        model_tys.push(op.sig.return_type)
+        for t in model_tys {
+            if dapi_model_ty(s, t) is .Some(mt) {
+                let mdef: std.meta.Def = match std.meta.ty_node(s, mt) {
+                    std.meta.TyNode.Named { def, .. } => def,
+                    _ => s.target,
+                }
+                if !model_ids.contains(mdef.id) {
+                    model_ids.push(mdef.id)
+                    let pl: std.meta.Expr = std.meta.local(mut b, "parts")
+                    let call: std.meta.Expr = std.meta.push_expr(mut b, std.meta.ExprNode.Call { callee: f_part, type_args: [mt], has_member: false, member: "", args: [std.meta.inout_arg(pl)] })
+                    model_calls.push(std.meta.Step.Do { expr: call })
+                }
+            }
+        }
+
+        for ed in op.sig.fails {
+            let einfo = std.meta.def_info(s, ed)
+            if !error_ids.contains(ed.id) {
+                error_ids.push(ed.id)
+                let el: std.meta.Expr = std.meta.local(mut b, "errs")
+                if einfo.path == "std.NotFound" || einfo.path == "std.Malformed" {
+                    let nm: str = einfo.name.clone()
+                    let code: u64 = if einfo.path == "std.NotFound" { 404u64 } else { 400u64 }
+                    let ttl: str = reason(code.to_u16())
+                    let a1: std.meta.Expr = std.meta.str_lit(mut b, nm)
+                    let a2: std.meta.Expr = std.meta.u64_lit(mut b, code)
+                    let a3: std.meta.Expr = std.meta.str_lit(mut b, ttl)
+                    let call: std.meta.Expr = std.meta.fn_call(mut b, f_builtin, [std.meta.inout_arg(el), std.meta.read_arg(a1), std.meta.read_arg(a2), std.meta.read_arg(a3)])
+                    error_calls.push(std.meta.Step.Do { expr: call })
+                } else if !(einfo.path.starts_with("std.") || einfo.path.starts_with("http.")) {
+                    let et: std.meta.Ty = std.meta.named_ty(mut b, ed)
+                    let call: std.meta.Expr = std.meta.push_expr(mut b, std.meta.ExprNode.Call { callee: f_prob, type_args: [et], has_member: false, member: "", args: [std.meta.inout_arg(el)] })
+                    error_calls.push(std.meta.Step.Do { expr: call })
+                }
+            }
+        }
+
+        let l_op: std.meta.Expr = std.meta.str_lit(mut b, opname)
+        let mk: std.meta.Expr = std.meta.fn_call(mut b, f_op, [std.meta.read_arg(l_op)])
+        op_steps.push(std.meta.Step.Let { name: var.clone(), ty: om_ty, value: mk })
+        for key in ["tags", "operation_id", "response_description", "scopes"] {
+            dapi_text_step(mut b, mut op_steps, f_otext, var, key, std.meta.attr_str(op_args, key, "")?)
+        }
+        dapi_text_step(mut b, mut op_steps, f_otext, var, "summary", text.summary)
+        dapi_text_step(mut b, mut op_steps, f_otext, var, "description", text.description)
+        for key in ["deprecated", "hidden"] {
+            if std.meta.attr_bool(op_args, key)? { dapi_flag_step(mut b, mut op_steps, f_oflag, var, key) }
+        }
+
+        let groups: Vec<DapiGroup> = []
+        for pargs in param_attrs {
+            dapi_param_groups(op.sig.params, pargs, opname, mut groups)?
+        }
+        for g in groups {
+            let pname: str = g.name.clone()
+            let pargs: Vec<std.meta.AttrArg> = g.args.clone()
+            let pty: Option<std.meta.Ty> = for p in op.sig.params { if p.name == pname { break .Some(p.ty) } } else { .None }
+            let pt: std.meta.Ty = match pty {
+                .Some(t) => t,
+                .None => fail dsup_refuse(opname, "`@hemotype.param` names `${pname}`, which is not a parameter of `${opname}`"),
+            }
+            let m0: MSch = mdl_ty(s, pt, mut nest, "${opname}.${pname}")?
+            let fkeys: Vec<std.meta.AttrArg> = []
+            let field_keys: Vec<str> = mdl_field_keys()
+            for arg in pargs {
+                if field_keys.contains(arg.key) { fkeys.push(arg.clone()) }
+            }
+            let m1: MSch = mdl_apply(mdl_bare(move m0), fkeys, "", "${opname}.${pname}")?
+            let schema_json: str = mdl_extra(m1)
+            let example: str = std.meta.attr_str(pargs, "example", "")?
+            if example.len() > 0u64 { dsup_check_json(example, "${opname}.${pname}", "example")? }
+            let q_n: std.meta.Expr = std.meta.str_lit(mut b, pname)
+            let ol: std.meta.Expr = std.meta.local(mut b, var)
+            let call: std.meta.Expr = std.meta.fn_call(mut b, f_oparam, [std.meta.inout_arg(ol), std.meta.read_arg(q_n)])
+            op_steps.push(std.meta.Step.Do { expr: call })
+            dapi_text_step(mut b, mut op_steps, f_ptext, var, "title", std.meta.attr_str(pargs, "title", "")?)
+            dapi_text_step(mut b, mut op_steps, f_ptext, var, "description", std.meta.attr_str(pargs, "description", "")?)
+            dapi_text_step(mut b, mut op_steps, f_ptext, var, "schema_json", schema_json)
+            dapi_text_step(mut b, mut op_steps, f_ptext, var, "example", example)
+            for key in ["deprecated", "hidden"] {
+                if std.meta.attr_bool(pargs, key)? { dapi_flag_step(mut b, mut op_steps, f_pflag, var, key) }
+            }
+        }
+        let rgroups: Vec<DapiResp> = []
+        for rargs in resp_attrs {
+            dapi_resp_groups(rargs, opname, mut rgroups)?
+        }
+        for r in rgroups {
+            let r_s: std.meta.Expr = std.meta.u64_lit(mut b, r.status.to_u64())
+            let ol: std.meta.Expr = std.meta.local(mut b, var)
+            let call: std.meta.Expr = std.meta.fn_call(mut b, f_oresp, [std.meta.inout_arg(ol), std.meta.read_arg(r_s)])
+            op_steps.push(std.meta.Step.Do { expr: call })
+            dapi_text_step(mut b, mut op_steps, f_rtext, var, "description", r.description)
+            dapi_text_step(mut b, mut op_steps, f_rtext, var, "model", r.model)
+            dapi_text_step(mut b, mut op_steps, f_rtext, var, "media_type", r.media_type)
+        }
+        let ol2: std.meta.Expr = std.meta.local(mut b, "ops")
+        let ol3: std.meta.Expr = std.meta.local(mut b, var)
+        let add: std.meta.Expr = std.meta.fn_call(mut b, f_addop, [std.meta.inout_arg(ol2), std.meta.CallArg { convention: .Move, value: ol3 }])
+        op_steps.push(std.meta.Step.Do { expr: add })
+    }
+
+    let parts_new: std.meta.Expr = std.meta.fn_call(mut b, f_parts, [])
+    steps.push(std.meta.Step.Let { name: "parts", ty: parts_ty, value: parts_new })
+    for c in model_calls { steps.push(c.clone()) }
+    let parts_l: std.meta.Expr = std.meta.local(mut b, "parts")
+    let union_call: std.meta.Expr = std.meta.fn_call(mut b, f_union, [std.meta.read_arg(parts_l)])
+    steps.push(std.meta.Step.Let { name: "models", ty: row_ty, value: union_call })
+    let errs_new: std.meta.Expr = std.meta.fn_call(mut b, f_errs, [])
+    steps.push(std.meta.Step.Let { name: "errs", ty: errs_ty, value: errs_new })
+    for c in error_calls { steps.push(c.clone()) }
+    for c in op_steps { steps.push(c.clone()) }
+
+    let n_l: std.meta.Expr = std.meta.str_lit(mut b, info.name)
+    let m_l: std.meta.Expr = std.meta.local(mut b, "models")
+    let e_l: std.meta.Expr = std.meta.local(mut b, "errs")
+    let o_l: std.meta.Expr = std.meta.local(mut b, "ops")
+    let make: std.meta.Expr = std.meta.fn_call(mut b, f_svc, [
+        std.meta.read_arg(n_l), std.meta.read_arg(m_l), std.meta.read_arg(e_l), std.meta.read_arg(o_l),
+    ])
+    steps.push(std.meta.Step.Let { name: "meta", ty: sm_ty, value: make })
+    dapi_text_step(mut b, mut steps, f_stext, "meta", "tags", svc_tags)
+    dapi_text_step(mut b, mut steps, f_stext, "meta", "description", svc_desc)
+    let tail: std.meta.Expr = std.meta.local(mut b, "meta")
+    let body: std.meta.Expr = std.meta.seq(mut b, steps, tail)
+    let items: Vec<std.meta.Item> = [
+        std.meta.Item.Struct { name: "${info.name}.Api", fields: [] },
+        std.meta.Item.Fn { name: "${info.name}.Api.meta", params: [], return_type: sm_ty, needs: [], overflow: .Default, body },
+    ]
+    std.meta.DerivePlan.Items { types: b.types, pats: b.pats, exprs: b.exprs, items }
+}
+
+@budget(max_steps: 40000000)
+pub fn derive_api_meta(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try {
+        build_api_meta(s)?
+    } catch {
+        std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason },
+    }
+}

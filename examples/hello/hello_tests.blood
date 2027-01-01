@@ -1,0 +1,38 @@
+namespace hemotype_example_hello
+
+test "GET /hello answers the greeting" {
+    provide { Greeter.Impl, Greeter.Http.App, hemotype.App(move spec()) } {
+        let r = http.call(.Get, "/hello")
+        assert r.status == 200
+    }
+}
+
+test "POST /hello creates a greeting with 201" {
+    provide { Greeter.Impl, Greeter.Http.App, hemotype.App(move spec()) } {
+        let r = http.call(.Post, "/hello", "Content-Type: application/json", r#"{"name":"Ada"}"#)
+        assert r.status == 201
+        let body = match r.body { .Text(t) => t.clone(), _ => "" }
+        assert body.contains("Hello, Ada")
+        assert body.contains("\"length\":10")
+    }
+}
+
+test "POST /hello rejects an empty name with 422" {
+    provide { Greeter.Impl, Greeter.Http.App, hemotype.App(move spec()) } {
+        let r = http.call(.Post, "/hello", "Content-Type: application/json", r#"{"name":""}"#)
+        assert r.status == 422
+        assert r.content_type.starts_with("application/problem+json")
+    }
+}
+
+test "the App adds /health, /docs and /openapi.json" {
+    provide { Greeter.Impl, Greeter.Http.App, hemotype.App(move spec()) } {
+        assert http.call(.Get, "/health").status == 200
+        assert http.call(.Get, "/docs").status == 200
+        let doc = http.call(.Get, "/openapi.json")
+        assert doc.status == 200
+        let body = match doc.body { .Text(t) => t.clone(), _ => "" }
+        assert body.contains("Hello API")
+        assert body.contains("/hello")
+    }
+}

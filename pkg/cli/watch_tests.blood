@@ -1,0 +1,56 @@
+namespace hemotype.cli
+
+test "scan lists blood files recursively, skipping hidden and client folders" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("hemotype-cli")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        std.sys.write_text(std.path.join(root, "package.blood"), "Package {}")?
+        std.sys.write_text(std.path.join(root, "a.blood"), "namespace a")?
+        std.sys.write_text(std.path.join(root, "notes.md"), "x")?
+        std.sys.Fs.make_dir_all(std.path.join(root, "sub/deep"))?
+        std.sys.write_text(std.path.join(root, "sub/deep/b.blood"), "namespace b")?
+        std.sys.Fs.make_dir_all(std.path.join(root, ".hemotype"))?
+        std.sys.write_text(std.path.join(root, ".hemotype/c.blood"), "namespace c")?
+        std.sys.Fs.make_dir_all(std.path.join(root, "client"))?
+        std.sys.write_text(std.path.join(root, "client/d.blood"), "namespace d")?
+        let found = scan(root)
+        let names: Vec<str> = [f.0.clone() for f in found]
+        assert names == ["a.blood", "package.blood", "sub/deep/b.blood"]
+    }
+}
+
+test "scan feeds changed: edits and new files are noticed" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("hemotype-cli")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        std.sys.write_text(std.path.join(root, "a.blood"), "namespace a")?
+        let first = scan(root)
+        assert !changed(first, scan(root))
+        std.sys.write_text(std.path.join(root, "b.blood"), "namespace b")?
+        assert changed(first, scan(root))
+    }
+}
+
+test "inside_workspace walks up to a workspace listing examples" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("hemotype-cli")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        std.sys.write_text(std.path.join(root, "workspace.blood"), "Workspace { members: [\"pkg/*\", \"examples/*\"] }")?
+        std.sys.Fs.make_dir_all(std.path.join(root, "examples/a"))?
+        assert inside_workspace(std.path.join(root, "examples"))
+        assert inside_workspace(std.path.join(root, "examples/a"))
+    }
+}
+
+test "inside_workspace is false for a workspace without examples" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("hemotype-cli")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        std.sys.write_text(std.path.join(root, "workspace.blood"), "Workspace { members: [\"pkg/*\"] }")?
+        assert !inside_workspace(root)
+    }
+}

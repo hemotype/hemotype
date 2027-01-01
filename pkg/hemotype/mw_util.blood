@@ -1,0 +1,100 @@
+namespace hemotype
+
+/// Appends `name: value` to `r`.
+priv fn mw_with(move r: http.Response, name: str, value: str) -> http.Response {
+    r.with_added_header(name, value)
+}
+
+/// Whether the response already carries a header called `name`.
+priv fn mw_has(r: http.Response, name: str) -> bool {
+    r.header(name) is .Some(_)
+}
+
+/// Adds `Vary: <value>` without dropping existing `Vary` lines.
+priv fn mw_vary(move r: http.Response, value: str) -> http.Response {
+    r.with_added_header("Vary", value)
+}
+
+/// `application/problem+json` answer with the standard Hemotype shape.
+priv fn mw_problem(status: u16, detail: str) -> http.Response {
+    http.problem(status, detail)
+}
+
+/// Request header value or `""` when absent.
+priv fn mw_req_header(req: http.Request, name: str) -> str {
+    req.header(name) ?? ""
+}
+
+/// Splits a comma separated header value into trimmed, non-empty tokens.
+priv fn mw_tokens(value: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for part in std.text.split(value, ",") {
+        let t = std.text.trim(part)
+        if t.len() > 0 { out.push(t) }
+    }
+    out
+}
+
+/// Whether `value` (lowercase) matches `pattern`: exact, or `*.suffix` / `scheme://*.suffix`.
+priv fn mw_pattern_match(pattern: str, value: str) -> bool {
+    let p = std.text.lower(pattern)
+    let v = std.text.lower(value)
+    if p == v { return true }
+    let star = std.text.find(p, "*") ?? p.len()
+    if star == p.len() { return false }
+    let head = p[0..star].clone()
+    let tail = p[star + 1..p.len()].clone()
+    if v.len() < head.len() + tail.len() + 1 { return false }
+    if !std.text.starts_with(v, head) || !std.text.ends_with(v, tail) { return false }
+    mw_host_label_ok(v[head.len()..v.len() - tail.len()])
+}
+
+/// Whether the part captured by a `*` is non-empty and only `[a-z0-9.-]` (value is lowercase).
+priv fn mw_host_label_ok(s: str) -> bool {
+    if s.len() == 0 { return false }
+    for b in std.bytes.of_str(s).view_of() {
+        let ok = (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 46 || b == 45
+        if !ok { return false }
+    }
+    true
+}
+
+/// JSON string literal (quoted, escaped).
+priv fn mw_json_str(s: str) -> str {
+    std.json.encode(s)
+}
+
+/// Response body size in bytes.
+priv fn mw_body_len(r: http.Response) -> u64 {
+    r.body.len()
+}
+
+/// Seconds as a decimal string.
+priv fn mw_u64_str(n: u64) -> str {
+    "$n"
+}
+
+/// Owned copy of the matched route template (`""` when unmatched).
+priv fn mw_route(req: http.Request) -> str {
+    match req.route_pattern() {
+        .Some(p) => p.to_owned(),
+        .None => "",
+    }
+}
+
+/// Raw header block without the lines whose name (lowercase) is in `names`.
+priv fn mw_drop_headers(block: str, names: Vec<str>) -> str {
+    let out = ""
+    for line in std.text.split(block, "\n") {
+        let l = std.text.trim(line)
+        if l.len() == 0 { continue }
+        let colon = std.text.find(l, ":") ?? l.len()
+        let name = std.text.lower(std.text.trim(l[0..colon]))
+        let drop = false
+        for n in names { if n == name { drop = true } }
+        if drop { continue }
+        out.push(l)
+        out.push("\r\n")
+    }
+    out
+}

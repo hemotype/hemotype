@@ -1,0 +1,38 @@
+namespace report
+
+priv fn svg_bars() -> Vec<Bar> {
+    [
+        Bar { label: "a<b", series: "GET /health", value: 100.0 },
+        Bar { label: "a<b", series: "POST /hello", value: 50.0 },
+        Bar { label: "c", series: "GET /health", value: 25.0 },
+    ]
+}
+
+test "bar_chart is a standalone svg" {
+    let svg = bar_chart("Throughput", "req/s", svg_bars())
+    assert svg.starts_with("<svg xmlns=\"http://www.w3.org/2000/svg\"")
+    assert svg.contains("viewBox=\"0 0 760 ")
+    assert svg.contains("<title>")
+    assert svg.contains("<rect class=\"bg\"")
+    assert svg.ends_with("</svg>\n")
+}
+
+test "bar_chart draws one rect per bar and scales to 260" {
+    let svg = bar_chart("Throughput", "req/s", svg_bars())
+    assert svg.split("<rect class=\"bar\"").len() == 4
+    assert svg.contains("height=\"260\"")
+    assert svg.contains("height=\"130\"")
+}
+
+test "bar_chart escapes markup in labels" {
+    let svg = bar_chart("T & U", "req/s", svg_bars())
+    assert svg.contains("a&lt;b")
+    assert !svg.contains("a<b")
+    assert svg.contains("T &amp; U")
+}
+
+test "bar_chart handles no bars" {
+    let svg = bar_chart("Empty", "ms", [])
+    assert svg.contains("<rect class=\"bg\"")
+    assert !svg.contains("<rect class=\"bar\"")
+}

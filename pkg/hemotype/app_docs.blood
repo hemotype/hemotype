@@ -1,0 +1,132 @@
+namespace hemotype
+
+/// Name of the cookie that holds the token pasted into the docs page.
+pub const DOCS_TOKEN_COOKIE: str = "hemotype_docs_token"
+
+priv fn docs_config(spec: Spec) -> hemotype.docs.DocsConfig {
+    let c = spec.docs.clone()
+    if c.title.len() == 0 { c.title = spec.title.clone() }
+    c.try_it = spec.try_it
+    if spec.openapi_path.len() > 0 { c.openapi_path = spec.openapi_path.clone() }
+    if c.mcp_path.len() == 0 {
+        if spec.mcp is .Some(m) { c.mcp_path = m.path.clone() }
+    }
+    c
+}
+
+priv fn docs_routes(spec: Spec, mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    if !spec.docs_on { return }
+    let d = spec.docs.docs_path.clone()
+    if d.len() > 0 { b.add(.Get, d, ROUTE_DOCS)? }
+    if spec.docs.reference_path.len() > 0 { b.add(.Get, spec.docs.reference_path, ROUTE_REFERENCE)? }
+    if spec.docs.script && d.len() > 0 { b.add(.Get, "${d}/app.js", ROUTE_DOCS_JS)? }
+    if spec.try_it && d.len() > 0 {
+        b.add(.Post, "${d}/try", ROUTE_DOCS_TRY)?
+        b.add(.Post, "${d}/authorize", ROUTE_DOCS_AUTH)?
+    }
+}
+
+priv fn docs_front(spec: Spec, st: AppState, req: http.Request) -> Front {
+    let id = req.route_id
+    if id == ROUTE_DOCS { return Front.Done { resp: html(200, st.docs_html) } }
+    if id == ROUTE_REFERENCE { return Front.Done { resp: html(200, st.reference_html) } }
+    if id == ROUTE_DOCS_JS {
+        return Front.Done { resp: http.Response.text(200, hemotype.docs.script_js()).with_content_type("text/javascript; charset=utf-8") }
+    }
+    if docs_cross_site(req) { return Front.Done { resp: http.problem(403, "cross-site requests to the docs are refused") } }
+    let form = match try hemotype.multipart.parse_urlencoded(app_text(req.body_bytes()), hemotype.multipart.Limits.default()) {
+        .Ok(f) => f,
+        .Err(e) => return Front.Done { resp: http.problem(e.status(), e.message()) },
+    }
+    if id == ROUTE_DOCS_TRY { return docs_try(spec, st, req, form) }
+    docs_auth(spec, st, form)
+}
+
+/// True for a browser request that comes from another site: `Sec-Fetch-Site` other than `same-origin`/`none`, or an
+/// `Origin` whose host differs from `Host`. Requests with neither header (curl, scripts) are allowed.
+priv fn docs_cross_site(req: http.Request) -> bool {
+    if req.header("Sec-Fetch-Site") is .Some(site) {
+        let v = std.text.lower(std.text.trim(site))
+        return v != "same-origin" && v != "none"
+    }
+    if req.header("Origin") is .Some(origin) {
+        let at = std.text.find(origin, "://") ?? origin.len()
+        let rest = if at < origin.len() { origin[at + 3..origin.len()].clone() } else { origin.clone() }
+        return std.text.lower(rest) != std.text.lower(req.header("Host") ?? "")
+    }
+    false
+}
+
+priv fn docs_try(spec: Spec, st: AppState, req: http.Request, form: hemotype.multipart.Form) -> Front {
+    let fields: Vec<(str, str)> = []
+    for f in form.fields { fields.push((f.name.clone(), f.value.clone())) }
+    let token: str = hemotype.auth.cookie(req.header("Cookie") ?? "", DOCS_TOKEN_COOKIE) ?? ""
+    let tr = match try hemotype.docs.try_request(st.published, fields, token) {
+        .Ok(r) => r,
+        .Err(e) => return Front.Done { resp: http.problem(400, e.detail) },
+    }
+    let p = app_prepare_call(spec, st, tr)
+    Front.Run { p, after: After.Try { req: tr } }
+}
+
+priv fn docs_enc(s: str) -> str {
+    let out = ""
+    for i in 0..s.len() {
+        let b = std.text.byte(s, i)
+        let keep = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '.' || b == '_' || b == '~'
+        if keep {
+            out.push_byte(b & 127u8)
+        } else {
+            out.push("%")
+            std.text.push_hex_u64_upper(mut out, b.to_u64(), 2)
+        }
+    }
+    out
+}
+
+priv fn docs_auth(spec: Spec, st: AppState, form: hemotype.multipart.Form) -> Front {
+    let scheme: str = form.value("scheme") ?? ""
+    let token: str = form.value("token") ?? ""
+    for s in st.published.security_schemes {
+        if s.name == scheme && s.kind == "oauth2" && s.flows.len() > 0 && s.flows[0].kind == "password" {
+            let body = "grant_type=password&username=${docs_enc(form.value("username") ?? "")}&password=${docs_enc(form.value("password") ?? "")}"
+            let p = app_prepare_call(spec, st, hemotype.docs.TryRequest { method: "POST", target: s.flows[0].token_url.clone(), headers: "Content-Type: application/x-www-form-urlencoded\r\n", body })
+            return Front.Run { p, after: After.Authorize { scheme: scheme.clone() } }
+        }
+    }
+    Front.Done { resp: docs_cookie(spec, token) }
+}
+
+priv fn docs_cookie(spec: Spec, token: str) -> http.Response {
+    let back = redirect(spec.docs.docs_path, 303)
+    if token.len() == 0 { return delete_cookie(back, DOCS_TOKEN_COOKIE, spec.docs.docs_path) }
+    set_cookie(back, CookieSpec {
+        name: DOCS_TOKEN_COOKIE,
+        value: token.clone(),
+        path: spec.docs.docs_path.clone(),
+        secure: spec.docs_cookie_secure,
+        same_site: .Strict,
+    })
+}
+
+priv fn docs_access_token(text: str) -> Option<str> {
+    try {
+        let c = std.json.Cursor.new(std.bytes.of_str(text).view_of())
+        if c.opt_field("access_token")? is .Some(t) { return .Some(t.as_str()?) }
+        .None
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+}
+
+priv fn docs_authorized(spec: Spec, scheme: str, r: http.Response) -> http.Response {
+    let token = docs_access_token(app_body_text(r)) ?? ""
+    if r.status != 200 || token.len() == 0 {
+        return http.problem(401, "the token request failed with status ${r.status}")
+    }
+    docs_cookie(spec, token)
+}
+
+priv fn docs_result(spec: Spec, st: AppState, req: hemotype.docs.TryRequest, r: http.Response) -> http.Response {
+    html(200, hemotype.docs.render_try_result(st.published, docs_config(spec), req, r.status, r.content_type, app_body_text(r)))
+}

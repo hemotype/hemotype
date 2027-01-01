@@ -1,0 +1,4 @@
+namespace hemotype.schema
+
+/// Version of the Hemotype schema package.
+pub fn version() -> str { "0.1.0" }

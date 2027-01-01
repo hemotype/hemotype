@@ -1,0 +1,74 @@
+namespace hemotype
+
+priv fn vrt_doc() -> hemotype.schema.OpenApi fails { SpecError } {
+    build_validation_doc(e2e_spec())?
+}
+
+priv fn vrt_reg() -> hemotype.schema.Registry fails { SpecError } {
+    build_registry(e2e_spec())?
+}
+
+test "parts: query_pairs decodes keys, values and repeats" {
+    let p = query_pairs("a=1&b=x%20y&a=2&c&d=p+q")
+    assert p.len() == 5
+    assert p[0] == ("a", "1")
+    assert p[1] == ("b", "x y")
+    assert p[2] == ("a", "2")
+    assert p[3] == ("c", "")
+    assert p[4] == ("d", "p q")
+}
+
+test "parts: header_value is case-insensitive" {
+    assert header_value("Content-Type: text/plain\r\nX-A:  7 \r\n", "x-a") == .Some("7")
+    assert header_value("X-A: 1", "x-b") == .None
+    assert is_json_media("application/json; charset=utf-8")
+    assert is_json_media("application/problem+json")
+    assert !is_json_media("text/plain")
+}
+
+test "parts: match_operation finds templates and decodes path params" {
+    let doc = vrt_doc()?
+    let m = match_operation(doc, "get", "/notes/42")
+    assert m is .Some(_)
+    let found = m ?? fail std.NotFound {}
+    assert found.0.operation_id == "get"
+    assert found.1 == [("id", "42")]
+    assert match_operation(doc, "head", "/notes/42") is .Some(_)
+    assert match_operation(doc, "delete", "/notes/42") is .None
+    assert match_operation(doc, "get", "/nope") is .None
+    let hidden = match_operation(doc, "get", "/internal")
+    assert hidden is .Some(_)
+}
+
+test "parts: validate_parts reports every error at once" {
+    let doc = vrt_doc()?
+    let reg = vrt_reg()?
+    let found = match_operation(doc, "post", "/notes") ?? fail std.NotFound {}
+    let parts = RequestParts {
+        method: "post",
+        path: "/notes",
+        query: "",
+        headers: "Content-Type: application/json\r\n",
+        body: std.bytes.of_str("{\"title\":\"ab\",\"priority\":9,\"tags\":[\"ab\"],\"kind\":\"Bogus\"}"),
+    }
+    let errs = validate_parts(doc, reg, found.0, found.1, parts, ValidateOptions {})
+    assert errs.len() == 3
+    assert !unsupported_media(found.0, parts, true)
+    let bad = RequestParts { headers: "Content-Type: text/plain\r\n", ..parts }
+    assert unsupported_media(found.0, bad, true)
+    assert !unsupported_media(found.0, bad, false)
+}
+
+test "parts: empty required body and unknown query keys" {
+    let doc = vrt_doc()?
+    let reg = vrt_reg()?
+    let found = match_operation(doc, "post", "/notes") ?? fail std.NotFound {}
+    let none = RequestParts { method: "post", path: "/notes", query: "" }
+    let errs = validate_parts(doc, reg, found.0, found.1, none, ValidateOptions {})
+    assert errs.len() == 1
+    assert errs[0].rule == "required"
+    let list = match_operation(doc, "get", "/notes") ?? fail std.NotFound {}
+    let q = RequestParts { method: "get", path: "/notes", query: "limit=5&zzz=1&zzz=2" }
+    assert validate_parts(doc, reg, list.0, list.1, q, ValidateOptions {}).len() == 0
+    assert validate_parts(doc, reg, list.0, list.1, q, ValidateOptions { forbid_unknown_query: true }).len() == 2
+}

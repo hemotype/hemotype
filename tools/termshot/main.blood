@@ -1,0 +1,53 @@
+namespace termshot
+
+priv fn usage() -> str {
+    "usage: termshot <in.txt> <out.svg> [--title TEXT]\n"
+}
+
+/// Parses `[in, out, --title TEXT]`; `.None` when the arguments are wrong.
+priv fn parse_cli(args: Vec<str>) -> Option<(str, str, str)> {
+    let pos: Vec<str> = []
+    let title = "Terminal"
+    let i: u64 = 0
+    while i < args.len() {
+        if args[i] == "--title" {
+            if i + 1 >= args.len() {
+                return .None
+            }
+            title = args[i + 1].clone()
+            i = i + 2
+        } else {
+            pos.push(args[i].clone())
+            i = i + 1
+        }
+    }
+    if pos.len() != 2 {
+        return .None
+    }
+    .Some((pos[0].clone(), pos[1].clone(), title))
+}
+
+priv fn run_files(src: str, dst: str, title: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let r: Option<()> = try {
+        let text = std.sys.Fs.read_text(src)?
+        std.sys.Fs.write(dst, std.bytes.of_str(render(text, title)))?
+    }
+    if r is .None {
+        std.sys.Stdio.eprintln("termshot: cannot convert $src to $dst\n")
+        return 1u8
+    }
+    0u8
+}
+
+/// `termshot <in.txt> <out.svg> [--title TEXT]`: exit 0 on success, 2 on bad arguments, 1 on I/O errors.
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        match parse_cli(std.os.args()) {
+            .Some((src, dst, title)) => run_files(src, dst, title),
+            .None => {
+                std.sys.Stdio.eprintln(usage())
+                2u8
+            }
+        }
+    }
+}

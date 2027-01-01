@@ -1,0 +1,42 @@
+namespace hemotype
+
+/// Allowed `Host` values for [[TrustedHost]]: exact names or `*.example.com` (the star matches a non-empty `[a-z0-9.-]` label).
+pub struct HostConfig {
+    pub hosts: Vec<str> = [],
+}
+
+/// An empty list (every request is refused until hosts are added).
+pub fn HostConfig.new() -> HostConfig { HostConfig {} }
+
+/// Allows one more host (exact, or `*.example.com`; a port in the request is ignored).
+pub fn HostConfig.allow(move c: HostConfig, host: str) -> HostConfig {
+    c.hosts.push(host.clone())
+    c
+}
+
+/// Removes the `:port` suffix from a `Host` header value (IPv6 literals keep their brackets).
+priv fn host_without_port(host: str) -> str {
+    if std.text.starts_with(host, "[") {
+        let close = std.text.find(host, "]") ?? (host.len() - 1)
+        return host[0..close + 1].clone()
+    }
+    let colon = std.text.rfind(host, ":") ?? host.len()
+    host[0..colon].clone()
+}
+
+/// Refuses requests whose `Host` header is not in the allowed list (400 problem+json).
+layer TrustedHost(move cfg: HostConfig): http.App needs { http.App } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        http.App.routes(mut b)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let host = host_without_port(mw_req_header(req, "Host"))
+        let ok = false
+        for rule in cfg.hosts {
+            if host.len() > 0 && mw_pattern_match(rule, host) { ok = true }
+        }
+        if !ok { return mw_problem(400, "host not allowed") }
+        http.App.handle(mut req)
+    }
+}

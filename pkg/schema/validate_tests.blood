@@ -1,0 +1,192 @@
+namespace hemotype.schema
+
+priv fn person() -> hemotype.schema.Schema {
+    hemotype.schema.Schema.object().prop("name", hemotype.schema.Schema.string().min_len(1))
+}
+
+priv fn note() -> hemotype.schema.Schema {
+    hemotype.schema.Schema.object()
+        .prop("id", hemotype.schema.Schema.integer().ge("1"))
+        .prop("text", hemotype.schema.Schema.string().min_len(1).max_len(280))
+        .optional_prop("tags", hemotype.schema.Schema.array(hemotype.schema.Schema.string()).max_items(3).unique())
+        .optional_prop("note", hemotype.schema.Schema.string().nullable())
+        .optional_prop("author", hemotype.schema.Schema.reference("Person"))
+        .forbid_extra()
+}
+
+priv fn reg() -> hemotype.schema.Registry fails { hemotype.schema.SchemaConflict } {
+    let r = hemotype.schema.Registry.new()
+    r.add("Person", person())?
+    r
+}
+
+priv fn check(body: str) -> Vec<hemotype.schema.FieldError> fails { hemotype.schema.SchemaConflict } {
+    hemotype.schema.validate_json(note(), reg()?, "body", body)
+}
+
+priv fn rules(errs: Vec<hemotype.schema.FieldError>) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in errs {
+        out.push("${e.rule}@${e.field}")
+    }
+    out
+}
+
+test "valid body gives no errors" {
+    let errs = check(r#"{"id":3,"text":"hi","tags":["a","b"],"note":null,"author":{"name":"Ana"}}"#)?
+    assert errs.len() == 0
+}
+
+test "five different broken rules give exactly five errors" {
+    let errs = check(r#"{"id":0,"text":"","tags":["a","a"],"author":{},"zzz":1}"#)?
+    assert rules(errs) == ["ge@id", "min_len@text", "unique@tags", "required@author.name", "extra@zzz"]
+    assert errs[0].loc == ["body", "id"]
+    assert errs[0].input_json == "0"
+    assert errs[3].loc == ["body", "author", "name"]
+}
+
+test "missing required property" {
+    let errs = check(r#"{"text":"x"}"#)?
+    assert rules(errs) == ["required@id"]
+    assert errs[0].message == "is required"
+}
+
+test "length counts unicode scalar values" {
+    let s = hemotype.schema.Schema.string().max_len(5)
+    let ok = hemotype.schema.validate_json(s, hemotype.schema.Registry.new(), "body", "\"ñandú\"")
+    assert ok.len() == 0
+    let s4 = hemotype.schema.Schema.string().max_len(4)
+    let bad = hemotype.schema.validate_json(s4, hemotype.schema.Registry.new(), "body", "\"ñandú\"")
+    assert rules(bad) == ["max_len@"]
+    assert bad[0].message == "must have at most 4 characters"
+}
+
+test "malformed JSON gives one json error" {
+    let errs = check("{nope")?
+    assert errs.len() == 1
+    assert errs[0].rule == "json"
+    assert errs[0].loc == ["body"]
+}
+
+test "wrong type does not add constraint errors" {
+    let errs = check(r#"{"id":"x","text":5}"#)?
+    assert rules(errs) == ["type@id", "type@text"]
+    assert errs[0].message == "must be an integer"
+}
+
+test "integers accept whole numbers only" {
+    assert check(r#"{"id":3.0,"text":"a"}"#)?.len() == 0
+    assert rules(check(r#"{"id":3.5,"text":"a"}"#)?) == ["type@id"]
+}
+
+test "nested array index and null" {
+    let errs = check(r#"{"id":1,"text":"a","tags":["a",2,"b","c"],"note":null}"#)?
+    assert rules(errs) == ["max_items@tags", "type@tags[1]"]
+}
+
+test "unknown ref is a type error naming the schema" {
+    let s = hemotype.schema.Schema.reference("Ghost")
+    let errs = hemotype.schema.validate_json(s, hemotype.schema.Registry.new(), "body", "{}")
+    assert errs.len() == 1
+    assert errs[0].rule == "type"
+    assert std.text.contains(errs[0].message, "Ghost")
+}
+
+test "anyOf and oneOf unions" {
+    let any = hemotype.schema.Schema.any().any_of([hemotype.schema.Schema.string(), hemotype.schema.Schema.integer()])
+    let r = hemotype.schema.Registry.new()
+    assert hemotype.schema.validate_json(any, r, "body", "\"a\"").len() == 0
+    assert hemotype.schema.validate_json(any, r, "body", "4").len() == 0
+    let bad = hemotype.schema.validate_json(any, r, "body", "true")
+    assert rules(bad) == ["union@"]
+    let one = hemotype.schema.Schema.any().one_of([hemotype.schema.Schema.number(), hemotype.schema.Schema.integer()])
+    let two = hemotype.schema.validate_json(one, r, "body", "4")
+    assert rules(two) == ["union@"]
+    assert std.text.contains(two[0].message, "more than one")
+    assert hemotype.schema.validate_json(one, r, "body", "4.5").len() == 0
+}
+
+test "invalid regex is reported, valid regex is searched" {
+    let bad = hemotype.schema.Schema.string().matching("(")
+    let r = hemotype.schema.Registry.new()
+    let errs = hemotype.schema.validate_json(bad, r, "body", "\"abc\"")
+    assert rules(errs) == ["pattern@"]
+    assert std.text.contains(errs[0].message, "invalid")
+    let good = hemotype.schema.Schema.string().matching("^[a-z]+$")
+    assert hemotype.schema.validate_json(good, r, "body", "\"abc\"").len() == 0
+    assert rules(hemotype.schema.validate_json(good, r, "body", "\"ab1\"")) == ["pattern@"]
+}
+
+test "format, enum, bounds and multiple_of" {
+    let r = hemotype.schema.Registry.new()
+    let em = hemotype.schema.Schema.string().formatted("email")
+    assert rules(hemotype.schema.validate_json(em, r, "body", "\"nope\"")) == ["format@"]
+    let en = hemotype.schema.Schema.string().enumerate(["\"a\"", "\"b\""])
+    assert hemotype.schema.validate_json(en, r, "body", "\"a\"").len() == 0
+    assert rules(hemotype.schema.validate_json(en, r, "body", "\"c\"")) == ["enum@"]
+    let n = hemotype.schema.Schema.integer().ge("1").gt("1").le("9007199254740993").lt("9007199254740993").multiple_of("5")
+    let errs = hemotype.schema.validate_json(n, r, "body", "9007199254740993")
+    assert rules(errs) == ["lt@", "multiple_of@"]
+    let low = hemotype.schema.validate_json(n, r, "body", "0")
+    assert rules(low) == ["ge@", "gt@"]
+    let big = hemotype.schema.validate_json(n, r, "body", "9007199254740994")
+    assert rules(big) == ["le@", "lt@", "multiple_of@"]
+    let f = hemotype.schema.Schema.number().le("0.5")
+    assert rules(hemotype.schema.validate_json(f, r, "body", "0.75")) == ["le@"]
+    assert hemotype.schema.validate_json(f, r, "body", "0.3").len() == 0
+}
+
+test "typed map values and forbidden extras" {
+    let m = hemotype.schema.Schema.object().values(hemotype.schema.Schema.integer())
+    let errs = hemotype.schema.validate_json(m, hemotype.schema.Registry.new(), "body", r#"{"a":1,"b":"x"}"#)
+    assert rules(errs) == ["type@b"]
+}
+
+test "validate_param coerces and checks" {
+    let r = hemotype.schema.Registry.new()
+    let i = hemotype.schema.Schema.integer().ge("1")
+    assert hemotype.schema.validate_param(i, r, "query", "limit", ["10"]).len() == 0
+    let t = hemotype.schema.validate_param(i, r, "query", "limit", ["x"])
+    assert rules(t) == ["type@limit"]
+    assert t[0].loc == ["query", "limit"]
+    assert rules(hemotype.schema.validate_param(i, r, "query", "limit", ["0"])) == ["ge@limit"]
+    let b = hemotype.schema.Schema.boolean()
+    assert hemotype.schema.validate_param(b, r, "query", "on", ["YES"]).len() == 0
+    assert hemotype.schema.validate_param(b, r, "query", "on", ["Off"]).len() == 0
+    assert rules(hemotype.schema.validate_param(b, r, "query", "on", ["maybe"])) == ["type@on"]
+    let arr = hemotype.schema.Schema.array(hemotype.schema.Schema.integer()).max_items(2)
+    assert hemotype.schema.validate_param(arr, r, "query", "ids", ["1", "2"]).len() == 0
+    let many = hemotype.schema.validate_param(arr, r, "query", "ids", ["1", "2", "x"])
+    assert rules(many) == ["max_items@ids", "type@ids[2]"]
+    assert many[1].loc == ["query", "ids", "2"]
+    let en = hemotype.schema.Schema.string().enumerate(["\"open\"", "\"closed\""])
+    assert hemotype.schema.validate_param(en, r, "path", "state", ["open"]).len() == 0
+    assert rules(hemotype.schema.validate_param(en, r, "path", "state", ["nope"])) == ["enum@state"]
+    assert hemotype.schema.validate_param(i, r, "query", "limit", []).len() == 0
+    let miss = hemotype.schema.missing("query", "limit")
+    assert miss.rule == "required"
+    assert miss.field == "limit"
+}
+
+test "field_path and to_json" {
+    assert hemotype.schema.field_path(["body", "tags", "1", "name"]) == "tags[1].name"
+    assert hemotype.schema.field_path(["body"]) == ""
+    assert hemotype.schema.field_path(["query", "limit"]) == "limit"
+    let e = hemotype.schema.FieldError { loc: ["body", "tags", "1"], field: "tags[1]", rule: "type", message: "must be \"x\"", input_json: "5" }
+    assert e.to_json() == r#"{"loc":["body","tags",1],"field":"tags[1]","rule":"type","message":"must be \"x\"","input":5}"#
+    let n = hemotype.schema.missing("query", "q")
+    assert n.to_json() == r#"{"loc":["query","q"],"field":"q","rule":"required","message":"is required"}"#
+}
+
+test "problem_json is a 422 body that parses" {
+    let errs = check(r#"{"id":0,"text":""}"#)?
+    let body = hemotype.schema.problem_json(errs)
+    assert std.text.contains(body, "\"status\":422")
+    assert std.text.contains(body, "\"detail\":\"2 validation error(s)\"")
+    let v = std.json.Value.parse(body)?
+    let n = if v.get_view("errors") is .Some(list) { list.len() } else { 0u64 }
+    assert n == 2
+    let ty = if v.get_view("type") is .Some(t) { t.as_str() ?? "" } else { "" }
+    assert ty == "urn:hemotype:validation"
+
+}

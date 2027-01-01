@@ -1,0 +1,13 @@
+Package {
+    name: "hemotype_example_agent"
+    version: "0.1.0"
+    entry: "hemotype_example_agent.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio, .Tty]
+    deps: [
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "hemotype.auth", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "hemotype.mcp" }
+        Dep { name: "crypto", source: .Blood }
+        Dep { name: "hemotype", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio] }
+    ]
+}

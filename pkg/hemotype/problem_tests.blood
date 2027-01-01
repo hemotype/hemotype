@@ -1,0 +1,89 @@
+namespace hemotype
+
+/// The note already exists.
+@derive(Copy, Show, hemotype.Problem)
+@hemotype.Problem(status: 409, description: "Another note has this id.")
+priv struct Conflict { id: u64 }
+
+@derive(Show, hemotype.Problem)
+@hemotype.Problem(status: 418, title: "Short and stout")
+priv struct Teapot { why: str }
+
+@derive(Copy, Show, hemotype.Problem)
+@hemotype.Problem(status: 422)
+priv enum Rejected { Empty, TooLong { max: u64 } }
+
+@derive(Copy, Show, hemotype.Problem)
+priv struct Plain {}
+
+@derive(http.Api)
+priv service ProblemGate {
+    @http.get(path: "/ok/{id}")
+    fn ok(id: u64) -> u64 fails { Conflict }
+    @http.get(path: "/tea")
+    fn tea() -> u64 fails { Teapot }
+    @http.get(path: "/rej")
+    fn rej() -> u64 fails { Rejected }
+}
+
+layer ProblemGate.Impl: ProblemGate {
+    fn ok(id: u64) -> u64 fails { Conflict } {
+        if id == 0 { fail Conflict { id } }
+        id
+    }
+    fn tea() -> u64 fails { Teapot } { fail Teapot { why: "x" } }
+    fn rej() -> u64 fails { Rejected } { fail .TooLong { max: 3 } }
+}
+
+test "problem: the derived status reaches the HTTP response" {
+    provide { ProblemGate.Impl, ProblemGate.Http.App } {
+        let good = http.call(.Get, "/ok/5")
+        assert good.status == 200
+        let r = http.call(.Get, "/ok/0")
+        assert r.status == 409
+        assert r.content_type == "application/problem+json"
+        let t = http.call(.Get, "/tea")
+        assert t.status == 418
+        let q = http.call(.Get, "/rej")
+        assert q.status == 422
+    }
+}
+
+test "problem: entries carry status, title and description" {
+    let c = Conflict.Problem.entry()
+    assert c.name == "Conflict"
+    assert c.status == 409
+    assert c.title == "Conflict"
+    assert c.description == "Another note has this id."
+    let t = Teapot.Problem.entry()
+    assert t == ErrorEntry { name: "Teapot", status: 418, title: "Short and stout", description: "" }
+    let r = Rejected.Problem.entry()
+    assert r.title == "Unprocessable Content"
+    assert Problem.entry<Rejected>() == r
+    let p = Plain.Problem.entry()
+    assert p.status == 500
+    assert p.title == "Internal Server Error"
+}
+
+test "problem: the status impl answers http.Status directly" {
+    assert http.Status.status(Conflict { id: 1 }) == 409
+    assert http.Status.status(Rejected.Empty) == 422
+}
+
+test "reason phrases" {
+    assert reason(404u16) == "Not Found"
+    assert reason(503u16) == "Service Unavailable"
+    assert reason(299u16) == "Error"
+}
+
+/// Out of stock.
+/// Try again later.
+@derive(Copy, Show, hemotype.Problem)
+@hemotype.Problem(status: 503)
+priv struct Stock {}
+
+test "problem: description defaults to the doc comment" {
+    let e = Stock.Problem.entry()
+    assert e.description == "Out of stock. Try again later."
+    assert e.title == "Service Unavailable"
+}

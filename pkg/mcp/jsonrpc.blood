@@ -1,0 +1,72 @@
+namespace hemotype.mcp
+
+priv fn rpc_result(id: str, result: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":$result}"
+}
+
+priv fn rpc_error(id: str, code: i64, msg: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":$code,\"message\":${hemotype.schema.quote(msg)}}}"
+}
+
+priv fn rpc_error_data(id: str, code: i64, msg: str, data_json: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"error\":{\"code\":$code,\"message\":${hemotype.schema.quote(msg)},\"data\":$data_json}}"
+}
+
+/// Protocol versions this server answers, newest first.
+pub fn supported_versions() -> Vec<str> {
+    let v: Vec<str> = ["2026-07-28", "2025-11-25", "2025-06-18", "2025-03-26"]
+    v
+}
+
+priv fn is_initialize_version(v: str) -> bool {
+    v == "2025-11-25" || v == "2025-06-18" || v == "2025-03-26"
+}
+
+priv fn versions_json() -> str {
+    let parts: Vec<str> = []
+    for v in supported_versions() { parts.push(hemotype.schema.quote(v)) }
+    hemotype.schema.json_array(parts)
+}
+
+priv fn server_info_json(doc: hemotype.schema.OpenApi, cfg: McpConfig) -> str {
+    let name = if cfg.name != "" { cfg.name.clone() } else { doc.info.title.clone() }
+    let version = if cfg.version != "" { cfg.version.clone() } else { doc.info.version.clone() }
+    let o = hemotype.schema.JsonObject.new()
+    o.put_str("name", if name != "" { name } else { "hemotype" })
+    o.put_str("version", if version != "" { version } else { "0.0.0" })
+    o.finish()
+}
+
+priv fn initialize_result(doc: hemotype.schema.OpenApi, cfg: McpConfig, asked: str) -> str {
+    let o = hemotype.schema.JsonObject.new()
+    o.put_str("protocolVersion", if is_initialize_version(asked) { asked.clone() } else { "2025-11-25" })
+    o.put_raw("capabilities", "{\"tools\":{\"listChanged\":false}}")
+    o.put_raw("serverInfo", server_info_json(doc, cfg))
+    if cfg.instructions != "" { o.put_str("instructions", cfg.instructions) }
+    o.finish()
+}
+
+priv fn discover_result(doc: hemotype.schema.OpenApi, cfg: McpConfig) -> str {
+    let o = hemotype.schema.JsonObject.new()
+    o.put_str("resultType", "complete")
+    o.put_raw("supportedVersions", versions_json())
+    o.put_raw("capabilities", "{\"tools\":{\"listChanged\":false}}")
+    if cfg.instructions != "" { o.put_str("instructions", cfg.instructions) }
+    o.put_raw("_meta", "{\"io.modelcontextprotocol/serverInfo\":${server_info_json(doc, cfg)}}")
+    o.put_u64("ttlMs", 0)
+    o.put_str("cacheScope", if cfg.require_auth { "private" } else { "public" })
+    o.finish()
+}
+
+priv fn list_result(doc: hemotype.schema.OpenApi, cfg: McpConfig, modern: bool) -> str {
+    let items: Vec<str> = []
+    for t in tools(doc, cfg) { items.push(t.to_json()) }
+    let o = hemotype.schema.JsonObject.new()
+    if modern { o.put_str("resultType", "complete") }
+    o.put_raw("tools", hemotype.schema.json_array(items))
+    if modern {
+        o.put_u64("ttlMs", 0)
+        o.put_str("cacheScope", if cfg.require_auth { "private" } else { "public" })
+    }
+    o.finish()
+}

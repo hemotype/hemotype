@@ -1,0 +1,73 @@
+namespace hemotype.cli
+
+/// Where the CLI writes the app binary it builds.
+pub const APP_BINARY: str = ".hemotype/app"
+
+/// A usage or environment problem reported to the user.
+@derive(Eq, Show)
+pub struct CliError {
+    message: str,
+}
+
+/// The entry symbol to build: `flag` when set, else the `entry` field of the manifest text.
+pub fn discover_entry(manifest_text: str, flag: str) -> str fails { CliError } {
+    if !flag.is_empty() {
+        return flag.clone()
+    }
+    for line in manifest_text.lines() {
+        let t = line.trim()
+        if t.starts_with("entry:") {
+            let rest = t[6..t.len()].trim()
+            if rest.starts_with("\"") {
+                let inner = rest[1..rest.len()].clone()
+                let close = inner.find("\"") ?? 0
+                if close > 0 {
+                    return inner[0..close].clone()
+                }
+            }
+        }
+    }
+    fail CliError { message: "no app entry: pass --entry SYM (for example demo.main) or set `entry` in ./package.blood" }
+}
+
+/// The `blood build` argument vector that produces [[APP_BINARY]].
+pub fn build_command(entry: str, release: bool) -> Vec<str> {
+    let mode = if release { "--release" } else { "--dev" }
+    ["blood", "build", entry.clone(), "-o", APP_BINARY, mode]
+}
+
+/// The subcommand arguments the built app receives for `cmd`.
+pub fn app_args(cmd: CliCommand) -> Vec<str> {
+    match cmd {
+        .Dev { port, .. } => ["serve", "--port", "$port"]
+        .Run { host, port, workers, .. } => ["serve", "--host", host.clone(), "--port", "$port", "--workers", if workers == 0 { "auto" } else { "$workers" }]
+        .OpenApi { pretty, .. } => if pretty { ["openapi", "--pretty"] } else { ["openapi"] }
+        .Routes { .. } => ["routes"]
+        .GenTs { out, .. } => ["ts", out.clone()]
+        _ => []
+    }
+}
+
+/// True when two snapshots of (path, modified time) differ in any file: added, removed or modified.
+pub fn changed(before: Vec<(str, u64)>, after: Vec<(str, u64)>) -> bool {
+    if before.len() != after.len() {
+        return true
+    }
+    for a in after {
+        let same = false
+        for b in before {
+            if a.0 == b.0 && a.1 == b.1 {
+                same = true
+            }
+        }
+        if !same {
+            return true
+        }
+    }
+    false
+}
+
+/// True for the files `hemotype dev` watches: `*.blood` sources and `package.blood`.
+pub fn watched(path: str) -> bool {
+    path.ends_with(".blood")
+}

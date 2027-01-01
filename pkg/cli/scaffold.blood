@@ -1,0 +1,84 @@
+namespace hemotype.cli
+
+/// True when `workspace_text` (a `workspace.blood`) lists the `examples/*` members.
+pub fn lists_examples(workspace_text: str) -> bool {
+    workspace_text.contains("examples/*")
+}
+
+/// The published source `hemotype new` uses outside a workspace.
+pub fn default_source() -> Source {
+    Source.Git { url: "https://github.com/hemotype/hemotype", tag: "v0.1.0" }
+}
+
+/// Reads a source from the `--source` flag, else the `HEMOTYPE_SOURCE` value, else `Auto`.
+/// `None` when the chosen text is not a valid source.
+pub fn source_from(flag: str, env_value: str) -> Option<Source> {
+    if !flag.is_empty() {
+        return parse_source(flag)
+    }
+    parse_source(env_value)
+}
+
+/// Settles `Auto` into a concrete source: `Workspace` when `in_workspace`, else the published `default_source()`.
+pub fn resolve_source(source: Source, in_workspace: bool) -> Source {
+    match source {
+        .Auto => {
+            if in_workspace {
+                return Source.Workspace
+            }
+            default_source()
+        }
+        _ => source.clone()
+    }
+}
+
+priv fn scaffold_absolute(path: str) -> str needs { std.sys.Env } {
+    if path.starts_with("/") {
+        return std.path.normalize(path)
+    }
+    let cwd = std.sys.Env.var("PWD") ?? "."
+    std.path.normalize(std.path.join(cwd, path))
+}
+
+/// True when `dir` or one of its parents holds a `workspace.blood` that lists `examples/*`.
+pub fn inside_workspace(dir: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    let here = scaffold_absolute(dir)
+    for _k in 0..32 {
+        let manifest = std.path.join(here, "workspace.blood")
+        if std.sys.Fs.exists(manifest) ?? false {
+            let text = std.sys.Fs.read_text(manifest) ?? ""
+            if lists_examples(text) {
+                return true
+            }
+        }
+        let up = std.path.parent(here) ?? here
+        if up == here {
+            return false
+        }
+        here = up
+    }
+    false
+}
+
+/// Writes `files` under `root`. Refuses, before writing anything, when any target already exists.
+/// Returns the paths written.
+pub fn write_scaffold(root: str, files: Vec<(str, str)>) -> Vec<str> needs { std.sys.Fs } fails { CliError } {
+    for f in files {
+        let target = std.path.join(root, f.0)
+        if std.sys.Fs.exists(target) ?? false {
+            fail CliError { message: "refusing to overwrite $target" }
+        }
+    }
+    let written: Vec<str> = []
+    try {
+        std.sys.Fs.make_dir_all(root)?
+        for f in files {
+            let target = std.path.join(root, f.0)
+            std.sys.write_text(target, f.1)?
+            written.push(target)
+        }
+    } catch {
+        std.sys.IoError { path, .. } => fail CliError { message: "cannot write $path" }
+    }
+    written
+}

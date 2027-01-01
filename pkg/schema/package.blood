@@ -1,0 +1,6 @@
+Package {
+    name: "hemotype.schema"
+    version: "0.1.0"
+    caps: []
+    deps: [Dep { name: "regex", source: .Blood }]
+}

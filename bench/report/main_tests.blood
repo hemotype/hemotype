@@ -1,0 +1,87 @@
+namespace report
+
+priv const MAIN_DOC: str = "# Doc\n<!-- bench:machine:begin -->\n<!-- bench:machine:end -->\n<!-- bench:throughput:begin -->\n<!-- bench:throughput:end -->\n<!-- bench:latency:begin -->\n<!-- bench:latency:end -->\n<!-- bench:resources:begin -->\n<!-- bench:resources:end -->\n<!-- bench:capacity:begin -->\n<!-- bench:capacity:end -->\n"
+
+test "load_runs reads and orders every json file" {
+    provide { std.sys.Host } {
+        let runs = load_runs("bench/report/testdata")?
+        assert runs.len() == 3
+        assert runs[0].server == "Hemotype"
+        assert runs[2].server == "FastAPI"
+    }
+}
+
+test "render_to fills the five sections and writes charts" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bench-report")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let doc = std.path.join(root, "performance.md")
+        let assets = std.path.join(root, "assets")
+        let results = std.path.join(root, "results")
+        std.sys.Fs.make_dir_all(results)?
+        for name in ["hemotype-w1", "hemotype-wauto", "fastapi-w1"] {
+            std.sys.write_text(std.path.join(results, "$name.json"), std.sys.Fs.read_text("bench/report/testdata/$name.json")?)?
+        }
+        std.sys.write_text(doc, MAIN_DOC)?
+        render_to(results, doc, assets)?
+        let text = std.sys.Fs.read_text(doc)?
+        assert text.contains("![")
+        assert text.contains("throughput-keepalive.svg")
+        assert text.contains("| Server | Config |")
+        assert std.sys.Fs.exists(std.path.join(assets, "throughput-keepalive.svg"))?
+        assert std.sys.Fs.exists(std.path.join(assets, "throughput-newconn.svg"))?
+        assert std.sys.Fs.exists(std.path.join(assets, "latency.svg"))?
+        assert std.sys.Fs.exists(std.path.join(assets, "memory.svg"))?
+        assert std.sys.Fs.exists(std.path.join(results, "README.md"))?
+        render_to(results, doc, assets)?
+        assert std.sys.Fs.read_text(doc)? == text
+    }
+}
+
+test "calc_text prints one row per run" {
+    provide { std.sys.Host } {
+        let out = calc_text("bench/report/testdata", ["--target", "100000", "--util", "0.5", "--vcpus", "4"])?
+        assert out.contains("| Hemotype |")
+        assert out.contains("| 100000 |")
+    }
+}
+
+test "calc_text refuses bad input" {
+    provide { std.sys.Host } {
+        assert (try calc_text("bench/report/testdata", [])) is .Err(_)
+        assert (try calc_text("bench/report/testdata", ["--target", "x"])) is .Err(_)
+        assert (try calc_text("bench/report/testdata", ["--target", "10", "--util", "2"])) is .Err(_)
+        assert (try calc_text("bench/report/nothing-here", ["--target", "10"])) is .Err(_)
+    }
+}
+
+test "render_to writes nothing when a marker is missing" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bench-report")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        let doc = std.path.join(root, "performance.md")
+        let assets = std.path.join(root, "assets")
+        let results = std.path.join(root, "results")
+        std.sys.Fs.make_dir_all(results)?
+        std.sys.write_text(std.path.join(results, "hemotype-w1.json"), std.sys.Fs.read_text("bench/report/testdata/hemotype-w1.json")?)?
+        std.sys.write_text(doc, "# Doc\n<!-- bench:machine:begin -->\n<!-- bench:machine:end -->\n")?
+        assert (try render_to(results, doc, assets)) is .Err(_)
+        assert !std.sys.Fs.exists(std.path.join(assets, "latency.svg"))?
+        assert !std.sys.Fs.exists(std.path.join(results, "README.md"))?
+        assert std.sys.Fs.read_text(doc)? == "# Doc\n<!-- bench:machine:begin -->\n<!-- bench:machine:end -->\n"
+    }
+}
+
+test "render_to refuses an empty results directory" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bench-report")?
+        defer std.r#test.TempDir.close_quiet(move dir)
+        let root = dir.path()
+        match try render_to(root, std.path.join(root, "performance.md"), std.path.join(root, "assets")) {
+            .Ok(_) => assert false,
+            .Err(e) => assert e.message.contains("no result files"),
+        }
+    }
+}

@@ -1,0 +1,24 @@
+namespace hemotype.schema
+
+test "rendered schemas parse back to the same value" {
+    let person = hemotype.schema.Schema.object()
+        .prop("name", hemotype.schema.Schema.string().min_len(1))
+        .forbid_extra()
+    let note = hemotype.schema.Schema.object()
+        .prop("id", hemotype.schema.Schema.integer().ge("1"))
+        .prop("text", hemotype.schema.Schema.string().min_len(1).max_len(280).describe("Body"))
+        .optional_prop("tags", hemotype.schema.Schema.array(hemotype.schema.Schema.string()).max_items(3).unique())
+        .optional_prop("note", hemotype.schema.Schema.string().nullable())
+        .prop("author", hemotype.schema.Schema.reference("Person"))
+        .extension("x-kind", "\"demo\"")
+    let cases = [person, note, hemotype.schema.Schema.any(), hemotype.schema.Schema.number().lt("10.5")]
+    for c in cases {
+        let text = c.to_json()
+        let back: Option<hemotype.schema.Schema> = try hemotype.schema.Schema.parse(text)
+        let back_text = match back {
+            .Some(b) => b.to_json(),
+            .None => "",
+        }
+        assert back_text == text
+    }
+}

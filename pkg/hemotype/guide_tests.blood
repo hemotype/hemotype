@@ -1,0 +1,148 @@
+namespace hemotype
+
+// Fixtures and tests quoted by README.md and docs/guide/*.md. Keep them in sync with the docs.
+
+/// A book as the API returns it.
+@derive(std.Json, Eq, Show, hemotype.Model)
+priv struct GuideBook {
+    id: u64,
+    title: str,
+    stamp: str,
+}
+
+/// What a client sends to add a book.
+@derive(std.Json, Eq, Show, hemotype.Model)
+priv struct GuideDraft {
+    @hemotype.Model(min_len: 3, max_len: 40, description: "Book title")
+    title: str,
+    @hemotype.Model(ge: 1, le: 5)
+    rating: u8,
+}
+
+/// Raised when a title is already in the catalog.
+@derive(Copy, Show, hemotype.Problem)
+@hemotype.Problem(status: 409, description: "The title is already in the catalog.")
+priv struct GuideTaken { n: u64 }
+
+/// Something the API needs from the outside world: a stamp for new books.
+priv service GuideStamp {
+    fn next() -> str
+}
+
+priv layer GuideStamp.Fixed: GuideStamp {
+    fn next() -> str { "stamp-1" }
+}
+
+priv layer GuideStamp.Other: GuideStamp {
+    fn next() -> str { "stamp-test" }
+}
+
+/// Books.
+@derive(http.Api, hemotype.ApiMeta)
+@hemotype.Api(tags: "books")
+priv service GuideBooks {
+    /// Lists books, optionally filtered by a word of the title.
+    @http.get(path: "/books")
+    @http.query_params(limit, q)
+    @hemotype.param(limit, ge: 1, le: 50, description: "Page size")
+    fn list(limit: Option<u64>, q: Option<str>) -> Vec<GuideBook>
+
+    /// Reads one book.
+    @http.get(path: "/books/{id}")
+    fn get(id: u64) -> GuideBook fails { std.NotFound }
+
+    /// Adds a book.
+    @http.post(path: "/books", status: 201)
+    @http.body(draft)
+    fn add(draft: GuideDraft) -> GuideBook fails { GuideTaken }
+
+    /// Echoes the caller's tenant header.
+    @http.get(path: "/tenant")
+    @http.headers(tenant: "X-Tenant")
+    fn tenant(tenant: str) -> str
+}
+
+priv layer GuideBooks.Impl: GuideBooks needs { GuideStamp } {
+    fn list(limit: Option<u64>, q: Option<str>) -> Vec<GuideBook> {
+        [GuideBook { id: 1, title: "Dune", stamp: GuideStamp.next() }]
+    }
+
+    fn get(id: u64) -> GuideBook fails { std.NotFound } {
+        if id != 1 { fail std.NotFound {} }
+        GuideBook { id, title: "Dune", stamp: GuideStamp.next() }
+    }
+
+    fn add(draft: GuideDraft) -> GuideBook fails { GuideTaken } {
+        if draft.title == "Dune" { fail GuideTaken { n: 1 } }
+        GuideBook { id: 2, title: draft.title.clone(), stamp: GuideStamp.next() }
+    }
+
+    fn tenant(tenant: str) -> str { tenant.clone() }
+}
+
+priv fn guide_spec() -> Spec {
+    Spec.new("Books API").version("0.1.0").api(GuideBooks.Http.contract(), GuideBooks.Api.meta())
+}
+
+priv fn guide_text(r: http.Response) -> str {
+    match r.body { .Text(t) => t.clone(), _ => "" }
+}
+
+test "guide: path, query and header parameters" {
+    provide { GuideStamp.Fixed, GuideBooks.Impl, GuideBooks.Http.App, App(move guide_spec()) } {
+        assert http.call(.Get, "/books/1").status == 200
+        assert http.call(.Get, "/books?limit=10&q=dune").status == 200
+        assert http.call(.Get, "/tenant", "X-Tenant: acme").body == http.Body.Text("acme")
+        assert http.call(.Get, "/books/1x").status == 422
+        assert http.call(.Get, "/books?limit=0").status == 422
+        assert http.call(.Get, "/tenant").status == 422
+    }
+}
+
+test "guide: a broken body answers 422 with every field error" {
+    provide { GuideStamp.Fixed, GuideBooks.Impl, GuideBooks.Http.App, App(move guide_spec()) } {
+        let r = http.call(.Post, "/books", "Content-Type: application/json", r#"{"title":"ab","rating":9}"#)
+        assert r.status == 422
+        assert r.content_type.starts_with("application/problem+json")
+        let body = guide_text(r)
+        assert body.contains("\"title\":\"Unprocessable Content\"")
+        assert body.contains("\"rule\":\"min_len\"")
+        assert body.contains("\"rule\":\"le\"")
+        assert body.contains("\"field\":\"rating\"")
+    }
+}
+
+test "guide: typed failures become problem+json" {
+    provide { GuideStamp.Fixed, GuideBooks.Impl, GuideBooks.Http.App, App(move guide_spec()) } {
+        let r = http.call(.Post, "/books", "Content-Type: application/json", r#"{"title":"Dune","rating":5}"#)
+        assert r.status == 409
+        assert r.content_type.starts_with("application/problem+json")
+        assert http.call(.Get, "/books/9").status == 404
+        let ok = http.call(.Post, "/books", "Content-Type: application/json", r#"{"title":"Emma","rating":4}"#)
+        assert ok.status == 201
+    }
+}
+
+test "guide: swapping a dependency in provide changes the answer" {
+    provide { GuideStamp.Other, GuideBooks.Impl, GuideBooks.Http.App, App(move guide_spec()) } {
+        assert guide_text(http.call(.Get, "/books/1")).contains("stamp-test")
+    }
+}
+
+test "guide: the typed client calls the declaration in memory" {
+    provide { GuideStamp.Fixed, GuideBooks.Impl, GuideBooks.Http.App, http.Call.Loopback } {
+        let api = GuideBooks.Http.Client { base: "http://local" }
+        let book = api.get(1)?
+        assert book.title == "Dune"
+        assert (try api.get(2)) is .Err(_)
+    }
+}
+
+test "guide: the contract lists the documented errors" {
+    let doc = guide_text(provide { GuideStamp.Fixed, GuideBooks.Impl, GuideBooks.Http.App, App(move guide_spec()) } {
+        http.call(.Get, "/openapi.json")
+    })
+    assert doc.contains("\"409\"")
+    assert doc.contains("\"404\"")
+    assert doc.contains("\"422\"")
+}

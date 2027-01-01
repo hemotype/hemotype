@@ -1,0 +1,76 @@
+namespace report
+
+/// A failure of the report generator: bad input, a missing marker or a file that cannot be read.
+@derive(std.Eq, std.Show)
+pub struct ReportError { message: str }
+
+/// The machine a run was measured on (schema 1 `machine`).
+@derive(std.Json, std.Eq, std.Show)
+pub struct Machine {
+    cpu: str,
+    cores: u32,
+    memory_gb: u32,
+    os: str,
+    load_1m: f64,
+}
+
+/// Tool versions of a run (schema 1 `versions`); an empty string means the tool does not apply.
+@derive(std.Json, std.Eq, std.Show)
+pub struct Versions {
+    blood: str,
+    oha: str,
+    python: str,
+    fastapi: str,
+    uvicorn: str,
+}
+
+/// One measured endpoint in one connection mode (schema 1 `results[]`).
+@derive(std.Json, std.Eq, std.Show)
+pub struct RunResult {
+    endpoint: str,
+    mode: str,
+    rps: f64,
+    p50_ms: f64,
+    p99_ms: f64,
+    ok: bool,
+}
+
+/// One benchmark file of one server configuration (schema 1).
+@derive(std.Json, std.Eq, std.Show)
+pub struct ServerRun {
+    schema: u32,
+    server: str,
+    config: str,
+    workers: u32,
+    date: str,
+    machine: Machine,
+    versions: Versions,
+    rounds: u32,
+    duration_s: u32,
+    connections: u32,
+    results: Vec<RunResult>,
+    peak_rss_kb: u64,
+    startup_ms: f64,
+    artifact_bytes: u64,
+}
+
+/// Decodes one schema 1 result file. A different `schema` value is refused.
+pub fn parse_run(text: str) -> ServerRun fails { ReportError } {
+    let run: ServerRun = try { std.json.decode<ServerRun>(text)? } catch {
+        std.json.Bad { .. } => fail ReportError { message: "result file is not valid schema 1 JSON" }
+    }
+    if run.schema != 1 {
+        fail ReportError { message: "unsupported schema ${run.schema}, expected 1" }
+    }
+    run
+}
+
+/// The result of `endpoint` in `mode`, when the run has one.
+pub fn ServerRun.find(run: ServerRun, endpoint: str, mode: str) -> Option<RunResult> {
+    for r in run.results {
+        if r.endpoint == endpoint && r.mode == mode {
+            return .Some(r.clone())
+        }
+    }
+    .None
+}

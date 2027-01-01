@@ -1,0 +1,82 @@
+namespace hemotype
+
+@derive(std.Json, Eq, Show)
+priv struct PatchNote {
+    title: hemotype.Patch<str> = .Absent,
+    note: hemotype.Patch<str> = .Absent,
+    stars: hemotype.Patch<u64> = .Absent,
+}
+
+test "patch: a missing key, null and a value decode to three states" {
+    let a = std.json.decode<PatchNote>("{\"title\":\"x\",\"note\":null}")?
+    assert a.title == Patch.Value("x")
+    assert a.note == Patch.Null
+    assert a.stars == Patch.Absent
+}
+
+@derive(std.Json, Eq, Show, hemotype.Model)
+priv struct PatchBody {
+    title: hemotype.Patch<str> = .Absent,
+    note: hemotype.Patch<str> = .Absent,
+}
+
+/// Fixture for the tri-state PATCH row.
+@derive(http.Api, hemotype.ApiMeta)
+priv service PatchApi {
+    /// Patches a note whose current note text is "old".
+    @http.patch(path: "/notes/{id}")
+    @http.body(b)
+    fn patch(id: u64, b: PatchBody) -> str fails { http.Answered }
+}
+
+layer PatchApi.Impl: PatchApi {
+    fn patch(id: u64, b: PatchBody) -> str fails { http.Answered } {
+        let title: str = b.title.clone().apply_required_field("keep", "title")?
+        let note: Option<str> = b.note.clone().apply_to(.Some("old"))
+        "id=${id} title=${title} note=${note ?? "none"}"
+    }
+}
+
+priv fn patch_text(r: http.Response) -> str {
+    match r.body {
+        .Text(t) => t.clone(),
+        _ => "",
+    }
+}
+
+test "patch: PATCH tells leave-unchanged from set-to-null, schema is nullable and optional" {
+    provide { PatchApi.Impl, PatchApi.Http.App, App(move Spec.new("P").api(PatchApi.Http.contract(), PatchApi.Api.meta())) } {
+        let j = "Content-Type: application/json"
+        assert patch_text(http.call(.Patch, "/notes/1", j, "{}")) == "id=1 title=keep note=old"
+        assert patch_text(http.call(.Patch, "/notes/1", j, "{\"note\":null}")) == "id=1 title=keep note=none"
+        assert patch_text(http.call(.Patch, "/notes/1", j, "{\"title\":\"t\",\"note\":\"n\"}")) == "id=1 title=t note=n"
+        assert http.call(.Patch, "/notes/1", j, "{\"title\":5}").status == 422
+        let doc = patch_text(http.call(.Get, "/openapi.json"))
+        assert doc.contains("\"note\":{\"type\":[\"string\",\"null\"]")
+        assert !doc.contains("\"required\":[\"title\"")
+    }
+}
+
+test "patch: an explicit null on a required field is a 422 not_null problem" {
+    provide { PatchApi.Impl, PatchApi.Http.App, App(move Spec.new("P").api(PatchApi.Http.contract(), PatchApi.Api.meta())) } {
+        let j = "Content-Type: application/json"
+        let r = http.call(.Patch, "/notes/1", j, "{\"title\":null}")
+        assert r.status == 422
+        assert r.content_type.starts_with("application/problem+json")
+        let errs = validation_errors_of(r)
+        assert errs.len() == 1
+        assert errs[0].rule == "not_null"
+        assert errs[0].field == "title"
+        assert errs[0].loc == ["body", "title"]
+        assert patch_text(http.call(.Patch, "/notes/1", j, "{\"note\":null}")) == "id=1 title=keep note=none"
+    }
+}
+
+test "patch: apply_required without a field name reports the body" {
+    let a: Patch<u64> = .Value(5)
+    let b: Patch<u64> = .Absent
+    let c: Patch<u64> = .Null
+    assert (try a.apply_required(1u64)) is .Ok(5)
+    assert (try b.apply_required(1u64)) is .Ok(1)
+    assert (try c.apply_required(1u64)) is .Err(_)
+}

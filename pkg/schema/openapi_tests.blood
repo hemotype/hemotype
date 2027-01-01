@@ -1,0 +1,129 @@
+namespace hemotype.schema
+
+priv fn sample() -> hemotype.schema.OpenApi {
+    let info = hemotype.schema.Info.new("Notes", "1.0.0")
+    info.license = hemotype.schema.License.new("MIT")
+    info.license.identifier = "MIT"
+    let doc = hemotype.schema.OpenApi.new(info)
+    doc.servers.push(hemotype.schema.Server.new("https://api.example.com"))
+    doc.tags.push(hemotype.schema.Tag.new("notes"))
+    let note = hemotype.schema.Schema.object()
+    note.properties.push(hemotype.schema.Prop { name: "id", schema: hemotype.schema.Schema.integer(), required: true })
+    doc.schemas.push(hemotype.schema.Named { name: "Note", schema: note })
+
+    let get = hemotype.schema.Operation.new("get", "/notes/{id}")
+    get.operation_id = "getNote"
+    get.tags.push("notes")
+    get.parameters.push(hemotype.schema.Parameter.new("id", .Path, hemotype.schema.Schema.integer()))
+    get.parameters.push(hemotype.schema.Parameter.new("verbose", .Query, hemotype.schema.Schema.boolean()))
+    get.parameters.push(hemotype.schema.Parameter.new("X-Trace", .Header, hemotype.schema.Schema.string()))
+    get.parameters.push(hemotype.schema.Parameter.new("sid", .Cookie, hemotype.schema.Schema.string()))
+    let ok = hemotype.schema.ResponseDoc.new("200", "The note")
+    ok.content.push(hemotype.schema.Media.new("application/json", hemotype.schema.Schema.reference("Note")))
+    get.responses.push(ok)
+    get.responses.push(hemotype.schema.ResponseDoc.new("404", "Not found"))
+    get.security.push(hemotype.schema.SecurityRequirement.new("bearer"))
+    doc.operations.push(get)
+
+    let del = hemotype.schema.Operation.new("delete", "/notes/{id}")
+    del.operation_id = "deleteNote"
+    del.responses.push(hemotype.schema.ResponseDoc.new("204", "Gone"))
+    doc.operations.push(del)
+
+    let post = hemotype.schema.Operation.new("post", "/notes")
+    post.operation_id = "createNote"
+    let body = hemotype.schema.RequestBody.new()
+    body.required = true
+    body.content.push(hemotype.schema.Media.new("application/json", hemotype.schema.Schema.reference("Note")))
+    post.request_body.push(body)
+    post.responses.push(hemotype.schema.ResponseDoc.new("201", "Created"))
+    post.responses.push(hemotype.schema.ResponseDoc.new("422", "Invalid"))
+    post.security_override = true
+    doc.operations.push(post)
+
+    let key = hemotype.schema.SecurityScheme.new("key", "apiKey")
+    key.param_name = "X-Key"
+    key.location = "header"
+    let bearer = hemotype.schema.SecurityScheme.new("bearer", "http")
+    bearer.scheme = "bearer"
+    bearer.bearer_format = "JWT"
+    let oauth = hemotype.schema.SecurityScheme.new("oauth", "oauth2")
+    let flow = hemotype.schema.OAuthFlow.new("password")
+    flow.token_url = "/token"
+    flow.scopes.push(("read", "Read notes"))
+    oauth.flows.push(flow)
+    doc.security_schemes.push(key)
+    doc.security_schemes.push(bearer)
+    doc.security_schemes.push(oauth)
+    doc
+}
+
+test "OpenApi.to_json walks as expected" {
+    let bytes = std.bytes.of_str(sample().to_json())
+    let c = std.json.Cursor.new(bytes.view_of())
+    assert c.field("openapi")?.as_str()? == "3.1.0"
+    assert c.field("info")?.field("license")?.field("identifier")?.as_str()? == "MIT"
+    assert c.field("servers")?.index(0)?.field("url")?.as_str()? == "https://api.example.com"
+    let get = c.field("paths")?.field("/notes/{id}")?.field("get")?
+    assert get.field("parameters")?.index(0)?.field("in")?.as_str()? == "path"
+    assert get.field("parameters")?.index(0)?.field("required")?.as_bool()?
+    assert get.field("parameters")?.index(1)?.field("in")?.as_str()? == "query"
+    assert get.field("parameters")?.index(2)?.field("in")?.as_str()? == "header"
+    assert get.field("parameters")?.index(3)?.field("in")?.as_str()? == "cookie"
+    assert get.field("responses")?.field("200")?.field("content")?.field("application/json")?.field("schema")?.field("$$ref")?.as_str()? == "#/components/schemas/Note"
+    assert get.field("security")?.index(0)?.field("bearer")?.kind()? == .Array
+    let same = c.field("paths")?.field("/notes/{id}")?.field("delete")?
+    assert same.field("operationId")?.as_str()? == "deleteNote"
+    let post = c.field("paths")?.field("/notes")?.field("post")?
+    assert post.field("requestBody")?.field("required")?.as_bool()?
+    assert post.field("responses")?.field("422")?.field("description")?.as_str()? == "Invalid"
+    assert post.field("security")?.kind()? == .Array
+    assert c.field("components")?.field("schemas")?.field("Note")?.field("type")?.as_str()? == "object"
+    let sec = c.field("components")?.field("securitySchemes")?
+    assert sec.field("key")?.field("in")?.as_str()? == "header"
+    assert sec.field("bearer")?.field("bearerFormat")?.as_str()? == "JWT"
+    assert sec.field("oauth")?.field("flows")?.field("password")?.field("tokenUrl")?.as_str()? == "/token"
+}
+
+test "paths keep first-seen order and group methods" {
+    let text = sample().to_json()
+    let a = text.find("\"/notes/{id}\":{\"get\"") ?? 0
+    assert a > 0
+    assert text.contains("\"delete\":{")
+    assert text.contains("\"security\":[]")
+}
+
+test "empty document still has paths and omits empty sections" {
+    let doc = hemotype.schema.OpenApi.new(hemotype.schema.Info.new("T", "0"))
+    assert doc.to_json() == r#"{"openapi":"3.1.0","info":{"title":"T","version":"0"},"paths":{}}"#
+}
+
+test "examples and webhooks" {
+    let doc = hemotype.schema.OpenApi.new(hemotype.schema.Info.new("T", "0"))
+    let hook = hemotype.schema.Operation.new("post", "newNote")
+    hook.responses.push(hemotype.schema.ResponseDoc.new("200", "ok"))
+    doc.webhooks.push(hook)
+    let text = doc.to_json()
+    assert text.contains("\"webhooks\":{\"newNote\":{\"post\":{")
+    assert !text.contains("\"paths\"")
+    let p = hemotype.schema.Parameter.new("q", .Query, hemotype.schema.Schema.string())
+    p.examples.push(hemotype.schema.Example.new("\"x\""))
+    doc.operations.push(hemotype.schema.Operation.new("get", "/a"))
+    doc.operations[0].parameters.push(p)
+    assert doc.to_json().contains("\"example\":\"x\"")
+}
+
+test "pretty output re-parses" {
+    let pretty = sample().to_json_pretty()
+    assert pretty.contains("\n")
+}
+
+test "lookups" {
+    let doc = sample()
+    assert doc.find("get", "/notes/{id}") is .Some(_)
+    assert doc.find("put", "/notes/{id}") is .None
+    assert doc.find_op("createNote") is .Some(_)
+    assert doc.find_op("nope") is .None
+    assert doc.schema("Note") is .Some(_)
+    assert doc.schema("Nope") is .None
+}

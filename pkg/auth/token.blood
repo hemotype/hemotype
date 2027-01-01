@@ -1,0 +1,158 @@
+/// WARNING: Blood crypto and the `jwt` package are unaudited. Terminate TLS in nginx and treat
+/// tokens from this module as a convenience, not as an audited security boundary.
+///
+/// HS256 JWTs on top of the `jwt` package. Only `HS256` is accepted; `alg: none` and every other
+/// algorithm are rejected.
+namespace hemotype.auth
+
+/// The token could not be built or did not verify (bad shape, bad signature, wrong algorithm,
+/// missing `exp`, weak secret, ...).
+@derive(Eq, Show)
+pub struct TokenInvalid {
+    pub detail: str
+}
+
+/// The token is well formed and correctly signed but its `exp` has passed.
+@derive(Eq, Show)
+pub struct TokenExpired {
+    pub detail: str
+}
+
+/// Claims carried by an access token.
+@derive(Eq, Show)
+pub struct Claims {
+    pub sub: str
+    pub iss: str
+    pub aud: str
+    /// Not-before time as Unix seconds; `0` leaves `nbf` out. Verification rejects a token before it.
+    pub nbf: u64 = 0
+    /// Expiry as Unix seconds; `0` leaves `exp` out (such a token never verifies).
+    pub exp: u64
+    /// Issue time as Unix seconds; `0` leaves `iat` out.
+    pub iat: u64
+    /// Space-separated scopes.
+    pub scope: str
+    /// A JSON object with additional claims. When signing, its members are merged into the
+    /// payload (registered names are ignored); after verifying, it holds the non-registered
+    /// members. Empty string means none.
+    pub extra_json: str
+}
+
+/// A `Claims` with every field empty or zero.
+pub fn Claims.new() -> Claims {
+    Claims { sub: "", iss: "", aud: "", nbf: 0, exp: 0, iat: 0, scope: "", extra_json: "" }
+}
+
+/// Splits `scope` on whitespace.
+pub fn Claims.scopes(c: Claims) -> Vec<str> {
+    std.text.split_whitespace(c.scope)
+}
+
+priv fn is_registered(key: str) -> bool {
+    key == "sub" || key == "iss" || key == "aud" || key == "exp" || key == "iat" || key == "scope"
+        || key == "nbf" || key == "jti"
+}
+
+priv fn push_member(mut out: str, mut first: bool, name: str, raw: str) {
+    if !first { out.push(",") }
+    first = false
+    out.push(std.json.encode(name))
+    out.push(":")
+    out.push(raw)
+}
+
+priv fn payload_json(c: Claims) -> str fails { TokenInvalid } {
+    let out = "{"
+    let first = true
+    if c.sub != "" { push_member(mut out, mut first, "sub", std.json.encode(c.sub)) }
+    if c.iss != "" { push_member(mut out, mut first, "iss", std.json.encode(c.iss)) }
+    if c.aud != "" { push_member(mut out, mut first, "aud", std.json.encode(c.aud)) }
+    if c.nbf != 0 { push_member(mut out, mut first, "nbf", "${c.nbf}") }
+    if c.exp != 0 { push_member(mut out, mut first, "exp", "${c.exp}") }
+    if c.iat != 0 { push_member(mut out, mut first, "iat", "${c.iat}") }
+    if c.scope != "" { push_member(mut out, mut first, "scope", std.json.encode(c.scope)) }
+    if c.extra_json.trim() != "" {
+        let cur = std.json.Cursor.new(c.extra_json)
+        let isobj = (cur.kind() catch { _ => fail TokenInvalid { detail: "extra_json is not JSON" } }) == .Object
+        if !isobj { fail TokenInvalid { detail: "extra_json must be a JSON object" } }
+        let it = std.json.Cursor.new(c.extra_json)
+        loop () {
+            let f = it.next_field() catch { _ => fail TokenInvalid { detail: "extra_json is not valid JSON" } }
+            let .Some(field) = f else { break }
+            let key = std.json.key_str(field.key_raw) catch { _ => fail TokenInvalid { detail: "extra_json key" } }
+            if !is_registered(key) {
+                let raw = std.text.from_utf8_slice(field.value.raw() catch { _ => fail TokenInvalid { detail: "extra_json value" } }) catch {
+                    _ => fail TokenInvalid { detail: "extra_json value" }
+                }
+                push_member(mut out, mut first, key, raw)
+            }
+            continue()
+        }
+    }
+    out.push("}")
+    out
+}
+
+/// Signs `claims` as a compact JWT with HMAC-SHA-256. `secret` must be at least 32 bytes.
+pub fn sign_hs256(claims: Claims, secret: str) -> str needs { crypto.Crypto } fails { TokenInvalid } {
+    let key = jwt.SigningKey.hs256(secret) catch { _ => fail TokenInvalid { detail: "secret must be at least 32 bytes" } }
+    let body = payload_json(claims)?
+    let token = jwt.sign_raw_payload(jwt.Header.new(.HS256), body, key) catch {
+        _ => fail TokenInvalid { detail: "signing failed" }
+    }
+    token
+}
+
+/// Verifies an HS256 token: signature (constant time), algorithm, `exp` (required) with
+/// `leeway` seconds of tolerance against `now` (Unix seconds). Fails `TokenExpired` when only the
+/// expiry check fails and `TokenInvalid` for anything else.
+pub fn verify_hs256(token: str, secret: str, now: u64, leeway: u64) -> Claims
+    needs { crypto.Crypto } fails { TokenInvalid, TokenExpired } {
+    verify_hs256_for(token, secret, now, leeway, "")?
+}
+
+/// Like `verify_hs256`, and when `audience` is not empty the token must carry it in `aud` (a string
+/// or an array of strings); a missing or different `aud` fails `TokenInvalid`. `nbf` is checked with
+/// the same `leeway`.
+pub fn verify_hs256_for(token: str, secret: str, now: u64, leeway: u64, audience: str) -> Claims
+    needs { crypto.Crypto } fails { TokenInvalid, TokenExpired } {
+    let key = jwt.VerifyingKey.hs256(secret) catch { _ => fail TokenInvalid { detail: "secret must be at least 32 bytes" } }
+    let policy = jwt.Validation { allowed_algorithms: jwt.AlgorithmSet.only(.HS256), now: now.to_i64(), leeway, audience: if audience == "" { .None } else { .Some(audience.clone()) } }
+    let t = jwt.verify(token, key, policy) catch {
+        jwt.Error.Expired { .. } => fail TokenExpired { detail: "token expired" },
+        _ => fail TokenInvalid { detail: "token rejected" },
+    }
+    let aud = match t.claims.aud {
+        .Some(.Single(s)) => s,
+        .Some(.Many(xs)) => if xs.len() > 0 { xs[0].clone() } else { "" },
+        .None => "",
+    }
+    let cur = std.json.Cursor.new(t.payload_json)
+    let scope = cur.str_or("scope", "") catch { _ => fail TokenInvalid { detail: "scope must be a string" } }
+    let extra = "{"
+    let first = true
+    let it = std.json.Cursor.new(t.payload_json)
+    loop () {
+        let f = it.next_field() catch { _ => fail TokenInvalid { detail: "payload" } }
+        let .Some(field) = f else { break }
+        let k = std.json.key_str(field.key_raw) catch { _ => fail TokenInvalid { detail: "payload key" } }
+        if !is_registered(k) {
+            let raw = std.text.from_utf8_slice(field.value.raw() catch { _ => fail TokenInvalid { detail: "payload value" } }) catch {
+                _ => fail TokenInvalid { detail: "payload value" }
+            }
+            push_member(mut extra, mut first, k, raw)
+        }
+        continue()
+    }
+    extra.push("}")
+    Claims {
+        sub: t.claims.sub ?? "",
+        iss: t.claims.iss ?? "",
+        aud,
+        nbf: (t.claims.nbf ?? 0).to_u64(),
+        exp: (t.claims.exp ?? 0).to_u64(),
+        iat: (t.claims.iat ?? 0).to_u64(),
+        scope,
+        extra_json: if first { "" } else { extra },
+    }
+}

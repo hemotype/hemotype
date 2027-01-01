@@ -1,0 +1,137 @@
+namespace hemotype
+
+/// The standard reason phrase of an HTTP status code (`409` -> `Conflict`); `Error` for codes
+/// outside the common 4xx and 5xx set.
+pub fn reason(status: u16) -> str {
+    match status {
+        400u16 => "Bad Request",
+        401u16 => "Unauthorized",
+        402u16 => "Payment Required",
+        403u16 => "Forbidden",
+        404u16 => "Not Found",
+        405u16 => "Method Not Allowed",
+        406u16 => "Not Acceptable",
+        408u16 => "Request Timeout",
+        409u16 => "Conflict",
+        410u16 => "Gone",
+        411u16 => "Length Required",
+        412u16 => "Precondition Failed",
+        413u16 => "Content Too Large",
+        414u16 => "URI Too Long",
+        415u16 => "Unsupported Media Type",
+        416u16 => "Range Not Satisfiable",
+        417u16 => "Expectation Failed",
+        418u16 => "I'm a teapot",
+        421u16 => "Misdirected Request",
+        422u16 => "Unprocessable Content",
+        423u16 => "Locked",
+        424u16 => "Failed Dependency",
+        425u16 => "Too Early",
+        426u16 => "Upgrade Required",
+        428u16 => "Precondition Required",
+        429u16 => "Too Many Requests",
+        431u16 => "Request Header Fields Too Large",
+        451u16 => "Unavailable For Legal Reasons",
+        500u16 => "Internal Server Error",
+        501u16 => "Not Implemented",
+        502u16 => "Bad Gateway",
+        503u16 => "Service Unavailable",
+        504u16 => "Gateway Timeout",
+        505u16 => "HTTP Version Not Supported",
+        507u16 => "Insufficient Storage",
+        511u16 => "Network Authentication Required",
+        _ => "Error",
+    }
+}
+
+/// `@derive(hemotype.Problem)` on an error type: `@hemotype.Problem(status: 409, title: "Conflict",
+/// description: "..")`. Emits `impl http.Status for T` (the status) and `T.Problem.entry()`, the
+/// [[ErrorEntry]] that `@derive(hemotype.Api)` collects. The title defaults to the reason phrase
+/// of the status and the description to the `///` doc comment.
+@deriver(
+    derive_problem,
+    attrs: Problem.Attrs,
+    outputs: [
+        "default",
+        "impl http.Status for {T}",
+        "struct {T}.Problem",
+        "fn {T}.Problem.entry",
+    ],
+    uses: [
+        http.Status,
+        ErrorEntry,
+        hemotype.internal.error_entry,
+    ],
+)
+pub trait Problem {
+    /// The documented entry of this error type.
+    fn entry() -> ErrorEntry
+}
+
+/// Attribute keys of `@hemotype.Problem(..)` (header attributes of the error type).
+pub struct Problem.Attrs {
+    pub status: i64 = 500,
+    pub title: str = "",
+    pub description: str = "",
+}
+
+pub fn hemotype.internal.error_entry(name: str, status: u64, title: str, description: str) -> ErrorEntry {
+    ErrorEntry { name: name.clone(), status: status.to_u16(), title: title.clone(), description: description.clone() }
+}
+
+priv fn build_problem(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    std.meta.check_target_non_generic(s, "hemotype.Problem")?
+    let info = std.meta.def_info(s, s.target)
+    let attrs: Vec<std.meta.AttrArg> = std.meta.def_attrs(s, s.target)
+    dsup_check_keys(attrs, ["status", "title", "description"], info.name, "on an error type")?
+    let status: i64 = std.meta.attr_int(attrs, "status", 500)?
+    if status < 100 || status > 599 {
+        fail dsup_refuse(info.name, "status must be between 100 and 599, got ${status}")
+    }
+    let title: str = std.meta.attr_str(attrs, "title", "")?
+    if title.len() == 0u64 { title = reason(status.to_u16()) }
+    let description: str = std.meta.attr_str(attrs, "description", dsup_doc(info.doc))?
+
+    let status_trait: std.meta.Def = std.meta.declared_use(s, "http.Status")?
+    let entry_fn: std.meta.Def = std.meta.declared_use(s, "hemotype.internal.error_entry")?
+    let ee_def: std.meta.Def = std.meta.declared_use(s, "hemotype.ErrorEntry")?
+    let b: std.meta.Builder = std.meta.builder(s)
+    let target_ty: std.meta.Ty = std.meta.named_ty(mut b, s.target)
+    let entry_ty: std.meta.Ty = std.meta.named_ty(mut b, ee_def)
+
+    let impl_fns: Vec<std.meta.ImplFn> = []
+    let free_fns: Vec<std.meta.Item> = []
+    for round in 0u64..2u64 {
+        let name_l: std.meta.Expr = std.meta.str_lit(mut b, info.name)
+        let status_l: std.meta.Expr = std.meta.u64_lit(mut b, status.to_u64())
+        let title_l: std.meta.Expr = std.meta.str_lit(mut b, title)
+        let desc_l: std.meta.Expr = std.meta.str_lit(mut b, description)
+        let body: std.meta.Expr = std.meta.fn_call(mut b, entry_fn, [std.meta.read_arg(name_l), std.meta.read_arg(status_l), std.meta.read_arg(title_l), std.meta.read_arg(desc_l)])
+        if round == 0u64 {
+            impl_fns.push(std.meta.ImplFn { name: "entry", overflow: .Default, body })
+        } else {
+            free_fns.push(std.meta.Item.Fn { name: "${info.name}.Problem.entry", params: [], return_type: entry_ty, needs: [], overflow: .Default, body })
+        }
+    }
+    let code: std.meta.Expr = std.meta.push_expr(mut b, std.meta.ExprNode.Lit { lit: std.meta.Literal.U16 { value: status.to_u16() } })
+    let items: Vec<std.meta.Item> = [
+        std.meta.Item.Impl { trait_def: s.trait_def, self_type: target_ty, fns: impl_fns },
+        std.meta.Item.Impl {
+            trait_def: status_trait,
+            self_type: target_ty,
+            fns: [std.meta.ImplFn { name: "status", overflow: .Default, body: code }],
+        },
+        std.meta.Item.Struct { name: "${info.name}.Problem", fields: [] },
+    ]
+    for f in free_fns { items.push(f.clone()) }
+    std.meta.DerivePlan.Items { types: b.types, pats: b.pats, exprs: b.exprs, items }
+}
+
+@budget(max_steps: 4000000)
+pub fn derive_problem(s: std.meta.Schema) -> std.meta.DerivePlan {
+    try {
+        build_problem(s)?
+    } catch {
+        std.meta.Refused { field, reason } => std.meta.DerivePlan.Refuse { field, reason },
+    }
+}

@@ -1,0 +1,54 @@
+namespace hemotype.schema
+
+test "schema constructors set the kind and leave the rest unset" {
+    let s = hemotype.schema.Schema.array(hemotype.schema.Schema.string())
+    assert s.kind == .Array
+    assert s.items.len() == 1
+    assert s.items[0].kind == .String
+    assert s.min_len is .None
+    let r = hemotype.schema.Schema.reference("Note")
+    assert r.ref_name == "Note"
+    let o = hemotype.schema.Schema.object()
+    o.properties.push(hemotype.schema.Prop { name: "id", schema: hemotype.schema.Schema.integer(), required: true })
+    assert o.properties[0].required
+    assert o.extra == .Allow
+}
+
+test "setters build the expected struct" {
+    let s = hemotype.schema.Schema.string().min_len(1).max_len(280).matching("^a").formatted("email").describe("d").titled("T").nullable()
+    assert s.min_len == .Some(1u64)
+    assert s.max_len == .Some(280u64)
+    assert s.pattern == "^a"
+    assert s.format == "email"
+    assert s.description == "d"
+    assert s.title == "T"
+    assert s.nullable
+    let n = hemotype.schema.Schema.integer().ge("1").gt("0").le("9").lt("10").multiple_of("3")
+    assert n.minimum == "1"
+    assert n.exclusive_minimum == "0"
+    assert n.maximum == "9"
+    assert n.exclusive_maximum == "10"
+    assert n.multiple_of == "3"
+    let o = hemotype.schema.Schema.object().prop("a", hemotype.schema.Schema.string()).optional_prop("b", hemotype.schema.Schema.integer()).forbid_extra()
+    assert o.properties.len() == 2
+    assert o.properties[0].required
+    assert !o.properties[1].required
+    assert o.extra == .Forbid
+    let m = hemotype.schema.Schema.object().values(hemotype.schema.Schema.integer())
+    assert m.extra == .Typed
+    assert m.additional.len() == 1
+    let a = hemotype.schema.Schema.array(hemotype.schema.Schema.string()).min_items(1).max_items(3).unique()
+    assert a.min_items == .Some(1u64)
+    assert a.max_items == .Some(3u64)
+    assert a.unique_items
+    let e = hemotype.schema.Schema.string().enumerate(["\"a\"", "\"b\""]).default_value("\"a\"").example("\"b\"").deprecate().read_only().write_only().extension("x-k", "1")
+    assert e.enum_json.len() == 2
+    assert e.default_json == "\"a\""
+    assert e.examples_json.len() == 1
+    assert e.deprecated && e.read_only && e.write_only
+    assert e.extensions[0].0 == "x-k"
+    let u = hemotype.schema.Schema.any().any_of([hemotype.schema.Schema.string(), hemotype.schema.Schema.integer()])
+    assert u.any_of.len() == 2
+    let v = hemotype.schema.Schema.any().one_of([hemotype.schema.Schema.string()])
+    assert v.one_of.len() == 1
+}

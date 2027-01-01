@@ -1,0 +1,90 @@
+/// WARNING: Blood crypto is unaudited. Terminate TLS in nginx.
+///
+/// Replay protection for HTTP Digest: a bounded, shareable memory of the highest `nc` seen per nonce.
+namespace hemotype.auth
+
+/// Remembers the highest `nc` accepted per Digest nonce.
+pub shareable service NonceLedger {
+    /// `true` (and the value is remembered) when `nc` is higher than every `nc` seen for `nonce`; `false` for a
+    /// replayed or lower one.
+    fn accept(nonce: str, nc: u64) -> bool
+    /// How many nonces are remembered.
+    fn size() -> u64
+}
+
+priv struct LedgerState {
+    seen: Map<str, u64>,
+    order: Vec<str>,
+}
+
+priv fn ledger_accept(st: std.sync.Mutex<LedgerState>, capacity: u64, nonce: str, nc: u64) -> bool {
+    st.with { mut s =>
+        let last: Option<u64> = s.seen.get_cloned(nonce)
+        if last is .Some(prev) {
+            if nc <= prev { return false }
+            let _ = s.seen.put(nonce.clone(), nc)
+            return true
+        }
+        let cap = if capacity < 1 { 1u64 } else { capacity }
+        if s.order.len() >= cap {
+            let old = s.order.remove(0) ?? ""
+            let _ = s.seen.remove(old)
+        }
+        s.order.push(nonce.clone())
+        let _ = s.seen.put(nonce.clone(), nc)
+        true
+    }
+}
+
+/// In-memory ledger holding at most `capacity` nonces (at least 1); when full the OLDEST nonce is forgotten, so a
+/// flood of fresh nonces can make an old nonce replayable again before it expires: size it for your traffic.
+layer NonceLedger.Memory(capacity: u64): NonceLedger {
+    let st: std.sync.Mutex<LedgerState> = std.sync.Mutex.new(LedgerState { seen: Map.new(), order: [] })
+
+    fn accept(nonce: str, nc: u64) -> bool { ledger_accept(st, capacity, nonce, nc) }
+    fn size() -> u64 { st.with { s => s.order.len() } }
+}
+
+priv fn hex_u64(s: str) -> Option<u64> {
+    if s.len() == 0 || s.len() > 16 { return .None }
+    let n = 0u64
+    for c in s.chars() {
+        let b: u32 = c
+        let d = if b >= 48 && b <= 57 { b - 48 } else if b >= 97 && b <= 102 { b - 87 } else if b >= 65 && b <= 70 { b - 55 } else { return .None }
+        n = n * 16 + d.to_u64()
+    }
+    .Some(n)
+}
+
+priv fn digest_scheme_named(cfg: AuthConfig, name: str) -> Option<Scheme> {
+    for s in cfg.schemes {
+        if s.name == name && s.kind is .Digest { return .Some(Scheme { name: s.name.clone(), kind: s.kind.clone() }) }
+    }
+    .None
+}
+
+priv fn digest_replayed(cfg: AuthConfig, req: RequestView, scheme: str) -> bool needs { NonceLedger } {
+    if digest_scheme_named(cfg, scheme) is .None { return false }
+    let .Some(p) = digest(header_value(req.headers, "Authorization") ?? "") else { return true }
+    let nonce = p.get_cloned("nonce") ?? ""
+    let .Some(nc) = hex_u64(p.get_cloned("nc") ?? "") else { return true }
+    !NonceLedger.accept(nonce, nc)
+}
+
+/// Like `decide`, and a request that came in through a Digest scheme is refused (401, fresh challenge) when its
+/// `nc` is not higher than the last one accepted for that nonce, so a captured `Authorization` cannot be replayed
+/// within the 300 s nonce lifetime. Wire `provide { NonceLedger.Memory(1000) }`; the ledger is shared by every
+/// reactor and task. `decide` itself keeps no state.
+pub fn decide_with_ledger(cfg: AuthConfig, op: OpAuth, req: RequestView, now: u64) -> Decision needs { crypto.Crypto, NonceLedger } {
+    let d = decide(cfg, op, req, now)
+    let scheme = match d {
+        .Allow(p) => p.scheme.clone(),
+        .Deny(_) => return d,
+    }
+    if scheme == "" || !digest_replayed(cfg, req, scheme) { return d }
+    let challenge = match digest_scheme_named(cfg, scheme) {
+        .Some(s) => challenge_for(s, true, now),
+        .None => first_challenge(cfg, now),
+    }
+    unauthorized(challenge, "digest nonce count was already used")
+}

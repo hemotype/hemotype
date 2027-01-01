@@ -1,0 +1,125 @@
+namespace notes
+
+/// Notes with validation, filters and pagination.
+@derive(http.Api, hemotype.ApiMeta)
+@hemotype.Api(tags: "notes", description: "Create, read, change and delete notes.")
+pub service Notes {
+    /// List notes, optionally filtered by a title fragment or a tag.
+    @http.get(path: "/notes")
+    @http.query_params(q, tag, limit, offset)
+    @hemotype.param(q_description: "Case-insensitive part of the title", q_min_len: 1, q_max_len: 80, q_example: "\"milk\"", tag_description: "Only notes with this tag", tag_min_len: 1, tag_max_len: 20, limit_description: "Page size (default 20)", limit_ge: 1, limit_le: 100, limit_example: "20", offset_description: "Notes to skip (default 0)")
+    fn list(q: Option<str>, tag: Option<str>, limit: Option<u64>, offset: Option<u64>) -> Vec<Note> fails { http.Answered }
+
+    /// Old name of the list; use `GET /notes` instead.
+    @http.get(path: "/notes/search")
+    @http.query_params(q)
+    @hemotype.param(q, description: "Case-insensitive part of the title", min_len: 1, max_len: 80)
+    @hemotype.op(deprecated: true, operation_id: "search_notes")
+    fn search(q: Option<str>) -> Vec<Note> fails { http.Answered }
+
+    /// Create a note.
+    @http.post(path: "/notes", status: 201)
+    @http.body(draft)
+    @hemotype.op(operation_id: "create_note", response_description: "The stored note, with its id")
+    fn create(draft: NewNote) -> Note fails { TitleTaken, http.Answered }
+
+    /// Read one note.
+    @http.get(path: "/notes/{id}")
+    @hemotype.param(id, ge: 1)
+    fn get(id: u64) -> Note fails { std.NotFound, http.Answered }
+
+    /// Replace a note.
+    @http.put(path: "/notes/{id}")
+    @http.body(draft)
+    @hemotype.param(id, ge: 1)
+    fn replace(id: u64, draft: NewNote) -> Note fails { std.NotFound, TitleTaken, http.Answered }
+
+    /// Delete a note.
+    @http.delete(path: "/notes/{id}")
+    @hemotype.param(id, ge: 1)
+    fn remove(id: u64) -> () fails { std.NotFound, http.Answered }
+}
+
+priv fn nt_down() -> http.Answered {
+    hemotype.problem(503, "the note store is unavailable")
+}
+
+priv fn nt_list(q: Option<str>, tag: Option<str>, limit: u64, offset: u64) -> Vec<Note> needs { Store } fails { http.Answered } {
+    let r: Result<Vec<Note>, StoreError> = try Store.list(q, tag, limit, offset)
+    match r { .Ok(v) => v.clone(), .Err(_) => fail nt_down() }
+}
+
+priv fn nt_get(id: u64) -> Note needs { Store } fails { std.NotFound, http.Answered } {
+    let r: Result<Note, StoreError> = try Store.get(id)
+    match r {
+        .Ok(n) => n.clone(),
+        .Err(StoreError.Missing) => fail std.NotFound {},
+        .Err(_) => fail nt_down(),
+    }
+}
+
+priv fn nt_create(d: NewNote) -> Note needs { Store } fails { TitleTaken, http.Answered } {
+    let r: Result<Note, StoreError> = try Store.create(d)
+    match r {
+        .Ok(n) => n.clone(),
+        .Err(StoreError.Taken) => fail TitleTaken { n: 0 },
+        .Err(_) => fail nt_down(),
+    }
+}
+
+priv fn nt_replace(id: u64, d: NewNote) -> Note needs { Store } fails { std.NotFound, TitleTaken, http.Answered } {
+    let r: Result<Note, StoreError> = try Store.replace(id, d)
+    match r {
+        .Ok(n) => n.clone(),
+        .Err(StoreError.Missing) => fail std.NotFound {},
+        .Err(StoreError.Taken) => fail TitleTaken { n: id },
+        .Err(_) => fail nt_down(),
+    }
+}
+
+priv fn nt_remove(id: u64) needs { Store } fails { std.NotFound, http.Answered } {
+    let r: Result<(), StoreError> = try Store.remove(id)
+    match r {
+        .Ok(_) => (),
+        .Err(StoreError.Missing) => fail std.NotFound {},
+        .Err(_) => fail nt_down(),
+    }
+}
+
+/// The notes API on top of whichever `Store` layer is provided.
+pub layer Notes.Impl: Notes needs { Store } {
+    fn list(q: Option<str>, tag: Option<str>, limit: Option<u64>, offset: Option<u64>) -> Vec<Note> fails { http.Answered } {
+        nt_list(q, tag, limit ?? 20, offset ?? 0)?
+    }
+
+    fn search(q: Option<str>) -> Vec<Note> fails { http.Answered } { nt_list(q, .None, 100, 0)? }
+
+    fn create(draft: NewNote) -> Note fails { TitleTaken, http.Answered } { nt_create(draft)? }
+
+    fn get(id: u64) -> Note fails { std.NotFound, http.Answered } { nt_get(id)? }
+
+    fn replace(id: u64, draft: NewNote) -> Note fails { std.NotFound, TitleTaken, http.Answered } { nt_replace(id, draft)? }
+
+    fn remove(id: u64) -> () fails { std.NotFound, http.Answered } { nt_remove(id)? }
+}
+
+/// The API description shared by the server, the docs and the tests.
+pub fn spec() -> hemotype.Spec {
+    hemotype.Spec.new("Notes API")
+        .version("0.1.0")
+        .summary("Notes with validation, filters and a swappable database")
+        .description("A small CRUD API. The store is a layer: memory for tests, SQLite or PostgreSQL for real runs.")
+        .license("MIT License")
+        .tag("notes", "Create, read, change and delete notes.")
+        .api(Notes.Http.contract(), notes_meta())
+}
+
+priv fn notes_meta() -> hemotype.ServiceMeta {
+    let m = Notes.Api.meta()
+    for o in mut m.ops {
+        if o.op == "create" {
+            o.examples_json.push(("basic", r#"{"title":"Buy milk","body":"two litres","status":"Draft","tags":["home"],"author":{"name":"Ada"}}"#))
+        }
+    }
+    m
+}

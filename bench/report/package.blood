@@ -1,0 +1,7 @@
+Package {
+    name: "bench_report"
+    version: "0.1.0"
+    entry: "report.main"
+    caps: [.Env, .Fs, .Stdio]
+    deps: []
+}

@@ -1,0 +1,93 @@
+namespace hemotype
+
+/// Cookie attributes for [[set_cookie]]. `max_age` is in seconds (`None` = session cookie).
+/// `domain` is empty for a host-only cookie. Defaults are the safe ones.
+pub struct CookieSpec {
+    pub name: str,
+    pub value: str,
+    pub max_age: Option<u64> = .None,
+    pub path: str = "/",
+    pub domain: str = "",
+    pub secure: bool = true,
+    pub http_only: bool = true,
+    pub same_site: http.SameSite = .Lax,
+}
+
+/// `text/html; charset=utf-8` answer. `body` is sent as is: escape untrusted text first.
+pub fn html(status: u16, body: str) -> http.Response {
+    resp_make(status, "text/html; charset=utf-8", body)
+}
+
+/// `text/plain; charset=utf-8` answer.
+pub fn text(status: u16, body: str) -> http.Response {
+    resp_make(status, "text/plain; charset=utf-8", body)
+}
+
+/// `application/json` answer from JSON text that is already encoded (for example the output of `std.json.encode`).
+pub fn json_text(status: u16, json: str) -> http.Response {
+    resp_make(status, "application/json", json)
+}
+
+/// Answer with a custom media type and raw bytes. A media type with CR/LF or control bytes gives a 500 problem.
+pub fn respond(status: u16, media_type: str, body: Vec<u8>) -> http.Response {
+    if !resp_valid_value(media_type) || media_type.len() == 0 {
+        return http.problem(500, "invalid media type")
+    }
+    http.Response { status, content_type: media_type.clone(), headers: "", body: .Bytes(body.clone()) }
+}
+
+/// Redirect to `url` with `status` (use 307 for the default; 301/302/303/308 are common). A `url` containing CR, LF or
+/// other control bytes, or a `status` outside 300..=399, is refused with a 500 problem so a header can never be injected.
+pub fn redirect(url: str, status: u16) -> http.Response {
+    if status < 300 || status > 399 {
+        return http.problem(500, "invalid redirect status")
+    }
+    if url.len() == 0 || !resp_valid_value(url) {
+        return http.problem(500, "invalid redirect target")
+    }
+    http.Response { status, content_type: "", headers: "", body: .Empty }.with_header("Location", url)
+}
+
+/// Replaces header `name` with `value`. An invalid name or value (CR, LF, control bytes) leaves `resp` unchanged.
+pub fn with_header(move resp: http.Response, name: str, value: str) -> http.Response {
+    resp.with_header(name, value)
+}
+
+/// Adds a `Set-Cookie` header built from `spec` (RFC 6265). A name, value, path or domain with characters
+/// outside the cookie grammar (`;`, CR, LF, space in a name...) or `SameSite=None` without `secure` gives a 500
+/// problem instead of a broken header.
+pub fn set_cookie(move resp: http.Response, spec: CookieSpec) -> http.Response {
+    let opts = http.CookieOptions { path: spec.path.clone(), max_age: spec.max_age, secure: spec.secure, http_only: spec.http_only, same_site: spec.same_site }
+    let line = match http.Cookie.format(spec.name, spec.value, opts) {
+        .Some(l) => l,
+        .None => return http.problem(500, "invalid cookie"),
+    }
+    if spec.domain.len() > 0 {
+        if !resp_domain_ok(spec.domain) { return http.problem(500, "invalid cookie domain") }
+        line.push("; Domain=")
+        line.push(spec.domain)
+    }
+    resp.with_added_header("Set-Cookie", line)
+}
+
+/// Adds a `Set-Cookie` that expires cookie `name` on `path` right away (`Max-Age=0`, empty value).
+pub fn delete_cookie(move resp: http.Response, name: str, path: str) -> http.Response {
+    set_cookie(resp, CookieSpec { name: name.clone(), value: "", max_age: .Some(0), path: path.clone() })
+}
+
+priv fn resp_make(status: u16, media_type: str, body: str) -> http.Response {
+    http.Response { status, content_type: media_type.clone(), headers: "", body: .Text(body.clone()) }
+}
+
+priv fn resp_valid_value(v: str) -> bool {
+    http.field_value_end(v, 0, v.len()) == v.len()
+}
+
+priv fn resp_domain_ok(d: str) -> bool {
+    for i in 0..d.len() {
+        let c = d.byte(i)
+        let ok = (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 45 || c == 46
+        if !ok { return false }
+    }
+    true
+}

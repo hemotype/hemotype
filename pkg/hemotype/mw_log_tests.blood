@@ -1,0 +1,50 @@
+namespace hemotype
+
+@derive(std.Json)
+struct MwLogLine { status: u64, route: str, bytes: u64 }
+
+test "access log writes one json line with every field" {
+    provide { std.sys.Random.Live, std.sys.Clock.Fixed, LogSink.Memory, MwBase, RequestId(RequestIdConfig.default()), AccessLog(AccessLogConfig.default()) } {
+        let r = http.call(.Get, "/items/7?q=1", "X-Request-Id: req-1")
+        assert r.status == 200
+        let lines = LogSink.lines()
+        assert lines.len() == 1
+        let line = lines[0].clone()
+        assert line.contains("\"method\":\"GET\"")
+        assert line.contains("\"path\":\"/items/7\"")
+        assert line.contains("\"route\":\"/items/{id}\"")
+        assert line.contains("\"status\":200")
+        assert line.contains("\"duration_ms\":")
+        assert line.contains("\"request_id\":\"req-1\"")
+        assert line.contains("\"bytes\":4")
+        assert line.contains("\"ts\":\"")
+        let parsed: MwLogLine = std.json.decode(line)?
+        assert parsed.status == 200
+        assert parsed.route == "/items/{id}"
+    }
+}
+
+test "access log skip switch hides a route" {
+    let cfg = AccessLogConfig.default().skip("/health")
+    provide { std.sys.Clock.Fixed, LogSink.Memory, MwBase, AccessLog(move cfg) } {
+        let _a = http.call(.Get, "/health")
+        let _b = http.call(.Get, "/hello")
+        let lines = LogSink.lines()
+        assert lines.len() == 1
+        assert lines[0].contains("\"path\":\"/hello\"")
+    }
+}
+
+test "blocking detector warns about a slow handler only" {
+    let cfg = BlockingConfig.default().with_threshold_ms(20)
+    provide { LogSink.Memory, MwBase, Blocking(move cfg) } {
+        let _fast = http.call(.Get, "/hello")
+        assert LogSink.lines().len() == 0
+        let _slow = http.call(.Get, "/slow")
+        let lines = LogSink.lines()
+        assert lines.len() == 1
+        assert lines[0].contains("\"msg\":\"slow handler\"")
+        assert lines[0].contains("\"level\":\"warn\"")
+        assert lines[0].contains("\"route\":\"/slow\"")
+    }
+}

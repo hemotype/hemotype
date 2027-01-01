@@ -1,0 +1,414 @@
+namespace hemotype.schema
+
+priv fn is_alnum(b: u8) -> bool {
+    (b >= 48 && b <= 57) || (b >= 65 && b <= 90) || (b >= 97 && b <= 122)
+}
+
+priv fn words(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let cur = ""
+    for i in 0..text.len() {
+        if is_alnum(text.byte(i)) {
+            cur.push(text[i..i + 1])
+        } else if cur.len() > 0 {
+            out.push(cur.clone())
+            cur = ""
+        }
+    }
+    if cur.len() > 0 { out.push(cur.clone()) }
+    out
+}
+
+priv fn capitalize(w: str) -> str {
+    let out = ""
+    out.push_byte(std.text.ascii_upper(w.byte(0) & 127))
+    out.push(w[1..w.len()])
+    out
+}
+
+priv fn uncapitalize(w: str) -> str {
+    let out = ""
+    out.push_byte(std.text.ascii_lower(w.byte(0) & 127))
+    out.push(w[1..w.len()])
+    out
+}
+
+priv fn guard_leading_digit(s: str) -> str {
+    if s.len() == 0 { return "_" }
+    let b = s.byte(0)
+    if b >= 48 && b <= 57 {
+        let out = "_"
+        out.push(s)
+        out
+    } else {
+        s.clone()
+    }
+}
+
+/// PascalCase TypeScript type name for `text` (ASCII letters and digits; `_`, `-` and other symbols split words).
+pub fn ts_name(text: str) -> str {
+    let out = ""
+    for w in words(text) { out.push(capitalize(w)) }
+    guard_leading_digit(out)
+}
+
+/// camelCase TypeScript identifier for `text` (same splitting rules as `ts_name`).
+pub fn ts_ident(text: str) -> str {
+    let out = ""
+    let first = true
+    for w in words(text) {
+        if first {
+            out.push(uncapitalize(w))
+            first = false
+        } else {
+            out.push(capitalize(w))
+        }
+    }
+    guard_leading_digit(out)
+}
+
+priv fn is_ts_identifier(s: str) -> bool {
+    if s.len() == 0 { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let letter = (b >= 65 && b <= 90) || (b >= 97 && b <= 122) || b == 95 || b == 36
+        if !letter && !(i > 0 && b >= 48 && b <= 57) { return false }
+    }
+    true
+}
+
+priv fn key_text(name: str) -> str {
+    if is_ts_identifier(name) { name.clone() } else { hemotype.schema.quote(name) }
+}
+
+// True when `t` has a `|` outside brackets, so it needs parentheses before `[]`.
+priv fn is_union(t: str) -> bool {
+    let depth: u64 = 0
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        if b == 123 || b == 40 || b == 91 || b == 60 { depth = depth + 1 }
+        if (b == 125 || b == 41 || b == 93 || b == 62) && depth > 0 { depth = depth - 1 }
+        if b == 124 && depth == 0 { return true }
+    }
+    false
+}
+
+priv fn with_null(t: str, s: Schema) -> str {
+    if s.nullable && s.kind != .Any && s.kind != .Null && t != "unknown" && t != "null" { "$t | null" } else { t.clone() }
+}
+
+priv fn union_text(list: Vec<Schema>) -> str {
+    let parts: Vec<str> = []
+    for s in list { parts.push(hemotype.schema.ts_type(s)) }
+    std.text.join(parts, " | ")
+}
+
+priv fn object_members(s: Schema) -> Vec<str> {
+    let parts: Vec<str> = []
+    for p in s.properties {
+        let mark = if p.required { "" } else { "?" }
+        parts.push("${key_text(p.name)}$mark: ${hemotype.schema.ts_type(p.schema)}")
+    }
+    if s.extra == .Typed && s.additional.len() > 0 {
+        parts.push("[key: string]: ${hemotype.schema.ts_type(s.additional[0])}")
+    }
+    parts
+}
+
+priv fn object_type(s: Schema) -> str {
+    if s.properties.len() == 0 {
+        if s.extra == .Typed && s.additional.len() > 0 { return "Record<string, ${hemotype.schema.ts_type(s.additional[0])}>" }
+        return "Record<string, unknown>"
+    }
+    "{ ${std.text.join(object_members(s), "; ")} }"
+}
+
+/// The TypeScript type text for `s`.
+pub fn ts_type(s: Schema) -> str {
+    if s.ref_name != "" { return with_null(ts_name(s.ref_name), s) }
+    if s.enum_json.len() > 0 { return with_null(std.text.join(s.enum_json, " | "), s) }
+    if s.const_json != "" { return with_null(s.const_json, s) }
+    if s.any_of.len() > 0 { return with_null(union_text(s.any_of), s) }
+    if s.one_of.len() > 0 { return with_null(union_text(s.one_of), s) }
+    let base = match s.kind {
+        .Any => "unknown",
+        .Null => "null",
+        .Bool => "boolean",
+        .Integer => "number",
+        .Number => "number",
+        .String => "string",
+        .Array => {
+            let inner = if s.items.len() > 0 { hemotype.schema.ts_type(s.items[0]) } else { "unknown" }
+            if is_union(inner) { "(${inner})[]" } else { "${inner}[]" }
+        },
+        .Object => object_type(s),
+    }
+    with_null(base, s)
+}
+
+/// TypeScript declarations (`export interface` or `export type`) for every component schema.
+pub fn ts_interfaces(doc: OpenApi) -> str {
+    let out = ""
+    for n in doc.schemas {
+        let s = n.schema
+        if s.description != "" { out.push("/** ${s.description} */\n") }
+        let name = ts_name(n.name)
+        let is_interface = s.kind == .Object && s.ref_name == "" && !s.nullable && s.any_of.len() == 0
+            && s.one_of.len() == 0 && s.enum_json.len() == 0 && (s.properties.len() > 0 || s.extra != .Typed)
+        if is_interface {
+            out.push("export interface $name {\n")
+            for m in object_members(s) { out.push("  $m;\n") }
+            out.push("}\n")
+        } else {
+            out.push("export type $name = ${hemotype.schema.ts_type(s)};\n")
+        }
+    }
+    out
+}
+
+priv fn op_name(op: Operation) -> str {
+    if op.operation_id != "" { ts_ident(op.operation_id) } else { ts_ident("${op.method}_${op.path}") }
+}
+
+priv fn body_media(op: Operation) -> Vec<Media> {
+    let out: Vec<Media> = []
+    if op.request_body.len() == 0 { return out }
+    let content = op.request_body[0].content
+    for m in content {
+        if m.media_type == "application/json" {
+            out.push(m.clone())
+            return out
+        }
+    }
+    if content.len() > 0 { out.push(content[0].clone()) }
+    out
+}
+
+// Fields of the `input` object, as `(key, type, optional, source)` where source is `path|query|header|body`.
+priv fn input_fields(op: Operation) -> Vec<(str, str, bool, str)> {
+    let out: Vec<(str, str, bool, str)> = []
+    for pass in 0..3 {
+        for p in op.parameters {
+            let want: ParamIn = match pass { 0 => .Path, 1 => .Query, _ => .Header }
+            if p.location == want {
+                let src = match pass { 0 => "path", 1 => "query", _ => "header" }
+                let optional = !(p.required || p.location == .Path)
+                out.push((p.name.clone(), hemotype.schema.ts_type(p.schema), optional, src))
+            }
+        }
+    }
+    let media = body_media(op)
+    if media.len() > 0 {
+        out.push(("body", hemotype.schema.ts_type(media[0].schema), !op.request_body[0].required, "body"))
+    }
+    out
+}
+
+priv fn input_type(fields: Vec<(str, str, bool, str)>) -> str {
+    let parts: Vec<str> = []
+    for f in fields {
+        let mark = if f.2 { "?" } else { "" }
+        parts.push("${key_text(f.0)}$mark: ${f.1}")
+    }
+    "{ ${std.text.join(parts, "; ")} }"
+}
+
+priv fn all_optional(fields: Vec<(str, str, bool, str)>) -> bool {
+    for f in fields {
+        if !f.2 { return false }
+    }
+    true
+}
+
+priv fn result_schema(op: Operation) -> Vec<Schema> {
+    let out: Vec<Schema> = []
+    for r in op.responses {
+        if r.status.starts_with("2") && r.content.len() > 0 {
+            let pick = r.content[0].schema.clone()
+            for m in r.content {
+                if m.media_type == "application/json" { pick = m.schema.clone() }
+            }
+            out.push(pick)
+            return out
+        }
+    }
+    out
+}
+
+priv fn result_type(op: Operation) -> str {
+    let r = result_schema(op)
+    if r.len() > 0 { hemotype.schema.ts_type(r[0]) } else { "void" }
+}
+
+/// A TypeScript method signature for `op`, e.g. `getNote(input: { id: number }): Promise<Note>`.
+pub fn ts_signature(op: Operation) -> str {
+    let fields = input_fields(op)
+    let arg = if fields.len() == 0 {
+        ""
+    } else if all_optional(fields) {
+        "input?: ${input_type(fields)}"
+    } else {
+        "input: ${input_type(fields)}"
+    }
+    "${op_name(op)}($arg): Promise<${result_type(op)}>"
+}
+
+priv fn collect_refs(s: Schema, mut out: Vec<str>) {
+    if s.ref_name != "" && !out.contains(s.ref_name.clone()) { out.push(s.ref_name.clone()) }
+    for p in s.properties { collect_refs(p.schema, mut out) }
+    for a in s.additional { collect_refs(a, mut out) }
+    for a in s.items { collect_refs(a, mut out) }
+    for a in s.any_of { collect_refs(a, mut out) }
+    for a in s.one_of { collect_refs(a, mut out) }
+}
+
+priv fn op_refs(op: Operation) -> Vec<str> {
+    let out: Vec<str> = []
+    for p in op.parameters { collect_refs(p.schema, mut out) }
+    for m in body_media(op) { collect_refs(m.schema, mut out) }
+    for s in result_schema(op) { collect_refs(s, mut out) }
+    out
+}
+
+priv fn access(key: str) -> str {
+    if is_ts_identifier(key) { "input.$key" } else { "input[${hemotype.schema.quote(key)}]" }
+}
+
+priv fn path_expr(path: str) -> str {
+    let parts = std.text.split(path, "{")
+    let out = hemotype.schema.quote(parts[0])
+    for i in 1..parts.len() {
+        let seg = std.text.split(parts[i], "}")
+        out.push(" + encodeURIComponent(String(${access(seg[0])}))")
+        if seg.len() > 1 && seg[1] != "" {
+            out.push(" + ")
+            out.push(hemotype.schema.quote(seg[1]))
+        }
+    }
+    out
+}
+
+priv fn op_file(op: Operation) -> str {
+    let fields = input_fields(op)
+    let lines: Vec<str> = []
+    lines.push("import type { ApiClient } from \"../client.js\";")
+    let refs = op_refs(op)
+    if refs.len() > 0 {
+        let names: Vec<str> = []
+        for r in refs { names.push(ts_name(r)) }
+        lines.push("import type { ${std.text.join(names, ", ")} } from \"../types.js\";")
+    }
+    lines.push("")
+    let arg = if fields.len() == 0 {
+        ""
+    } else if all_optional(fields) {
+        ", input: ${input_type(fields)} = {}"
+    } else {
+        ", input: ${input_type(fields)}"
+    }
+    lines.push("export async function ${op_name(op)}(client: ApiClient$arg): Promise<${result_type(op)}> {")
+    let has_query = false
+    let has_header = false
+    for f in fields {
+        if f.3 == "query" { has_query = true }
+        if f.3 == "header" { has_header = true }
+    }
+    if has_query { lines.push("  const query = new URLSearchParams();") }
+    if has_header { lines.push("  const headers: Record<string, string> = {};") }
+    for f in fields {
+        if f.3 == "query" {
+            lines.push("  {")
+            lines.push("    const value: unknown = ${access(f.0)};")
+            lines.push("    if (value !== undefined && value !== null) {")
+            lines.push("      for (const item of Array.isArray(value) ? value : [value]) {")
+            lines.push("        query.append(${hemotype.schema.quote(f.0)}, String(item));")
+            lines.push("      }")
+            lines.push("    }")
+            lines.push("  }")
+        }
+        if f.3 == "header" {
+            lines.push("  if (${access(f.0)} !== undefined) {")
+            lines.push("    headers[${hemotype.schema.quote(f.0)}] = String(${access(f.0)});")
+            lines.push("  }")
+        }
+    }
+    let opts: Vec<str> = []
+    if has_query { opts.push("query") }
+    if has_header { opts.push("headers") }
+    if body_media(op).len() > 0 { opts.push("body: input.body") }
+    let tail = if opts.len() > 0 { ", { ${std.text.join(opts, ", ")} }" } else { "" }
+    lines.push("  return client.request<${result_type(op)}>(${hemotype.schema.quote(std.text.upper(op.method))}, ${path_expr(op.path)}$tail);")
+    lines.push("}")
+    lines.push("")
+    std.text.join(lines, "\n")
+}
+
+priv fn client_ts() -> str {
+    r#"export class ProblemError extends Error {
+  readonly status: number;
+  readonly problem: unknown;
+
+  constructor(status: number, problem: unknown) {
+    super("HTTP " + status);
+    this.name = "ProblemError";
+    this.status = status;
+    this.problem = problem;
+  }
+}
+
+export interface RequestInit2 {
+  query?: URLSearchParams;
+  headers?: Record<string, string>;
+  body?: unknown;
+}
+
+export class ApiClient {
+  baseUrl: string;
+  headers: Record<string, string>;
+
+  constructor(baseUrl: string, headers: Record<string, string> = {}) {
+    this.baseUrl = baseUrl.replace(/\/+$/, "");
+    this.headers = headers;
+  }
+
+  async request<T>(method: string, path: string, init: RequestInit2 = {}): Promise<T> {
+    const search = init.query !== undefined ? init.query.toString() : "";
+    const url = this.baseUrl + path + (search === "" ? "" : "?" + search);
+    const headers: Record<string, string> = { accept: "application/json", ...this.headers, ...(init.headers ?? {}) };
+    let body: string | undefined;
+    if (init.body !== undefined) {
+      headers["content-type"] = "application/json";
+      body = JSON.stringify(init.body);
+    }
+    const response = await fetch(url, { method, headers, body });
+    const text = await response.text();
+    const data: unknown = text === "" ? undefined : JSON.parse(text);
+    if (response.status >= 400) {
+      throw new ProblemError(response.status, data);
+    }
+    return data as T;
+  }
+}
+"#
+}
+
+/// The generated TypeScript client as `(relative path, contents)` pairs: `types.ts`, `client.ts`,
+/// `ops/<name>.ts` per operation and `index.ts`.
+pub fn ts_client_files(doc: OpenApi) -> Vec<(str, str)> {
+    let files: Vec<(str, str)> = []
+    let types = ts_interfaces(doc)
+    if types == "" { types = "export {};\n" }
+    files.push(("types.ts", types))
+    files.push(("client.ts", client_ts()))
+    let index: Vec<str> = []
+    index.push("export * from \"./client.js\";")
+    index.push("export * from \"./types.js\";")
+    for op in doc.operations {
+        let name = op_name(op)
+        files.push(("ops/${name}.ts", op_file(op)))
+        index.push("export { $name } from \"./ops/${name}.js\";")
+    }
+    index.push("")
+    files.push(("index.ts", std.text.join(index, "\n")))
+    files
+}

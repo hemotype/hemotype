@@ -1,0 +1,609 @@
+namespace hemotype
+
+@derive(Copy, Eq, Show, std.Json, hemotype.Model, http.ParamValue)
+priv enum PaColor { Red, Blue }
+
+@derive(Eq, Show, http.Query, std.Json, hemotype.Model)
+priv struct PaPage {
+    page: u64 = 1,
+    size: u64 = 10,
+    sort: Option<str>,
+}
+
+/// Fixture for routing and parameter parity rows.
+@derive(http.Api, hemotype.ApiMeta)
+priv service PaRoute {
+    /// Reads.
+    @http.get(path: "/r")
+    fn r_get() -> str
+    /// Creates.
+    @http.post(path: "/r")
+    fn r_post() -> str
+    /// Replaces.
+    @http.put(path: "/r")
+    fn r_put() -> str
+    /// Patches.
+    @http.patch(path: "/r")
+    fn r_patch() -> str
+    /// Deletes.
+    @http.delete(path: "/r")
+    fn r_delete() -> str
+    /// Options.
+    @http.options(path: "/r/opt")
+    fn r_options() -> str
+    /// Trace.
+    @http.trace(path: "/r/trace")
+    fn r_trace() -> str
+    /// Head.
+    @http.head(path: "/r/head")
+    fn r_head()
+    /// Fixed path declared before the parameterized one.
+    @http.get(path: "/items/special")
+    fn item_special() -> str
+    /// Typed path param.
+    @http.get(path: "/items/{id}")
+    fn item(id: u64) -> str
+    /// Enum path param.
+    @http.get(path: "/colors/{c}")
+    fn color(c: PaColor) -> str
+    /// Sub-path.
+    @http.get(path: "/files/*rest")
+    fn files(rest: str) -> str
+    /// Query params.
+    @http.get(path: "/q")
+    @http.query_params(n, flag, who, tags, item_query: "item-query")
+    @hemotype.param(who_description: "Who", who_deprecated: true, flag_hidden: true)
+    fn q(n: Option<u64>, flag: Option<bool>, who: str, tags: Vec<str>, item_query: Option<str>) -> str
+    /// Header and cookie.
+    @http.get(path: "/hc")
+    @http.headers(tenant: "X-Tenant", token: "X-Token")
+    @http.cookies(sid: "sid")
+    fn hc(tenant: str, token: Option<str>, sid: Option<str>) -> str
+    /// Parameter model.
+    @http.get(path: "/page")
+    @http.query_struct(p)
+    fn page(p: PaPage) -> str
+    /// Model plus single params plus path.
+    @http.get(path: "/page/{id}")
+    @http.query_struct(p)
+    @http.query_params(extra)
+    fn page_mix(id: u64, p: PaPage, extra: Option<str>) -> str
+    /// Raw request.
+    @http.get(path: "/raw")
+    @http.request(req)
+    fn raw(req: http.Request) -> str
+}
+
+layer PaRoute.Impl: PaRoute {
+    fn r_get() -> str { "get" }
+    fn r_post() -> str { "post" }
+    fn r_put() -> str { "put" }
+    fn r_patch() -> str { "patch" }
+    fn r_delete() -> str { "delete" }
+    fn r_options() -> str { "options" }
+    fn r_trace() -> str { "trace" }
+    fn r_head() { }
+    fn item_special() -> str { "special" }
+    fn item(id: u64) -> str { "item ${id}" }
+    fn color(c: PaColor) -> str { if c == PaColor.Red { "red" } else { "blue" } }
+    fn files(rest: str) -> str { "file ${rest}" }
+    fn q(n: Option<u64>, flag: Option<bool>, who: str, tags: Vec<str>, item_query: Option<str>) -> str {
+        "n=${n ?? 0} flag=${flag ?? false} who=${who} tags=${tags.len()} iq=${item_query ?? "-"}"
+    }
+    fn hc(tenant: str, token: Option<str>, sid: Option<str>) -> str {
+        "t=${tenant} tok=${token ?? "-"} sid=${sid ?? "-"}"
+    }
+    fn page(p: PaPage) -> str { "page=${p.page} size=${p.size} sort=${p.sort ?? "-"}" }
+    fn page_mix(id: u64, p: PaPage, extra: Option<str>) -> str { "id=${id} page=${p.page} x=${extra ?? "-"}" }
+    fn raw(req: http.Request) -> str { "pat=${req.route_pattern() ?? "?"} h=${req.header("x-probe") ?? "-"}" }
+}
+
+priv fn pa_text(r: http.Response) -> str {
+    match r.body {
+        .Text(t) => t.clone(),
+        _ => "",
+    }
+}
+
+priv fn pa_spec() -> Spec {
+    Spec.new("Pa").api(PaRoute.Http.contract(), PaRoute.Api.meta())
+}
+
+test "pa routing: every method has a decorator" {
+    provide { PaRoute.Impl, PaRoute.Http.App } {
+        assert pa_text(http.call(.Get, "/r")) == "get"
+        assert pa_text(http.call(.Post, "/r")) == "post"
+        assert pa_text(http.call(.Put, "/r")) == "put"
+        assert pa_text(http.call(.Patch, "/r")) == "patch"
+        assert pa_text(http.call(.Delete, "/r")) == "delete"
+        assert pa_text(http.call(.Options, "/r/opt")) == "options"
+        assert pa_text(http.call(.Trace, "/r/trace")) == "trace"
+        assert http.call(.Head, "/r/head").status == 204
+    }
+}
+
+test "pa routing: HEAD is answered for a GET route, fixed paths win over parameterized ones" {
+    provide { PaRoute.Impl, PaRoute.Http.App } {
+        let h = http.call(.Head, "/r")
+        assert h.status == 200
+        assert http.call(.Head, "/nothing").status == 404
+        assert pa_text(http.call(.Get, "/items/special")) == "special"
+        assert pa_text(http.call(.Get, "/items/7")) == "item 7"
+    }
+}
+
+test "pa params: typed path, enum path, sub-path" {
+    provide { PaRoute.Impl, PaRoute.Http.App, App(move pa_spec()) } {
+        assert pa_text(http.call(.Get, "/items/42")) == "item 42"
+        let bad = http.call(.Get, "/items/abc")
+        assert bad.status == 422
+        assert pa_text(http.call(.Get, "/colors/Blue")) == "blue"
+        assert http.call(.Get, "/colors/Green").status == 422
+        assert pa_text(http.call(.Get, "/files/a/b/c.txt")) == "file a/b/c.txt"
+    }
+}
+
+test "pa params: query defaults, optional, required, booleans, repeated keys, alias" {
+    provide { PaRoute.Impl, PaRoute.Http.App, App(move pa_spec()) } {
+        assert pa_text(http.call(.Get, "/q?who=a")) == "n=0 flag=false who=a tags=0 iq=-"
+        assert pa_text(http.call(.Get, "/q?who=a&n=5&flag=1&tags=x&tags=y&item-query=z")) == "n=5 flag=true who=a tags=2 iq=z"
+        assert pa_text(http.call(.Get, "/q?who=a&flag=TRUE")) == "n=0 flag=true who=a tags=0 iq=-"
+        let missing = http.call(.Get, "/q")
+        assert missing.status == 422
+        assert missing.content_type.starts_with("application/problem+json")
+        assert http.call(.Get, "/q?who=a&n=abc").status == 422
+    }
+}
+
+test "pa params: description, deprecated and hidden reach the document, alias is the wire name" {
+    provide { PaRoute.Impl, PaRoute.Http.App, App(move pa_spec()) } {
+        let doc = pa_text(http.call(.Get, "/openapi.json"))
+        assert doc.contains("\"name\":\"item-query\"")
+        assert doc.contains("\"description\":\"Who\"")
+        assert doc.contains("\"deprecated\":true")
+        assert !doc.contains("\"name\":\"flag\"")
+    }
+}
+
+test "pa params: headers, cookies" {
+    provide { PaRoute.Impl, PaRoute.Http.App, App(move pa_spec()) } {
+        let r = http.call(.Get, "/hc", "X-Tenant: acme\r\nCookie: sid=s1; other=2")
+        assert pa_text(r) == "t=acme tok=- sid=s1"
+        let r2 = http.call(.Get, "/hc", "x-tenant: acme\r\nX-Token: k")
+        assert pa_text(r2) == "t=acme tok=k sid=-"
+        assert http.call(.Get, "/hc").status == 422
+    }
+}
+
+test "pa params: parameter model, optional model, mixed with single params and path" {
+    provide { PaRoute.Impl, PaRoute.Http.App, App(move pa_spec()) } {
+        assert pa_text(http.call(.Get, "/page")) == "page=1 size=10 sort=-"
+        assert pa_text(http.call(.Get, "/page?page=3&sort=asc")) == "page=3 size=10 sort=asc"
+        assert pa_text(http.call(.Get, "/page/9?page=2&extra=e")) == "id=9 page=2 x=e"
+    }
+}
+
+test "pa params: raw request" {
+    provide { PaRoute.Impl, PaRoute.Http.App } {
+        assert pa_text(http.call(.Get, "/raw", "X-Probe: p")) == "pat=/raw h=p"
+    }
+}
+
+/// Child router used by the composition tests.
+@derive(http.Api, hemotype.ApiMeta)
+@hemotype.Api(tags: "child", description: "Child router")
+priv service PaChild {
+    /// Lists.
+    @http.get(path: "/ping")
+    fn ping() -> str
+    /// Echoes a body.
+    @http.post(path: "/echo")
+    @http.raw_body(raw)
+    fn echo(raw: [u8]) -> str
+}
+
+layer PaChild.Impl: PaChild {
+    fn ping() -> str { "pong" }
+    fn echo(raw: [u8]) -> str { "len=${raw.len()}" }
+}
+
+/// Root: the same child under two prefixes.
+@derive(http.Api)
+@http.Api(prefix: "/api")
+priv service PaRoot {
+    @http.mount(path: "/v1")
+    fn v1(mut r: http.At<PaChild.Http.Routes>) -> http.Response
+
+    @http.mount(path: "/v2")
+    fn v2(mut r: http.At<PaChild.Http.Routes>) -> http.Response
+}
+
+layer PaRoot.Live: PaRoot needs { PaChild } {
+    fn v1(mut r: http.At<PaChild.Http.Routes>) -> http.Response { PaChild.Http.handle(mut r) }
+    fn v2(mut r: http.At<PaChild.Http.Routes>) -> http.Response { PaChild.Http.handle(mut r) }
+}
+
+/// Request-class style layer: reads the body before the route runs and reports its size.
+layer PaBodyProbe: http.App needs { http.App } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
+    fn handle(mut req: http.Request) -> http.Response {
+        let n = req.body_bytes().len()
+        http.App.handle(mut req).with_header("X-Seen-Body", "${n}")
+    }
+}
+
+test "pa routing: a router mounted under a prefix and the same router under two prefixes" {
+    provide { PaChild.Impl, PaRoot.Live, PaRoot.Http.App } {
+        assert pa_text(http.call(.Get, "/api/v1/ping")) == "pong"
+        assert pa_text(http.call(.Get, "/api/v2/ping")) == "pong"
+        assert http.call(.Get, "/ping").status == 404
+        let c = PaRoot.Http.contract()
+        assert c.prefix == "/api"
+        assert c.endpoints.len() == 4
+        assert c.endpoints[0].path == "/api/v1/ping"
+        assert c.endpoints[2].path == "/api/v2/ping"
+    }
+}
+
+test "pa routing: router tags and description come from the service attribute and merge into the document" {
+    provide { PaChild.Impl, PaRoot.Live, PaRoot.Http.App, App(move Spec.new("Pa").api(PaRoot.Http.contract(), ServiceMeta.with_op_tags(PaChild.Api.meta()))) } {
+        let doc = pa_text(http.call(.Get, "/openapi.json"))
+        assert doc.contains("\"/api/v1/ping\"")
+        assert doc.contains("\"tags\":[\"child\"]")
+    }
+}
+
+test "pa routing: url_for builds the path of a named route, prefix aware" {
+    let u = PaChild.Http.Url { prefix: "/api/v1" }
+    assert u.of(.Ping) == "/api/v1/ping"
+    let r = PaRoute.Http.Url {}
+    assert r.of(.Item { id: 5 }) == "/items/5"
+}
+
+test "pa routing: a wrapping layer pre-processes every request (custom request class)" {
+    provide { PaChild.Impl, PaChild.Http.App, PaBodyProbe } {
+        let r = http.call(.Post, "/echo", "Content-Type: application/octet-stream", "hello")
+        assert r.header("X-Seen-Body") == .Some("5")
+        assert pa_text(r) == "len=5"
+    }
+}
+
+@derive(std.Json, Eq, Show, hemotype.Model)
+priv struct PaAddr { city: str }
+
+@derive(std.Json, Eq, Show, hemotype.Model)
+priv struct PaUser {
+    @hemotype.Model(min_len: 3, max_len: 8, pattern: "^[a-z]+$$", description: "Login name")
+    name: str,
+    @hemotype.Model(ge: 18, lt: 130)
+    age: u8,
+    email: hemotype.Email,
+    id: hemotype.Uuid,
+    born: hemotype.Date,
+    seen: hemotype.DateTime,
+    at: hemotype.Time,
+    span: hemotype.Duration,
+    balance: hemotype.Decimal,
+    site: hemotype.Url,
+    blob: hemotype.Base64,
+    @hemotype.Model(min_items: 1, max_items: 3, unique: true)
+    tags: Vec<str>,
+    addr: Option<PaAddr>,
+    attrs: Map<str, u64>,
+}
+
+@derive(std.Json, Eq, Show, hemotype.Model)
+priv struct PaPatch {
+    title: Option<str>,
+    note: Option<str>,
+}
+
+@derive(Copy, std.Json, Eq, Show, hemotype.Model)
+@hemotype.Model(forbid_extra: true)
+priv struct PaStrict { a: u64 }
+
+@derive(std.Json, Eq, Show, hemotype.Model)
+priv struct PaPair {
+    first: PaAddr,
+    second: PaAddr,
+}
+
+/// Fixture for validation and body rows.
+@derive(http.Api, hemotype.ApiMeta)
+priv service PaBody {
+    /// Rich model.
+    @http.post(path: "/users", status: 201)
+    @http.body(u)
+    fn user(u: PaUser) -> PaUser
+    /// Top-level array.
+    @http.post(path: "/nums")
+    @http.body(xs)
+    fn nums(xs: Vec<u64>) -> str
+    /// Dict body.
+    @http.post(path: "/dict")
+    @http.body(m)
+    fn dict(m: Map<str, Vec<u64>>) -> str
+    /// Partial update.
+    @http.patch(path: "/notes/{id}")
+    @http.body(p)
+    fn patch(id: u64, p: PaPatch) -> str
+    /// Strict model.
+    @http.post(path: "/strict")
+    @http.body(s)
+    fn strict(s: PaStrict) -> str
+    /// Embedded: two models under their keys come as one wrapper model.
+    @http.post(path: "/pair")
+    @http.body(p)
+    fn pair(p: PaPair) -> str
+    /// Query constraints and a custom check.
+    @http.get(path: "/lim")
+    @http.query_params(code, n)
+    @hemotype.param(code_min_len: 2, code_max_len: 4, code_pattern: "^[A-Z]+$$", n_ge: 1, n_le: 5)
+    fn lim(code: str, n: u64) -> str
+    /// Rejects unknown keys.
+    @http.get(path: "/known")
+    @http.query_params(a)
+    fn known(a: Option<str>) -> str
+    /// Custom validator inside the handler.
+    @http.get(path: "/even")
+    @http.query_params(n)
+    fn even(n: u64) -> str fails { http.Answered }
+}
+
+layer PaBody.Impl: PaBody {
+    fn user(u: PaUser) -> PaUser { u.clone() }
+    fn nums(xs: Vec<u64>) -> str { "sum=${xs.len()}" }
+    fn dict(m: Map<str, Vec<u64>>) -> str { "keys=${m.len()}" }
+    fn patch(id: u64, p: PaPatch) -> str { "id=${id} title=${p.title ?? "-"} note=${p.note ?? "-"}" }
+    fn strict(s: PaStrict) -> str { "a=${s.a}" }
+    fn pair(p: PaPair) -> str { "${p.first.city}+${p.second.city}" }
+    fn lim(code: str, n: u64) -> str { "${code}${n}" }
+    fn even(n: u64) -> str fails { http.Answered } {
+        if n % 2 != 0 { fail hemotype.problem(422, "n must be even") }
+        "even ${n}"
+    }
+    fn known(a: Option<str>) -> str { "a=${a ?? "-"}" }
+}
+
+priv const PA_JSON: str = "Content-Type: application/json"
+
+priv fn pa_body_spec() -> Spec {
+    Spec.new("PaBody").forbid_unknown_query(true).api(PaBody.Http.contract(), PaBody.Api.meta())
+}
+
+priv const PA_USER_OK: str = r#"{"name":"ada","age":30,"email":"a@b.co","id":"123e4567-e89b-12d3-a456-426614174000","born":"2000-01-02","seen":"2000-01-02T03:04:05Z","at":"03:04:05","span":"PT1H","balance":"12.50","site":"https://x.io","blob":"aGk=","tags":["a","b"],"addr":{"city":"Rome"},"attrs":{"k":1}}"#
+
+test "pa validation: rich types, nested models, lists and dicts travel through the typed body" {
+    provide { PaBody.Impl, PaBody.Http.App, App(move pa_body_spec()) } {
+        let r = http.call(.Post, "/users", PA_JSON, PA_USER_OK)
+        assert r.status == 201
+        let back = pa_text(r)
+        assert back.contains("\"email\":\"a@b.co\"")
+        assert back.contains("\"blob\":\"aGk=\"")
+        assert back.contains("\"addr\":{\"city\":\"Rome\"}")
+        assert pa_text(http.call(.Post, "/nums", PA_JSON, "[1,2,3]")) == "sum=3"
+        assert pa_text(http.call(.Post, "/dict", PA_JSON, "{\"a\":[1],\"b\":[]}")) == "keys=2"
+        assert http.call(.Post, "/nums", PA_JSON, "{\"a\":1}").status == 422
+        assert http.call(.Post, "/dict", PA_JSON, "{\"a\":[\"x\"]}").status == 422
+    }
+}
+
+test "pa validation: field constraints and rich formats report every error with its location" {
+    provide { PaBody.Impl, PaBody.Http.App, App(move pa_body_spec()) } {
+        let bad = r#"{"name":"A","age":9,"email":"nope","id":"x","born":"2000-13-40","seen":"x","at":"x","span":"x","balance":"abc","site":"nope","blob":"aGk=","tags":["a","a"],"attrs":{}}"#
+        let r = http.call(.Post, "/users", PA_JSON, bad)
+        assert r.status == 422
+        assert r.content_type.starts_with("application/problem+json")
+        let t = pa_text(r)
+        assert t.contains("urn:hemotype:validation")
+        assert t.contains("\"rule\":\"min_len\"")
+        assert t.contains("\"rule\":\"pattern\"")
+        assert t.contains("\"rule\":\"ge\"")
+        assert t.contains("\"rule\":\"format\"")
+        assert t.contains("\"rule\":\"unique\"")
+        assert t.contains("\"loc\":[\"body\",\"email\"]")
+        assert t.contains("\"field\":\"tags")
+    }
+}
+
+test "pa validation: query constraints, unknown query keys, forbid_extra on models" {
+    provide { PaBody.Impl, PaBody.Http.App, App(move pa_body_spec()) } {
+        assert pa_text(http.call(.Get, "/lim?code=AB&n=3")) == "AB3"
+        let r = http.call(.Get, "/lim?code=a&n=9")
+        assert r.status == 422
+        let t = pa_text(r)
+        assert t.contains("\"rule\":\"min_len\"") || t.contains("\"rule\":\"pattern\"")
+        assert t.contains("\"rule\":\"le\"")
+        let u = http.call(.Get, "/known?a=1&zzz=2")
+        assert u.status == 422
+        assert pa_text(u).contains("\"rule\":\"extra\"")
+        assert pa_text(http.call(.Get, "/known?a=1")) == "a=1"
+        let s = http.call(.Post, "/strict", PA_JSON, "{\"a\":1,\"b\":2}")
+        assert s.status == 422
+        assert pa_text(s).contains("\"rule\":\"extra\"")
+    }
+}
+
+test "pa body: PATCH applies only the fields that were sent, an embedded wrapper keeps its keys" {
+    provide { PaBody.Impl, PaBody.Http.App, App(move pa_body_spec()) } {
+        assert pa_text(http.call(.Patch, "/notes/4", PA_JSON, "{\"title\":\"t\"}")) == "id=4 title=t note=-"
+        assert pa_text(http.call(.Patch, "/notes/4", PA_JSON, "{\"note\":null}")) == "id=4 title=- note=-"
+        assert pa_text(http.call(.Patch, "/notes/4", PA_JSON, "{}")) == "id=4 title=- note=-"
+        let e = http.call(.Post, "/pair", PA_JSON, "{\"first\":{\"city\":\"a\"},\"second\":{\"city\":\"b\"}}")
+        assert pa_text(e) == "a+b"
+        assert http.call(.Post, "/pair", PA_JSON, "{\"first\":{\"city\":\"a\"}}").status == 422
+        assert http.call(.Post, "/nums", "Content-Type: text/plain", "[1]").status == 415
+    }
+}
+
+@derive(std.Json, Eq, Show, hemotype.Model)
+priv struct PaStored { id: u64, name: str, password: str }
+
+@derive(std.Json, Eq, Show, hemotype.Model)
+priv struct PaPublic { id: u64, name: str }
+
+@derive(std.Json, Eq, Show, hemotype.Model)
+priv struct PaSparse {
+    id: u64,
+    @std.Json(omit_empty: true)
+    note: str = "",
+}
+
+@derive(std.Json, Eq, Show, hemotype.Model)
+priv enum PaEither { Num { n: u64 }, Word { w: str } }
+
+/// Fixture for response rows.
+@derive(http.Api, hemotype.ApiMeta)
+priv service PaResp {
+    /// Plain data in, JSON out, default status 201.
+    @http.post(path: "/made", status: 201)
+    fn made() -> PaPublic
+    /// Filtered output.
+    @http.get(path: "/me")
+    fn me() -> PaPublic
+    /// Trimmed output.
+    @http.get(path: "/sparse")
+    fn sparse() -> PaSparse
+    /// Union response.
+    @http.get(path: "/either/{n}")
+    fn either(n: u64) -> PaEither
+    /// Free-form dict.
+    @http.get(path: "/free")
+    fn free() -> Map<str, str>
+    /// List.
+    @http.get(path: "/list")
+    fn list() -> Vec<PaPublic>
+    /// Returns nothing.
+    @http.delete(path: "/gone", status: 204)
+    fn gone()
+    /// Redirect.
+    @http.get(path: "/go")
+    fn go() -> http.Response
+    /// Page.
+    @http.get(path: "/page-html")
+    fn page_html() -> http.Response
+    /// Custom media type.
+    @http.get(path: "/csv")
+    fn csv() -> http.Response
+    /// Status, header and cookie through With.
+    @http.post(path: "/login")
+    fn login() -> http.With<PaPublic>
+    /// Alternative status.
+    @http.post(path: "/maybe")
+    @http.query_params(later)
+    fn maybe(later: Option<bool>) -> http.With<PaPublic>
+    /// Encodes any value as JSON.
+    @http.get(path: "/enc")
+    fn enc() -> http.Response
+    /// Plain text.
+    @http.get(path: "/txt")
+    fn txt() -> str
+}
+
+layer PaResp.Impl: PaResp {
+    fn made() -> PaPublic { PaPublic { id: 1, name: "ada" } }
+    fn me() -> PaPublic {
+        let s = PaStored { id: 3, name: "bo", password: "hunter2" }
+        PaPublic { id: s.id, name: s.name.clone() }
+    }
+    fn sparse() -> PaSparse { PaSparse { id: 1 } }
+    fn either(n: u64) -> PaEither { if n > 0 { PaEither.Num { n } } else { PaEither.Word { w: "zero" } } }
+    fn free() -> Map<str, str> {
+        let m: Map<str, str> = Map.new()
+        m.insert("k", "v")
+        m
+    }
+    fn list() -> Vec<PaPublic> { [PaPublic { id: 1, name: "a" }, PaPublic { id: 2, name: "b" }] }
+    fn gone() { }
+    fn go() -> http.Response { hemotype.redirect("/target", 307) }
+    fn page_html() -> http.Response { hemotype.html(200, "<h1>hi</h1>") }
+    fn csv() -> http.Response { hemotype.respond(200, "text/csv", std.bytes.of_str("a,b\n1,2\n")) }
+    fn login() -> http.With<PaPublic> {
+        http.With.new(201u16, PaPublic { id: 1, name: "ada" }).with_header("X-Id", "1").with_added_header("Set-Cookie", "sid=1; Path=/")
+    }
+    fn maybe(later: Option<bool>) -> http.With<PaPublic> {
+        let w = http.With.ok(PaPublic { id: 9, name: "z" })
+        if (later ?? false) { w.with_status(202) } else { w }
+    }
+    fn enc() -> http.Response { hemotype.json_text(200, std.json.encode(PaPublic { id: 5, name: "e" })) }
+    fn txt() -> str { "plain" }
+}
+
+/// App-wide default response class: every text/plain answer becomes text/html.
+layer PaDefaultHtml: http.App needs { http.App } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } { http.App.routes(mut b)? }
+    fn handle(mut req: http.Request) -> http.Response {
+        let r = http.App.handle(mut req)
+        if r.content_type.starts_with("text/plain") { r.with_content_type("text/html; charset=utf-8") } else { r }
+    }
+}
+
+test "pa responses: plain data becomes JSON, default status, filtering by return type, trimming" {
+    provide { PaResp.Impl, PaResp.Http.App } {
+        let m = http.call(.Post, "/made")
+        assert m.status == 201
+        assert m.content_type.starts_with("application/json")
+        assert pa_text(m) == "{\"id\":1,\"name\":\"ada\"}"
+        assert pa_text(http.call(.Get, "/me")) == "{\"id\":3,\"name\":\"bo\"}"
+        assert pa_text(http.call(.Get, "/sparse")) == "{\"id\":1}"
+        assert pa_text(http.call(.Get, "/free")) == "{\"k\":\"v\"}"
+        assert pa_text(http.call(.Get, "/list")) == "[{\"id\":1,\"name\":\"a\"},{\"id\":2,\"name\":\"b\"}]"
+        assert pa_text(http.call(.Get, "/either/2")) == "{\"Num\":{\"n\":2}}"
+        assert pa_text(http.call(.Get, "/either/0")) == "{\"Word\":{\"w\":\"zero\"}}"
+        assert http.call(.Delete, "/gone").status == 204
+        assert pa_text(http.call(.Get, "/enc")) == "{\"id\":5,\"name\":\"e\"}"
+    }
+}
+
+test "pa responses: the return type is documented and the status constant is in the document" {
+    provide { PaResp.Impl, PaResp.Http.App, App(move Spec.new("R").api(PaResp.Http.contract(), PaResp.Api.meta())) } {
+        let doc = pa_text(http.call(.Get, "/openapi.json"))
+        assert doc.contains("\"201\"")
+        assert doc.contains("\"#/components/schemas/PaPublic\"")
+        assert doc.contains("\"PaSparse\"")
+        assert doc.contains("\"PaEither\"")
+        assert !doc.contains("password")
+    }
+}
+
+test "pa responses: Response objects bypass conversion, redirect, html, text, custom media type" {
+    provide { PaResp.Impl, PaResp.Http.App } {
+        let g = http.call(.Get, "/go")
+        assert g.status == 307
+        assert g.header("Location") == .Some("/target")
+        let h = http.call(.Get, "/page-html")
+        assert h.content_type.starts_with("text/html")
+        assert pa_text(h) == "<h1>hi</h1>"
+        let c = http.call(.Get, "/csv")
+        assert c.content_type.starts_with("text/csv")
+        assert http.call(.Get, "/txt").content_type.starts_with("text/plain")
+    }
+}
+
+test "pa responses: an app-wide default response class through a wrapping layer" {
+    provide { PaResp.Impl, PaResp.Http.App, PaDefaultHtml } {
+        assert http.call(.Get, "/txt").content_type.starts_with("text/html")
+        assert http.call(.Get, "/me").content_type.starts_with("application/json")
+    }
+}
+
+test "pa responses: extra status codes, headers and cookies next to typed data" {
+    provide { PaResp.Impl, PaResp.Http.App } {
+        let l = http.call(.Post, "/login")
+        assert l.status == 201
+        assert l.header("X-Id") == .Some("1")
+        assert l.header("Set-Cookie") == .Some("sid=1; Path=/")
+        assert http.call(.Post, "/maybe").status == 200
+        assert http.call(.Post, "/maybe?later=true").status == 202
+    }
+}
+
+test "pa validation: a custom validator is a plain function that fails with a problem" {
+    provide { PaBody.Impl, PaBody.Http.App, App(move pa_body_spec()) } {
+        assert pa_text(http.call(.Get, "/even?n=4")) == "even 4"
+        let r = http.call(.Get, "/even?n=3")
+        assert r.status == 422
+        assert r.content_type.starts_with("application/problem+json")
+        assert pa_text(r).contains("n must be even")
+    }
+}

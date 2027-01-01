@@ -1,0 +1,48 @@
+namespace notes
+
+/// Where a note is in its life.
+@derive(Copy, std.Json, Eq, Show, hemotype.Model)
+pub enum Status { Draft, Published, Archived }
+
+/// Who wrote a note.
+@derive(std.Json, Eq, Show, hemotype.Model)
+pub struct Author {
+    @hemotype.Model(min_len: 1, max_len: 60, description: "Display name", example: "\"Ada\"")
+    name: str,
+    @hemotype.Model(format: "email", description: "Contact address")
+    email: Option<str>,
+}
+
+/// What a client sends to create or replace a note.
+@derive(std.Json, Eq, Show, hemotype.Model)
+pub struct NewNote {
+    @hemotype.Model(min_len: 1, max_len: 80, description: "Short headline; unique across notes", example: "\"Buy milk\"")
+    title: str,
+    @hemotype.Model(max_len: 2000, description: "Free text")
+    body: str,
+    @hemotype.Model(description: "Defaults to Draft")
+    status: Option<Status>,
+    author: Option<Author>,
+    @hemotype.Model(max_items: 5, min_len: 1, max_len: 20, description: "Up to five short labels")
+    tags: Vec<str>,
+}
+
+/// A stored note.
+@derive(std.Json, Eq, Show, hemotype.Model)
+pub struct Note {
+    id: u64,
+    title: str,
+    body: str,
+    status: Status,
+    author: Option<Author>,
+    tags: Vec<str>,
+}
+
+/// Why a store call failed.
+@derive(Copy, Eq, Show)
+pub enum StoreError { Missing, Taken, Backend }
+
+/// Another note already has this title.
+@derive(Copy, Show, hemotype.Problem)
+@hemotype.Problem(status: 409, description: "Another note already has this title.")
+pub struct TitleTaken { n: u64 }

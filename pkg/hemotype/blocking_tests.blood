@@ -1,0 +1,146 @@
+namespace hemotype
+
+/// Two routes: a fast one and a handler that blocks its thread for 500 ms (declared for the worker pool).
+@derive(http.Api, hemotype.ApiMeta)
+priv service BkApi {
+    /// Answers at once.
+    @http.get(path: "/fast")
+    fn fast() -> str
+
+    /// Blocks its thread for 500 ms.
+    @http.get(path: "/slow", body_plan: .Worker)
+    fn slow() -> str
+}
+
+priv layer BkApi.Impl: BkApi needs { std.sys.Clock } {
+    fn fast() -> str { "fast" }
+    fn slow() -> str {
+        std.sys.Clock.sleep(std.time.Duration { ns: 500_000_000 })
+        "slow"
+    }
+}
+
+priv fn bk_spec() -> Spec {
+    Spec.new("Blocking").api(BkApi.Http.contract(), BkApi.Api.meta())
+}
+
+priv fn bk_dispatch(mut req: http.Request) -> http.Response needs { std.sys.Clock } {
+    provide { BkApi.Impl, BkApi.Http.App, App(move bk_spec()) } {
+        http.App.handle(mut req)
+    }
+}
+
+/// `http.WorkerHandler` is shareable, so it re-provides the stack of the app instead of needing `http.App`.
+priv layer BkWorker: http.WorkerHandler needs { std.sys.Clock } {
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        http.Outcome.Reply(bk_dispatch(mut req))
+    }
+}
+
+priv fn bk_client(port: u16, shed: bool) -> str needs { std.sys.Net, std.sys.Clock } {
+    try {
+        let slow = lv_connect(port)?
+        defer std.sys.Net.close_quiet(move slow)
+        let t0 = lv_ms()
+        if !lv_send(slow, "GET /slow HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n") { return "send slow" }
+        std.sys.Clock.sleep(std.time.Duration { ns: 100_000_000 })
+        // the reactor is free while the slow handler runs on the pool
+        let fast = lv_connect(port)?
+        defer std.sys.Net.close_quiet(move fast)
+        let t1 = lv_ms()
+        if !lv_send(fast, "GET /fast HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n") { return "send fast" }
+        let fb = std.bytes.Bytes.new()
+        if !lv_read_until(fast, mut fb, "fast") { return "no fast answer: ${lv_text(fb)}" }
+        let fast_ms = lv_ms() - t1
+        if fast_ms >= 50 { return "fast request waited $fast_ms ms" }
+        // the single worker is busy and the admission limit is 1: the next blocking request is shed
+        if shed {
+            let refused = lv_rest_status_all(port, "GET /slow HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n")
+            if !refused.contains(" 503") || !refused.contains("Retry-After: 2") { return "saturated: $refused" }
+        }
+        let sb = std.bytes.Bytes.new()
+        if !lv_read_until(slow, mut sb, "slow") { return "no slow answer: ${lv_text(sb)}" }
+        let slow_ms = lv_ms() - t0
+        if slow_ms < 450 { return "slow answered too early: $slow_ms ms" }
+        "ok fast=$fast_ms slow=$slow_ms"
+    } catch {
+        std.sys.IoError { .. } => "io error",
+    }
+}
+
+priv fn lv_rest_status_all(port: u16, request: str) -> str needs { std.sys.Net } {
+    try {
+        let fd = lv_connect(port)?
+        defer std.sys.Net.close_quiet(move fd)
+        if !lv_send(fd, request) { return "send" }
+        let buf = std.bytes.Bytes.new()
+        if !lv_read_until(fd, mut buf, "\r\n\r\n") { return "no head" }
+        lv_text(buf)
+    } catch {
+        std.sys.IoError { .. } => "io error",
+    }
+}
+
+@timeout(ms: 20000)
+test "blocking: a 500 ms handler on the worker pool does not delay a fast request, and saturation answers 503" {
+    provide {
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Signals.Test,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+        http.SseHub.Memory(http.SseHubConfig {}), BkWorker,
+        BkApi.Impl, BkApi.Http.App, App(move bk_spec()),
+        NoWs, LiveInline, http.Exchange.FromApp,
+    } {
+        let listener = lv_listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let (served, res): (bool, str) = scope {
+            let tok = std.tasks.scope_token()
+            let cli = fork {
+                let r = bk_client(port, true)
+                std.tasks.CancelToken.cancel(tok)
+                r
+            }
+            let once: Option<()> = try serve_live_blocking_on(listener, http.ServeOptions { drain_ms: 100 }, BlockingOptions { workers: 1, max_in_flight: 1, retry_after_secs: 2 })
+            let r = std.tasks.Task.join<str, std.tasks.NoError>(move cli).ok() ?? "task-err"
+            (once is .Some, r)
+        }
+        assert served
+        assert res.starts_with("ok")
+    }
+}
+
+test "blocking: --blocking-workers and HEMOTYPE_BLOCKING_WORKERS are parsed and bounded" {
+    assert parse_args(rt_args("serve --blocking-workers 3")) == Command.Serve { host: "127.0.0.1", port: 8000, workers: 1, blocking: 3 }
+    assert parse_args(rt_args("serve")) == Command.Serve { host: "127.0.0.1", port: 8000, workers: 1 }
+    let env: Vec<(str, str)> = [("HEMOTYPE_BLOCKING_WORKERS", "2")]
+    assert parse_args_env(rt_args(""), env, 8000) == Command.Serve { host: "127.0.0.1", port: 8000, workers: 1, blocking: 2 }
+    assert parse_args_env(rt_args("--blocking-workers 0"), env, 8000) == Command.Serve { host: "127.0.0.1", port: 8000, workers: 1, blocking: 0 }
+    assert parse_args(rt_args("serve --blocking-workers 65")) is .Invalid { .. }
+    assert parse_args(rt_args("serve --blocking-workers x")) is .Invalid { .. }
+    assert help_text().contains("--blocking-workers")
+}
+
+priv fn bk_run_client(port: u16) -> str needs { std.sys.Net, std.sys.Clock, std.sys.Signals.TestControl } {
+    let r = bk_client(port, false)
+    std.sys.Signals.Test.inject(std.sys.Signal.Term)
+    r
+}
+
+@timeout(ms: 20000)
+test "blocking: the N-reactor run path offloads blocking routes per reactor" {
+    provide {
+        std.sys.Net.Live, std.sys.Poll.Live, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Signals.Test, std.sys.Stdio.Capture,
+        std.tasks.Tasks = std.tasks.PoolTasks, BkWorker,
+        BkApi.Impl, BkApi.Http.App, App(move bk_spec()),
+    } {
+        let listener = lv_listen()?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let res: str = scope {
+            let cli = fork { bk_run_client(port) }
+            run_reactors(listener, http.LOOPBACK, 1, 1)
+            std.tasks.Task.join<str, std.tasks.NoError>(move cli).ok() ?? "task-err"
+        }
+        assert res.starts_with("ok")
+    }
+}

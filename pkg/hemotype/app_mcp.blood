@@ -1,0 +1,72 @@
+namespace hemotype
+
+priv fn mcp_routes(spec: Spec, mut b: http.RouterBuilder) fails { http.RouteConflict } {
+    if spec.mcp is .Some(m) {
+        b.add(.Post, m.path, ROUTE_MCP)?
+        b.add(.Get, m.path, ROUTE_MCP_GET)?
+        b.add(.Delete, m.path, ROUTE_MCP_DELETE)?
+        if m.require_auth && spec.auth is .Some(_) { b.add(.Get, "/.well-known/oauth-protected-resource", ROUTE_MCP_META)? }
+    }
+}
+
+priv fn mcp_rejection(rej: hemotype.mcp.Rejection) -> http.Response {
+    let r = http.Response.text(rej.status, rej.body.clone()).with_content_type("application/json")
+    for line in std.text.split(rej.headers, "\n") {
+        let t = std.text.trim(line)
+        let colon = std.text.find(t, ":") ?? t.len()
+        if colon < t.len() { r = r.with_header(std.text.trim(t[0..colon]), std.text.trim(t[colon + 1..t.len()])) }
+    }
+    r
+}
+
+priv fn mcp_front(spec: Spec, st: AppState, req: http.Request) -> Front {
+    let cfg: hemotype.mcp.McpConfig = spec.mcp ?? hemotype.mcp.McpConfig.new()
+    if req.route_id == ROUTE_MCP_META {
+        let scopes: Vec<str> = []
+        if spec.auth is .Some(a) { for s in a.flow_scopes { scopes.push(s.0.clone()) } }
+        return Front.Done { resp: json_text(200, hemotype.mcp.protected_resource_metadata_json(cfg, [], scopes)) }
+    }
+    let hdrs = app_header_lines(req, ["Origin", "MCP-Protocol-Version", "Accept"])
+    if hemotype.mcp.check_request(cfg, app_method_text(req), hdrs) is .Some(rej) {
+        return Front.Done { resp: mcp_rejection(rej) }
+    }
+    let forward = app_header_lines(req, sec_key_header_names(spec))
+    let body = req.body_bytes().to_vec()
+    if cfg.require_auth && spec.auth is .Some(_) {
+        let parts = RequestParts { method: "post", path: cfg.path.clone(), query: "", headers: forward.clone(), body: [] }
+        let view = hemotype.auth.RequestView { method: "POST", path: cfg.path.clone(), headers: forward.clone(), query: "" }
+        let p = Prepared { op: .None, public: false, scopes: [], params: [], parts, view, force: true }
+        return Front.Gate { p, then: Then.McpBody { body, forward } }
+    }
+    mcp_step(spec, st, cfg, body, forward)
+}
+
+priv fn mcp_step(spec: Spec, st: AppState, cfg: hemotype.mcp.McpConfig, body: Vec<u8>, forward: str) -> Front {
+    match hemotype.mcp.handle(st.published, cfg, body.view_of(), forward) {
+        .Reply { json } => Front.Done { resp: json_text(200, json) },
+        .Accepted => Front.Done { resp: http.Response.empty(202) },
+        .Call { plan } => {
+            let p = app_prepare_call(spec, st, hemotype.docs.TryRequest { method: plan.method.clone(), target: plan.target.clone(), headers: plan.headers.clone(), body: plan.body.clone() })
+            Front.Run { p, after: After.Mcp { plan } }
+        },
+    }
+}
+
+/// Continues an MCP request once the guard has judged the endpoint itself.
+priv fn app_gate(spec: Spec, st: AppState, then: Then, denied: Option<http.Response>) -> Front {
+    let cfg: hemotype.mcp.McpConfig = spec.mcp ?? hemotype.mcp.McpConfig.new()
+    match then {
+        .McpBody { body, forward } => {
+            if denied is .Some(r) {
+                let out = r.clone()
+                if out.status == 401 { out = out.with_header("WWW-Authenticate", hemotype.mcp.www_authenticate(cfg)) }
+                return Front.Done { resp: out }
+            }
+            mcp_step(spec, st, cfg, body, forward)
+        },
+    }
+}
+
+priv fn mcp_finish(plan: hemotype.mcp.CallPlan, r: http.Response) -> http.Response {
+    json_text(200, hemotype.mcp.finish(plan, r.status, r.content_type, app_body_text(r)))
+}

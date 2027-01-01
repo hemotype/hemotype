@@ -1,0 +1,168 @@
+namespace hemotype
+
+/// Ends [[serve_live_on]] gracefully when its signal watcher delivers a signal.
+priv layer LiveStop(w: std.sys.SignalWatcher): http.Ticker needs { std.sys.Signals } {
+    fn on_tick(_now_ms: u64) -> http.TickAction {
+        let got: Option<std.sys.Signal> = try { std.sys.Signals.try_recv(w)? } catch {
+            std.sys.IoError { .. } => Option.Some(std.sys.Signal.Term),
+        }
+        if got is .Some(_) { http.TickAction.Stop } else { http.TickAction.Continue }
+    }
+}
+
+/// Serves the provided `http.Exchange` (normally [[Live]] over `http.Exchange.FromApp`) on a caller-owned
+/// `listener` until SIGTERM or SIGINT arrives, then drains: idle connections and SSE streams are closed, running
+/// pull streams get `options.drain_ms` to finish. `options.tick_ms` defaults to 50 ms (the signal check).
+/// Routes declared `body_plan: .Worker` run inline here; see [[serve_live_blocking_on]] for the worker pool.
+pub fn serve_live_on(listener: std.os.Fd, options: http.ServeOptions) needs { http.Exchange, http.SseHub, LiveSessions, WsApp, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } fails { std.sys.IoError, http.RouteConflict } {
+    provide { http.WorkerLane.None } {
+        serve_live_lane(listener, options)?
+    }
+}
+
+priv fn serve_live_lane(listener: std.os.Fd, options: http.ServeOptions) needs { http.Exchange, http.SseHub, http.WorkerLane, LiveSessions, WsApp, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } fails { std.sys.IoError, http.RouteConflict } {
+    let signals = std.sys.Signals.open([std.sys.Signal.Term, std.sys.Signal.Int])?
+    defer { std.sys.Signals.close(move signals) ?? () }
+    let opts = http.ServeOptions { tick_ms: .Some(50), ..options }
+    provide { LiveStop(signals), http.PipeLane.None } {
+        let _ = http.compile_exchange()?
+        if !live_serve_scoped(listener, opts) { fail std.sys.io(std.sys.IoKind.Invalid, "the live server stopped on an I/O error") }
+    }
+}
+
+/// The blocking-handler pool of a server: how many worker tasks run routes declared `body_plan: .Worker`
+/// (`@http.get(path: "/x", body_plan: .Worker)`), how many such requests may be admitted at once (running or
+/// queued; the next one is answered `503`) and the `Retry-After` seconds of that `503`.
+@derive(Copy, Eq, Show)
+pub struct BlockingOptions {
+    pub workers: u64 = 4,
+    pub max_in_flight: u64 = 16,
+    pub retry_after_secs: u64 = 1,
+}
+
+/// A [[BlockingOptions]] with `workers` worker tasks and room for twice as many requests.
+pub fn BlockingOptions.workers(n: u64) -> BlockingOptions {
+    BlockingOptions { workers: n, max_in_flight: n * 2 }
+}
+
+priv fn live_blocking_run(pool: http.WorkerPool) needs { http.WorkerHandler, http.SseHub, std.tasks.Tasks } {
+    pool.run()
+}
+
+/// [[serve_live_on]] with a pool of blocking-handler workers: routes declared `body_plan: .Worker` are answered by the
+/// provided `http.WorkerHandler` on `blocking.workers` worker tasks, so a handler that sleeps or waits on a database does
+/// not delay other requests on the reactor; beyond `blocking.max_in_flight` the answer is `503` with `Retry-After`. The
+/// pool belongs to this one reactor. `blocking.workers == 0` means no pool (same as [[serve_live_on]]). `http.WorkerHandler`
+/// is `shareable`, so its layer cannot need `http.App`: write it over the shareable services of the app (see the
+/// README recipe, which re-provides the stack inside the handler).
+pub fn serve_live_blocking_on(listener: std.os.Fd, options: http.ServeOptions, blocking: BlockingOptions) needs { http.WorkerHandler, http.Exchange, http.SseHub, LiveSessions, WsApp, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals } fails { std.sys.IoError, http.RouteConflict } {
+    if blocking.workers == 0 {
+        serve_live_on(listener, options)?
+        return
+    }
+    let cfg = http.WorkerConfig {
+        offload: http.OffloadOptions { max_in_flight: blocking.max_in_flight, retry_after_secs: .Some(blocking.retry_after_secs) },
+        workers: blocking.workers,
+    }
+    let _ = http.compile_exchange()?
+    let made: Option<http.WorkerPool> = try http.WorkerPool.new(cfg)
+    let pool = made ?? fail std.sys.io(std.sys.IoKind.Invalid, "blocking workers exceed the task pool limit")
+    defer pool.release()
+    scope {
+        let runner: std.tasks.Task<(), std.tasks.NoError> = fork { live_blocking_run(pool) }
+        defer pool.close()
+        let served: Option<()> = provide { http.WorkerLane.FromPool(pool) } {
+            try serve_live_lane(listener, options)
+        }
+        pool.close()
+        std.tasks.Task.join_ok<()>(move runner)
+        if served.is_none() { fail std.sys.io(std.sys.IoKind.Invalid, "the live server stopped on an error") }
+    }
+}
+
+priv fn live_serve_plain(listener: std.os.Fd, opts: http.ServeOptions) -> bool needs { http.Exchange, http.SseHub, http.Ticker, http.WorkerLane, http.PipeLane, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let r: Option<()> = try http.serve_exchange_on(listener, opts)
+    r is .Some
+}
+
+priv fn live_workers(n: u64) needs { LiveSessions, WsApp, std.tasks.Tasks, std.sys.Net, std.sys.Clock } {
+    if n > 0 {
+        std.tasks.for_n_unordered(n, n, |_i: u64| -> () { live_worker_loop() })
+    }
+}
+
+priv fn live_serve_scoped(listener: std.os.Fd, opts: http.ServeOptions) -> bool needs { http.Exchange, http.SseHub, http.Ticker, http.WorkerLane, http.PipeLane, LiveSessions, WsApp, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let n = LiveSessions.capacity()
+    scope {
+        let t1: std.tasks.Task<(), std.tasks.NoError> = fork { live_workers(n) }
+        let ok = live_serve_plain(listener, opts)
+        LiveSessions.close()
+        std.tasks.Task.join_ok<()>(move t1)
+        ok
+    }
+}
+
+priv fn live_run_serve(host: str, port: u16, workers: u64, blocking: u64) needs { http.WorkerHandler, http.Exchange, http.SseHub, LiveSessions, WsApp, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio } fails { std.sys.IoError } {
+    let addr = match parse_host(host) {
+        .Some(a) => a,
+        .None => {
+            std.sys.Stdio.eprintln("{\"event\":\"error\",\"detail\":\"invalid host\"}")
+            return
+        },
+    }
+    run_out(startup_line(host, port, 1))?
+    if workers > 1 {
+        std.sys.Stdio.eprintln("{\"event\":\"warn\",\"detail\":\"workers > 1 runs one reactor: the SseHub binds to one reactor (runtime: SseHub is already bound to another Reactor); WebSocket sessions already run on the LivePool tasks. Start one process per worker for more reactors\"}")
+    }
+    try {
+        let l = http.listen_on(addr, port)?
+        defer std.sys.Net.close_quiet(move l)
+        if blocking > 0 {
+            serve_live_blocking_on(l, http.ServeOptions { addr }, BlockingOptions.workers(blocking))?
+        } else {
+            serve_live_on(l, http.ServeOptions { addr })?
+        }
+    } catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("{\"event\":\"error\",\"detail\":\"reactor stopped: I/O error\"}"),
+        http.RouteConflict.Duplicate { .. } | http.RouteConflict.AmbiguousParam { .. } | http.RouteConflict.AmbiguousAffix { .. } | http.RouteConflict.DuplicateRouteId { .. } | http.RouteConflict.InvalidPattern { .. } | http.RouteConflict.BacktrackLimitExceeded { .. } => std.sys.Stdio.eprintln("{\"event\":\"error\",\"detail\":\"route conflict\"}"),
+    }
+}
+
+priv fn live_run_dispatch(cmd: Command, spec: Option<Spec>) needs { http.App, http.WorkerHandler, http.Exchange, http.SseHub, LiveSessions, WsApp, std.tasks.Tasks, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    match cmd {
+        .Serve { host, port, workers, blocking } => {
+            run_log_spec(spec)
+            live_run_serve(host, port, workers, blocking)?
+        },
+        .OpenApi { pretty } => run_out(openapi_text(pretty))?,
+        .Routes => run_out_raw(routes_text())?,
+        .Ts { dir } => run_ts(dir, spec),
+        .Help => run_out_raw(help_text())?,
+        .Invalid { message } => std.sys.Stdio.eprintln("error: $message\n${help_text()}"),
+    }
+}
+
+/// Like [[run]] for a program that serves live routes: the same commands and flags (`serve`, `openapi`, `routes`,
+/// `ts`, `--host`, `--port`, `--workers`), but `serve` runs the provided `http.Exchange` stack (REST through the
+/// `hemotype.App` layers, plus [[Live]] streams and WebSockets on the same port) with [[serve_live_on]]'s graceful
+/// shutdown. Provide `http.App` (the layers [[run]] needs), `http.Exchange` (`http.Exchange.FromApp`, then
+/// [[Live]]) and an `http.SseHub`. One reactor serves everything: a second reactor over the same `http.SseHub` fails at runtime with `SseHub is already bound to another Reactor`, so `--workers N` is reported as `workers: 1` plus a warning line (use [[run]] for N reactors; WebSocket sessions already run on the [[LivePool]] tasks). Parallel `--workers` for live servers is tracked as a limit.
+pub fn run_live(default_port: u16) needs { http.App, http.Exchange, http.SseHub, LiveSessions, WsApp, std.tasks.Tasks, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    provide { http.WorkerHandler.None } {
+        live_run_dispatch(run_plain(parse_args_env(std.os.args(), std.sys.Env.vars(), default_port)), .None)?
+    }
+}
+
+/// Like [[run_live]] and also enables the `ts DIR` command (see [[run_with]]).
+pub fn run_live_with(spec: Spec, default_port: u16) needs { http.App, http.Exchange, http.SseHub, LiveSessions, WsApp, std.tasks.Tasks, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    provide { http.WorkerHandler.None } {
+        live_run_dispatch(run_plain(parse_args_env(std.os.args(), std.sys.Env.vars(), default_port)), .Some(spec.clone()))?
+    }
+}
+
+/// Like [[run_live]] with the blocking-handler pool of [[run_blocking]]: `--blocking-workers N` (or
+/// `HEMOTYPE_BLOCKING_WORKERS`) starts N worker tasks for routes declared `body_plan: .Worker`, answered by the provided
+/// `http.WorkerHandler` (see [[serve_live_blocking_on]]).
+pub fn run_live_blocking(default_port: u16) needs { http.App, http.WorkerHandler, http.Exchange, http.SseHub, LiveSessions, WsApp, std.tasks.Tasks, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
+    live_run_dispatch(parse_args_env(std.os.args(), std.sys.Env.vars(), default_port), .None)?
+}

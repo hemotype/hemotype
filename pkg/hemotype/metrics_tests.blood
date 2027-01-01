@@ -1,0 +1,70 @@
+namespace hemotype
+
+test "metrics text counts requests per route and status with buckets" {
+    provide { OtelBase, Metrics(MetricsConfig.default()) } {
+        let _a = http.call(.Get, "/hello")
+        let _b = http.call(.Get, "/hello")
+        let _c = http.call(.Get, "/boom")
+        let _d = http.call(.Get, "/items/1")
+        let _e = http.call(.Get, "/items/2")
+        let _f = http.call(.Get, "/nope")
+        let m = http.call(.Get, "/metrics")
+        assert m.status == 200
+        assert m.content_type.contains("text/plain")
+        let t = mw_body(m)
+        assert t.contains("# TYPE http_requests_total counter")
+        assert t.contains("http_requests_total{method=\"GET\",route=\"/hello\",status=\"200\"} 2")
+        assert t.contains("http_requests_total{method=\"GET\",route=\"/boom\",status=\"500\"} 1")
+        assert t.contains("http_requests_total{method=\"GET\",route=\"/items/{id}\",status=\"200\"} 2")
+        assert t.contains("route=\"unmatched\",status=\"404\"} 1")
+        assert t.contains("# TYPE http_request_duration_ms histogram")
+        assert t.contains("http_request_duration_ms_bucket{method=\"GET\",route=\"/hello\",status=\"200\",le=\"1\"}")
+        assert t.contains("http_request_duration_ms_bucket{method=\"GET\",route=\"/hello\",status=\"200\",le=\"+Inf\"} 2")
+        assert t.contains("http_request_duration_ms_count{method=\"GET\",route=\"/boom\",status=\"500\"} 1")
+        assert t.contains("http_request_duration_ms_sum{method=\"GET\",route=\"/hello\",status=\"200\"} ")
+    }
+}
+
+test "metrics path is configurable and the scrape is not counted" {
+    let cfg = MetricsConfig.default().with_path("/internal/prom")
+    provide { OtelBase, Metrics(move cfg) } {
+        let _a = http.call(.Get, "/hello")
+        let m = http.call(.Get, "/internal/prom")
+        assert m.status == 200
+        let t = mw_body(m)
+        assert t.contains("route=\"/hello\"")
+        assert !t.contains("internal/prom")
+        let plain = http.call(.Get, "/metrics")
+        assert plain.status == 404
+    }
+}
+
+/// Inner layer for the gauge test: answers `/gauge` with the in-flight count it sees.
+layer GaugeProbe(move probe: MetricsConfig): http.App {
+    let seen: MetricsConfig = move probe
+    defer MetricsConfig.release(move seen)
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/gauge", 9u32)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        http.Response.text(200, "${seen.active_requests()}")
+    }
+}
+
+test "active requests gauge is 1 inside a request and back to 0 after" {
+    let cfg = MetricsConfig.default()
+    let probe = cfg.share()
+    let inner = cfg.share()
+    provide { GaugeProbe(move inner), Metrics(move cfg) } {
+        assert probe.active_requests() == 0
+        let r = http.call(.Get, "/gauge")
+        assert mw_body(r) == "1"
+        assert probe.active_requests() == 0
+        let m = http.call(.Get, "/metrics")
+        assert mw_body(m).contains("# TYPE http_server_active_requests gauge")
+        assert mw_body(m).contains("http_server_active_requests 0\n")
+    }
+    MetricsConfig.release(move probe)
+}

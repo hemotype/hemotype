@@ -1,0 +1,267 @@
+namespace report
+
+priv const MD_GET: str = "GET /health"
+priv const MD_POST: str = "POST /hello"
+priv const MD_KEEP_ALIVE: str = "keep-alive"
+priv const MD_NEW_CONNECTION: str = "new-connection"
+
+priv fn md_rate_cell(r: Option<RunResult>) -> str {
+    match r {
+        .Some(x) => if x.ok { format_number(x.rps) } else { "failed" },
+        .None => "n/a",
+    }
+}
+
+priv fn md_ms_cell(r: Option<RunResult>, p99: bool) -> str {
+    match r {
+        .Some(x) => if x.ok { format_number(if p99 { x.p99_ms } else { x.p50_ms }) } else { "failed" },
+        .None => "n/a",
+    }
+}
+
+priv fn md_good(r: Option<RunResult>) -> Option<f64> {
+    match r {
+        .Some(x) => if x.ok { .Some(x.rps) } else { .None },
+        .None => .None,
+    }
+}
+
+priv fn md_label(run: ServerRun) -> str {
+    "${run.server} ${run.config}"
+}
+
+/// A Markdown table of requests per second for one connection `mode` (`keep-alive` or `new-connection`).
+pub fn throughput_table(runs: Vec<ServerRun>, mode: str) -> str {
+    let out = "| Server | Config | GET /health (req/s) | POST /hello (req/s) | p99 GET (ms) |\n"
+    out.push("|---|---|---:|---:|---:|\n")
+    for run in runs {
+        let get = run.find(MD_GET, mode)
+        let post = run.find(MD_POST, mode)
+        out.push("| ${run.server} | ${run.config} | ${md_rate_cell(get)} | ${md_rate_cell(post)} | ${md_ms_cell(get, true)} |\n")
+    }
+    out
+}
+
+/// A Markdown table of the latency percentiles of every run in both modes.
+pub fn latency_table(runs: Vec<ServerRun>) -> str {
+    let out = "| Server | Config | Mode | GET p50 (ms) | GET p99 (ms) | POST p50 (ms) | POST p99 (ms) |\n"
+    out.push("|---|---|---|---:|---:|---:|---:|\n")
+    for run in runs {
+        for mode in [MD_KEEP_ALIVE, MD_NEW_CONNECTION] {
+            let get = run.find(MD_GET, mode)
+            let post = run.find(MD_POST, mode)
+            out.push("| ${run.server} | ${run.config} | $mode | ${md_ms_cell(get, false)} | ${md_ms_cell(get, true)} | ${md_ms_cell(post, false)} | ${md_ms_cell(post, true)} |\n")
+        }
+    }
+    out
+}
+
+/// A Markdown table of peak memory, startup time and artifact size.
+pub fn resources_table(runs: Vec<ServerRun>) -> str {
+    let out = "| Server | Config | Peak RSS (MB) | Startup (ms) | Artifact (MB) |\n"
+    out.push("|---|---|---:|---:|---:|\n")
+    for run in runs {
+        let artifact = if run.artifact_bytes == 0 { "n/a" } else { format_number(run.artifact_bytes.to_f64() / 1000000.0) }
+        out.push("| ${run.server} | ${run.config} | ${format_number(run.peak_rss_kb.to_f64() / 1024.0)} | ${format_number(run.startup_ms)} | $artifact |\n")
+    }
+    out
+}
+
+/// The slowest of the two keep-alive rates of a run, per busy core; `None` when a run failed or lacks data.
+pub fn run_per_core(run: ServerRun) -> Option<f64> {
+    let get = md_good(run.find(MD_GET, MD_KEEP_ALIVE))
+    let post = md_good(run.find(MD_POST, MD_KEEP_ALIVE))
+    match (get, post) {
+        (.Some(a), .Some(b)) => .Some(per_core_rps(std.f64.min(a, b), run.workers, run.machine.cores)),
+        _ => .None,
+    }
+}
+
+/// A Markdown table: for each single-worker run (the per-core ceiling) and target, the cores and the instances of `vcpus` virtual CPUs needed
+/// when each core runs at `util` of its measured keep-alive rate.
+pub fn capacity_table(runs: Vec<ServerRun>, targets: Vec<u64>, util: f64, vcpus: u64) -> str {
+    let out = "| Server | Config | Per-core req/s | Target req/s | Cores | Instances ($vcpus vCPU) |\n"
+    out.push("|---|---|---:|---:|---:|---:|\n")
+    for run in runs {
+      if run.workers <= 1 {
+        let per_core = run_per_core(run)
+        for target in targets {
+            match per_core {
+                .Some(rate) => {
+                    match try cores_needed(rate, target, util) {
+                        .Ok(cores) => out.push("| ${run.server} | ${run.config} | ${format_number(rate)} | $target | $cores | ${instances_needed(cores, vcpus)} |\n"),
+                        .Err(_) => out.push("| ${run.server} | ${run.config} | n/a | $target | n/a | n/a |\n"),
+                    }
+                }
+                .None => out.push("| ${run.server} | ${run.config} | failed | $target | n/a | n/a |\n"),
+            }
+        }
+      }
+    }
+    out
+}
+
+/// Replaces the text between `<!-- bench:NAME:begin -->` and `<!-- bench:NAME:end -->` with `body`;
+/// the rest of `doc` is kept. Fails when either marker is missing.
+pub fn replace_between(doc: str, name: str, body: str) -> str fails { ReportError } {
+    let begin = "<!-- bench:$name:begin -->"
+    let end = "<!-- bench:$name:end -->"
+    let from = try { doc.find(begin)? } catch {
+        std.NotFound { .. } => fail ReportError { message: "marker $begin not found" }
+    }
+    let after = from + begin.len()
+    let to = try { doc.find_from(end, after)? } catch {
+        std.NotFound { .. } => fail ReportError { message: "marker $end not found after $begin" }
+    }
+    let out = doc[0..after].clone()
+    out.push("\n")
+    if !body.is_empty() {
+        out.push(body)
+        if !body.ends_with("\n") {
+            out.push("\n")
+        }
+    }
+    out.push(doc[to..doc.len()])
+    out
+}
+
+priv fn md_chart_bars(runs: Vec<ServerRun>, mode: str) -> Vec<Bar> {
+    let bars: Vec<Bar> = []
+    for run in runs {
+        for endpoint in [MD_GET, MD_POST] {
+            if md_good(run.find(endpoint, mode)) is .Some(rps) {
+                bars.push(Bar { label: md_label(run), series: endpoint.clone(), value: rps })
+            }
+        }
+    }
+    bars
+}
+
+/// The throughput chart for one connection mode.
+pub fn throughput_chart(runs: Vec<ServerRun>, mode: str) -> str {
+    bar_chart("Requests per second, $mode connections", "req/s, higher is better", md_chart_bars(runs, mode))
+}
+
+/// The latency chart: p50 and p99 of `GET /health` with keep-alive.
+pub fn latency_chart(runs: Vec<ServerRun>) -> str {
+    let bars: Vec<Bar> = []
+    for run in runs {
+        if run.find(MD_GET, MD_KEEP_ALIVE) is .Some(r) {
+            if r.ok {
+                bars.push(Bar { label: md_label(run), series: "p50", value: r.p50_ms })
+                bars.push(Bar { label: md_label(run), series: "p99", value: r.p99_ms })
+            }
+        }
+    }
+    bar_chart("GET /health latency, keep-alive", "milliseconds, lower is better", bars)
+}
+
+/// The memory chart: peak resident memory of each server process.
+pub fn memory_chart(runs: Vec<ServerRun>) -> str {
+    let bars: Vec<Bar> = []
+    for run in runs {
+        bars.push(Bar { label: md_label(run), series: "Peak RSS", value: run.peak_rss_kb.to_f64() / 1024.0 })
+    }
+    bar_chart("Peak resident memory", "MB, lower is better", bars)
+}
+
+/// The `machine` section: hardware, load, tool versions and the load shape.
+pub fn machine_section(runs: Vec<ServerRun>) -> str {
+    if runs.is_empty() {
+        return ""
+    }
+    let first = runs[0].clone()
+    let m = first.machine.clone()
+    let blood = ""
+    let oha = ""
+    let python = ""
+    let fastapi = ""
+    let uvicorn = ""
+    for run in runs {
+        if !run.versions.blood.is_empty() { blood = run.versions.blood.clone() }
+        if !run.versions.oha.is_empty() { oha = run.versions.oha.clone() }
+        if !run.versions.python.is_empty() { python = run.versions.python.clone() }
+        if !run.versions.fastapi.is_empty() { fastapi = run.versions.fastapi.clone() }
+        if !run.versions.uvicorn.is_empty() { uvicorn = run.versions.uvicorn.clone() }
+    }
+    let out = "Measured on ${first.date}.\n\n"
+    out.push("| Item | Value |\n|---|---|\n")
+    out.push("| CPU | ${m.cpu}, ${m.cores} cores |\n")
+    out.push("| Memory | ${m.memory_gb} GB |\n")
+    out.push("| OS | ${m.os} |\n")
+    out.push("| Load average before the run | ${format_number(m.load_1m)} |\n")
+    out.push("| Blood | $blood |\n")
+    out.push("| oha | $oha |\n")
+    out.push("| Python | $python |\n")
+    out.push("| FastAPI | $fastapi |\n")
+    out.push("| uvicorn | $uvicorn |\n")
+    out.push("| Load | ${first.connections} connections, ${first.duration_s} s per round, ${first.rounds} rounds |\n")
+    out
+}
+
+/// The `throughput` section: both charts, both tables and the Hemotype to FastAPI ratios.
+pub fn throughput_section(runs: Vec<ServerRun>) -> str {
+    let out = "### Keep-alive connections\n\n"
+    out.push("![Requests per second with keep-alive connections](assets/bench/throughput-keepalive.svg)\n\n")
+    out.push(throughput_table(runs, MD_KEEP_ALIVE))
+    out.push("\n### New connection per request\n\n")
+    out.push("![Requests per second with a new connection per request](assets/bench/throughput-newconn.svg)\n\n")
+    out.push(throughput_table(runs, MD_NEW_CONNECTION))
+    out.push("\n")
+    out.push(ratio_lines(runs))
+    out
+}
+
+/// One line per Hemotype run: its keep-alive `GET /health` rate against the FastAPI run with the same worker count.
+pub fn ratio_lines(runs: Vec<ServerRun>) -> str {
+    let out = ""
+    for run in runs {
+        if run.server == "Hemotype" {
+            for other in runs {
+                if other.server == "FastAPI" && other.workers == run.workers {
+                    let hemo = md_good(run.find(MD_GET, MD_KEEP_ALIVE))
+                    let fast = md_good(other.find(MD_GET, MD_KEEP_ALIVE))
+                    if hemo is .Some(a) {
+                        if fast is .Some(b) {
+                            out.push("- Hemotype ${run.config} against FastAPI with ${run.workers} worker(s), `GET /health` keep-alive: ${ratio_text(a, b)}\n")
+                        }
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// The `latency` section.
+pub fn latency_section(runs: Vec<ServerRun>) -> str {
+    let out = "![Latency of GET /health with keep-alive connections](assets/bench/latency.svg)\n\n"
+    out.push(latency_table(runs))
+    out
+}
+
+/// The `resources` section.
+pub fn resources_section(runs: Vec<ServerRun>) -> str {
+    let out = "![Peak resident memory of each server process](assets/bench/memory.svg)\n\n"
+    out.push(resources_table(runs))
+    out
+}
+
+/// The `capacity` section: 1 000, 10 000 and 100 000 requests per second at 60 percent load, 2 vCPU instances.
+pub fn capacity_section(runs: Vec<ServerRun>) -> str {
+    capacity_table(runs, [1000, 10000, 100000], 0.6, 2)
+}
+
+/// The `README.md` written next to the raw result files.
+pub fn results_readme(runs: Vec<ServerRun>) -> str {
+    let date = if runs.is_empty() { "" } else { runs[0].date.clone() }
+    let out = "# Benchmark results $date\n\n"
+    out.push("Raw files in schema 1 (see `bench/README.md`). Generated by `blood run bench/report -- render`.\n\n")
+    out.push("## Keep-alive\n\n")
+    out.push(throughput_table(runs, MD_KEEP_ALIVE))
+    out.push("\n## New connection per request\n\n")
+    out.push(throughput_table(runs, MD_NEW_CONNECTION))
+    out.push("\n## Resources\n\n")
+    out.push(resources_table(runs))
+    out
+}

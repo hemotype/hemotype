@@ -1,0 +1,55 @@
+namespace hemotype
+
+/// One per-route body limit.
+pub struct BodyRule {
+    pub method: http.Method,
+    pub pattern: str,
+    pub max_bytes: u64,
+}
+
+/// Request body caps for [[BodyLimit]]: a default plus per-route overrides.
+///
+/// pkg/http already refuses bodies above `Config.max_body` while reading and above an endpoint's
+/// `max_body`. This layer adds a cap in front of the inner app; the tighter limit always wins,
+/// because pkg/http still enforces its own cap underneath.
+pub struct BodyLimitConfig {
+    pub max_bytes: u64 = 1_048_576,
+    pub rules: Vec<BodyRule> = [],
+}
+
+/// Default cap of 1 MiB.
+pub fn BodyLimitConfig.default() -> BodyLimitConfig { BodyLimitConfig {} }
+
+/// Sets the default cap in bytes.
+pub fn BodyLimitConfig.with_max_bytes(move c: BodyLimitConfig, n: u64) -> BodyLimitConfig {
+    c.max_bytes = n
+    c
+}
+
+/// Overrides the cap for one route (`pattern` is the registered template, e.g. `/upload/{id}`).
+pub fn BodyLimitConfig.route(move c: BodyLimitConfig, method: http.Method, pattern: str, max_bytes: u64) -> BodyLimitConfig {
+    c.rules.push(BodyRule { method, pattern: pattern.clone(), max_bytes })
+    c
+}
+
+priv fn body_cap(cfg: BodyLimitConfig, req: http.Request) -> u64 {
+    let pattern = req.route_pattern() ?? ""
+    for rule in cfg.rules {
+        if rule.method == req.head.method && rule.pattern == pattern { return rule.max_bytes }
+    }
+    cfg.max_bytes
+}
+
+/// Answers 413 problem+json before the inner app runs when the body is over the cap.
+layer BodyLimit(move cfg: BodyLimitConfig): http.App needs { http.App } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        http.App.routes(mut b)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if req.body_span.len.to_u64() > body_cap(cfg, req) {
+            return mw_problem(413, "request body too large")
+        }
+        http.App.handle(mut req)
+    }
+}

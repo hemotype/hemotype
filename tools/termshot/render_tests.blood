@@ -1,0 +1,43 @@
+namespace termshot
+
+test "escape_xml escapes the five XML characters" {
+    assert escape_xml("<a & \"b\">") == "&lt;a &amp; &quot;b&quot;&gt;"
+    assert escape_xml("it's") == "it&apos;s"
+}
+
+test "line_class picks a class in a fixed order" {
+    assert line_class("$ blood test") == "prompt"
+    assert line_class("error: boom") == "error"
+    assert line_class("rejected: nope") == "error"
+    assert line_class("warning: hmm") == "warn"
+    assert line_class("WARNING low disk") == "warn"
+    assert line_class("ok: check") == "ok"
+    assert line_class("700 passed") == "ok"
+    assert line_class("hello") == "plain"
+    assert line_class("$ error") == "prompt"
+}
+
+test "render sizes a 3 line text" {
+    let svg = render("a\nb\nc\n", "t")
+    assert std.text.contains(svg, "height=\"132\"")
+    assert std.text.contains(svg, "width=\"544\"")
+}
+
+test "render of empty text keeps one line" {
+    assert std.text.contains(render("", "t"), "height=\"92\"")
+}
+
+test "render grows the width for long lines" {
+    let line = std.text.repeat("x", 100)
+    assert std.text.contains(render(line, "t"), "width=\"880\"")
+}
+
+test "render puts the opaque background before the first text" {
+    let svg = render("$ ls\n\tb < c\n", "My <title>")
+    let bg = std.text.find(svg, "<rect class=\"bg\"") ?? 0
+    let tx = std.text.find(svg, "<text") ?? 0
+    assert std.text.contains(svg, "<rect class=\"bg\"")
+    assert bg < tx
+    assert std.text.contains(svg, "<title>My &lt;title&gt;</title>")
+    assert std.text.contains(svg, "    b &lt; c")
+}

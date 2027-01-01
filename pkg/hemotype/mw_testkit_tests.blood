@@ -1,0 +1,55 @@
+namespace hemotype
+
+@derive(std.Json, Eq, Show)
+struct MwMsg { text: str }
+
+/// Hand-written inner app used by every middleware test.
+layer MwBase: http.App {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/hello", 1u32)?
+        b.add(.Get, "/big", 2u32)?
+        b.add(.Get, "/sse", 3u32)?
+        b.add(.Get, "/encoded", 4u32)?
+        b.add(.Post, "/echo", 5u32)?
+        b.add(.Get, "/slow", 6u32)?
+        b.add(.Get, "/health", 7u32)?
+        b.add(.Get, "/items/{id}", 8u32)?
+        b.add(.Post, "/upload", 9u32)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        match req.route_id {
+            1 => http.Response.json(200, MwMsg { text: "hello" }),
+            2 => http.Response.json(200, MwMsg { text: mw_test_repeat("abcdefgh", 400) }),
+            3 => http.Response.text(200, mw_test_repeat("data: x\n\n", 200)).with_content_type("text/event-stream"),
+            4 => http.Response.text(200, mw_test_repeat("zzzz", 400)).with_content_type("text/plain").with_added_header("Content-Encoding", "br"),
+            5 => http.Response.text(200, "ok").with_content_type("text/plain"),
+            6 => {
+                let t0 = std.perf.now_ns()
+                loop (n: u64 = 0) {
+                    if std.perf.now_ns() - t0 > 30_000_000 { break }
+                    continue(n + 1)
+                }
+                http.Response.text(200, "slow")
+            },
+            7 => http.Response.text(200, "up"),
+            8 => http.Response.text(200, "item"),
+            9 => http.Response.text(201, "stored"),
+            _ => http.Response.status(404),
+        }
+    }
+}
+
+fn mw_test_repeat(unit: str, n: u64) -> str {
+    let out = ""
+    for _ in 0..n { out.push(unit) }
+    out
+}
+
+fn mw_body(r: http.Response) -> str {
+    match r.body {
+        .Text(s) => s.clone(),
+        .Bytes(b) => std.bytes.to_str(b.view_of()) ?? "",
+        _ => "",
+    }
+}

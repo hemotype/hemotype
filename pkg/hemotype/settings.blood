@@ -1,0 +1,26 @@
+namespace hemotype
+
+/// Builds the standard settings loader: an optional `.env` file at `dotenv_path`, then the process
+/// environment variables named in `env_keys` (they win over the file).
+pub fn settings_loader(dotenv_path: str, env_keys: [str]) -> config.Loader needs { std.sys.Fs, std.sys.Env } {
+    config.Loader.new().with_dotenv_file(dotenv_path, true).with_env_keys(env_keys)
+}
+
+/// Loads a settings struct (`@derive(config.Config)`) from `.env` plus environment variables.
+/// Every missing or invalid key is reported at once; invalid secret values never appear in the error.
+pub fn load_settings<C: config.Config>(dotenv_path: str, env_keys: [str]) -> C
+    needs { std.sys.Fs, std.sys.Env } fails { config.Error } {
+    settings_loader(dotenv_path, env_keys).decode<C>()?
+}
+
+/// One line per issue, `key: message`, safe to log (secret values are already redacted by `config`).
+pub fn settings_error_text(e: config.Error) -> str {
+    let out: str = ""
+    for issue in e.issues {
+        if out.len() > 0 { out.push("; ") }
+        out.push(issue.key)
+        out.push(": ")
+        out.push(issue.message)
+    }
+    out
+}

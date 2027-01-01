@@ -1,0 +1,12 @@
+Package {
+    name: "hemotype.docs"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "hemotype.schema" }
+        Dep { name: "md", source: .Blood }
+        Dep { name: "syntax", source: .Blood }
+        Dep { name: "html", source: .Blood }
+        Dep { name: "mermaid", source: .Blood }
+    ]
+}

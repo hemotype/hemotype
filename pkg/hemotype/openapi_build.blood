@@ -1,0 +1,544 @@
+namespace hemotype
+
+/// Lowercase method name as used in OpenAPI.
+priv fn oa_method(m: http.Method) -> str {
+    match m {
+        .Get => "get",
+        .Head => "head",
+        .Post => "post",
+        .Put => "put",
+        .Delete => "delete",
+        .Patch => "patch",
+        .Options => "options",
+        .Connect => "connect",
+        .Trace => "trace",
+        .Query => "query",
+    }
+}
+
+/// Turns pkg/http path syntax into OpenAPI: a terminal catch-all `*name` becomes `{name}`; `{param}` stays.
+priv fn oa_path(p: str) -> str {
+    let out = ""
+    let first = true
+    for seg in std.text.split(p, "/") {
+        if !first { out.push("/") }
+        first = false
+        if seg.len() > 1 && std.text.byte(seg, 0) == '*' {
+            out.push("{")
+            out.push(seg[1..seg.len()])
+            out.push("}")
+        } else {
+            out.push(seg)
+        }
+    }
+    out
+}
+
+/// `X` of `Head<X>`.
+priv fn oa_inner(t: str, head: str) -> Option<str> {
+    let open = "$head<"
+    if std.text.starts_with(t, open) && std.text.ends_with(t, ">") && t.len() > open.len() + 1 {
+        return .Some(t[open.len()..t.len() - 1].clone())
+    }
+    .None
+}
+
+/// Value type of `Map<str, V>` / `std.Map<str, V>` (string keys only), else `None`.
+priv fn oa_map_value(t: str) -> Option<str> {
+    let inner = oa_inner(t, "Map") ?? (oa_inner(t, "std.Map") ?? "")
+    let key = "str,"
+    if inner.len() > key.len() && std.text.starts_with(inner, key) {
+        return .Some(std.text.trim(inner[key.len()..inner.len()]).clone())
+    }
+    .None
+}
+
+priv fn oa_is_option(t: str) -> bool { oa_inner(std.text.trim(t), "Option") is .Some(_) }
+
+priv fn oa_is_vec(t: str) -> bool { oa_inner(std.text.trim(t), "Vec") is .Some(_) }
+
+/// hemotype.schema.Schema of a contract type name (`u64`, `Option<str>`, `Vec<Note>`, `Note`).
+priv fn oa_schema_of(name: str) -> hemotype.schema.Schema {
+    let t = std.text.trim(name)
+    if oa_inner(t, "Option") is .Some(i) { return oa_schema_of(i) }
+    if oa_inner(t, "With") is .Some(i) { return oa_schema_of(i) }
+    if oa_inner(t, "Vec") is .Some(i) { return hemotype.schema.Schema.array(oa_schema_of(i)) }
+    if oa_map_value(t) is .Some(v) { return hemotype.schema.Schema.object().values(oa_schema_of(v)) }
+    if t == "u8" { return hemotype.schema.Schema.integer().ge("0").le("255") }
+    if t == "u16" { return hemotype.schema.Schema.integer().ge("0").le("65535") }
+    if t == "u32" { return hemotype.schema.Schema.integer().ge("0").le("4294967295") }
+    if t == "u64" { return hemotype.schema.Schema.integer().ge("0") }
+    if t == "i8" || t == "i16" || t == "i32" || t == "i64" { return hemotype.schema.Schema.integer() }
+    if t == "f32" || t == "f64" { return hemotype.schema.Schema.number() }
+    if t == "bool" { return hemotype.schema.Schema.boolean() }
+    if t == "str" { return hemotype.schema.Schema.string() }
+    hemotype.schema.Schema.reference(t)
+}
+
+/// Whether the (unwrapped) type is a user model name, not a scalar or container.
+priv fn oa_is_model_name(name: str) -> bool {
+    oa_schema_of(name).ref_name.len() > 0
+}
+
+priv fn oa_parse(text: str) -> Option<hemotype.schema.Schema> {
+    try {
+        .Some(hemotype.schema.Schema.parse(text)?)
+    } catch {
+        std.json.Bad { .. } | hemotype.schema.SchemaUnsupported { .. } => .None,
+    }
+}
+
+/// Copies the constraint keywords set on `extra` onto `base` (recursing into array items).
+priv fn oa_merge(base: hemotype.schema.Schema, extra: hemotype.schema.Schema) -> hemotype.schema.Schema {
+    let s = base.clone()
+    if extra.min_len is .Some(n) { s.min_len = .Some(n) }
+    if extra.max_len is .Some(n) { s.max_len = .Some(n) }
+    if extra.min_items is .Some(n) { s.min_items = .Some(n) }
+    if extra.max_items is .Some(n) { s.max_items = .Some(n) }
+    if extra.pattern.len() > 0 { s.pattern = extra.pattern.clone() }
+    if extra.format.len() > 0 { s.format = extra.format.clone() }
+    if extra.minimum.len() > 0 { s.minimum = extra.minimum.clone() }
+    if extra.maximum.len() > 0 { s.maximum = extra.maximum.clone() }
+    if extra.exclusive_minimum.len() > 0 { s.exclusive_minimum = extra.exclusive_minimum.clone() }
+    if extra.exclusive_maximum.len() > 0 { s.exclusive_maximum = extra.exclusive_maximum.clone() }
+    if extra.multiple_of.len() > 0 { s.multiple_of = extra.multiple_of.clone() }
+    if extra.unique_items { s.unique_items = true }
+    if extra.enum_json.len() > 0 { s.enum_json = extra.enum_json.clone() }
+    if extra.items.len() > 0 && s.items.len() > 0 {
+        let inner = oa_merge(s.items[0], extra.items[0])
+        s.items = [inner]
+    }
+    s
+}
+
+priv fn oa_find_meta(spec: Spec, op: str) -> Option<OpMeta> {
+    for m in spec.meta.ops {
+        if m.op == op { return .Some(m.clone()) }
+    }
+    .None
+}
+
+priv fn oa_find_param_meta(om: Option<OpMeta>, name: str) -> Option<ParamMeta> {
+    if om is .Some(m) {
+        for p in m.params {
+            if p.name == name { return .Some(p.clone()) }
+        }
+    }
+    .None
+}
+
+priv fn oa_loc(l: http.ParamIn) -> hemotype.schema.ParamIn {
+    match l {
+        .Path => .Path,
+        .Header => .Header,
+        .Cookie => .Cookie,
+        _ => .Query,
+    }
+}
+
+/// One documented parameter from a name, location, type and metadata.
+priv fn oa_param(name: str, loc: hemotype.schema.ParamIn, type_name: str, required: bool, pm: Option<ParamMeta>) -> hemotype.schema.Parameter {
+    let schema = oa_schema_of(type_name)
+    let p = hemotype.schema.Parameter.new(name, loc, schema)
+    p.required = required || loc == .Path
+    if oa_is_vec(type_name) && loc == .Query { p.explode = .Some(true) }
+    if pm is .Some(m) {
+        p.description = m.description.clone()
+        p.deprecated = m.deprecated
+        if m.title.len() > 0 { p.schema.title = m.title.clone() }
+        if m.schema_json.len() > 0 {
+            if oa_parse(m.schema_json) is .Some(extra) { p.schema = oa_merge(p.schema, extra) }
+        }
+        for e in m.examples_json { p.examples.push(hemotype.schema.Example.new(e)) }
+    }
+    p
+}
+
+priv fn oa_hidden(pm: Option<ParamMeta>) -> bool {
+    if pm is .Some(m) { return m.hidden }
+    false
+}
+
+/// The documented parameters of an endpoint; `query_struct` models expand to one query parameter per property.
+priv fn oa_params(ep: http.EndpointContract, om: Option<OpMeta>, reg: hemotype.schema.Registry) -> Vec<hemotype.schema.Parameter> {
+    let out: Vec<hemotype.schema.Parameter> = []
+    for p in ep.params {
+        let pm = oa_find_param_meta(om, p.name)
+        let loc = p.location
+        if loc == .Body || loc == .Form || loc == .RawBody { continue }
+        if oa_hidden(pm) { continue }
+        let base = std.text.trim(p.type_name)
+        let model: Option<hemotype.schema.Schema> = if loc == .Query && oa_is_model_name(base) { reg.get(base) } else { .None }
+        let expanded = false
+        if model is .Some(m) {
+            if m.kind == .Object && m.properties.len() > 0 {
+                expanded = true
+                for prop in m.properties {
+                    let ppm = oa_find_param_meta(om, prop.name)
+                    if oa_hidden(ppm) { continue }
+                    let q = hemotype.schema.Parameter.new(prop.name, .Query, prop.schema)
+                    q.required = prop.required
+                    q.description = prop.schema.description.clone()
+                    q.deprecated = prop.schema.deprecated
+                    if oa_is_vec_schema(prop.schema) { q.explode = .Some(true) }
+                    if ppm is .Some(x) {
+                        if x.description.len() > 0 { q.description = x.description.clone() }
+                        if x.title.len() > 0 { q.schema.title = x.title.clone() }
+                        if x.deprecated { q.deprecated = true }
+                        if x.schema_json.len() > 0 {
+                            if oa_parse(x.schema_json) is .Some(extra) { q.schema = oa_merge(q.schema, extra) }
+                        }
+                        for e in x.examples_json { q.examples.push(hemotype.schema.Example.new(e)) }
+                    }
+                    out.push(q)
+                }
+            }
+        }
+        if !expanded {
+            out.push(oa_param(p.wire_name, oa_loc(loc), p.type_name, p.required && !oa_is_option(p.type_name), pm))
+        }
+    }
+    out
+}
+
+priv fn oa_is_vec_schema(s: hemotype.schema.Schema) -> bool { s.kind == .Array }
+
+/// Request body of an endpoint (`[]` when it has none).
+priv fn oa_body(spec: Spec, reg: hemotype.schema.Registry, ep: http.EndpointContract, om: Option<OpMeta>) -> Vec<hemotype.schema.RequestBody> {
+    for p in ep.params {
+        let loc = p.location
+        if loc != .Body && loc != .Form && loc != .RawBody { continue }
+        if loc == .RawBody {
+            let alt: str = if om is .Some(m) { m.operation_id.clone() } else { "" }
+            if form_body_as(spec, reg, ep.operation, alt) is .Some(fb) { return [fb] }
+        }
+        let body = hemotype.schema.RequestBody.new()
+        body.required = !oa_is_option(p.type_name)
+        if loc == .Body {
+            let m = hemotype.schema.Media.new("application/json", oa_schema_of(p.type_name))
+            if om is .Some(x) {
+                for ex in x.examples_json {
+                    m.examples.push(hemotype.schema.Example { name: ex.0.clone(), summary: "", description: "", value_json: ex.1.clone(), external_value: "" })
+                }
+            }
+            body.content.push(m)
+        } else if loc == .Form {
+            body.content.push(hemotype.schema.Media.new("application/x-www-form-urlencoded", oa_schema_of(p.type_name)))
+        } else {
+            body.content.push(hemotype.schema.Media.new("application/octet-stream", hemotype.schema.Schema.string().formatted("binary")))
+        }
+        return [body]
+    }
+    []
+}
+
+priv fn oa_problem_media(model: str) -> hemotype.schema.Media {
+    hemotype.schema.Media.new("application/problem+json", hemotype.schema.Schema.reference(model))
+}
+
+priv fn oa_success_reason(status: u16) -> str {
+    if status == 200 { return "OK" }
+    if status == 201 { return "Created" }
+    if status == 202 { return "Accepted" }
+    if status == 204 { return "No Content" }
+    if status >= 400 { return reason(status) }
+    "Successful Response"
+}
+
+/// The success response for the endpoint's return type.
+priv fn oa_success(ep: http.EndpointContract, desc: str) -> hemotype.schema.ResponseDoc {
+    let r = hemotype.schema.ResponseDoc.new("${ep.status}", desc)
+    let t = std.text.trim(ep.response_type)
+    let inner = oa_inner(t, "With") ?? t
+    if inner == "()" || inner == "Response" || inner.len() == 0 { return r }
+    if inner == "str" {
+        r.content.push(hemotype.schema.Media.new("text/plain", hemotype.schema.Schema.string()))
+        return r
+    }
+    let s = oa_schema_of(inner)
+    if oa_is_option(inner) {
+        let wrapped = if s.ref_name.len() > 0 || s.kind == .Array {
+            hemotype.schema.Schema.any().any_of([s, hemotype.schema.Schema.new(.Null)])
+        } else {
+            s.nullable()
+        }
+        r.content.push(hemotype.schema.Media.new("application/json", wrapped))
+    } else {
+        r.content.push(hemotype.schema.Media.new("application/json", s))
+    }
+    r
+}
+
+priv fn oa_error_entry(spec: Spec, name: str) -> Option<ErrorEntry> {
+    for e in spec.meta.errors {
+        if e.name == name { return .Some(e.clone()) }
+    }
+    .None
+}
+
+priv fn oa_set_response(mut rs: Vec<hemotype.schema.ResponseDoc>, move r: hemotype.schema.ResponseDoc) {
+    for i in 0..rs.len() {
+        if rs[i].status == r.status {
+            rs[i] = r
+            return
+        }
+    }
+    rs.push(r)
+}
+
+priv fn oa_responses(spec: Spec, ep: http.EndpointContract, om: Option<OpMeta>, has_input: bool) -> Vec<hemotype.schema.ResponseDoc> {
+    let rs: Vec<hemotype.schema.ResponseDoc> = []
+    let desc: str = oa_success_reason(ep.status)
+    if om is .Some(m) {
+        if m.response_description.len() > 0 { desc = m.response_description.clone() }
+    }
+    rs.push(oa_success(ep, desc))
+    for name in ep.errors {
+        if oa_error_entry(spec, name) is .Some(e) {
+            let text: str = if e.description.len() > 0 { e.description.clone() } else { e.title.clone() }
+            let key = "${e.status}"
+            let found = false
+            for i in 0..rs.len() {
+                if rs[i].status == key {
+                    found = true
+                    if !std.text.contains(rs[i].description, text) {
+                        rs[i].description = "${rs[i].description} / ${text}"
+                    }
+                }
+            }
+            if !found {
+                let r = hemotype.schema.ResponseDoc.new(key, text)
+                r.content.push(oa_problem_media("Problem"))
+                rs.push(r)
+            }
+        }
+    }
+    if om is .Some(m) {
+        for x in m.responses {
+            let r = hemotype.schema.ResponseDoc.new("${x.status}", if x.description.len() > 0 { x.description.clone() } else { reason(x.status) })
+            if x.model.len() > 0 {
+                let mt: str = if x.media_type.len() > 0 { x.media_type.clone() } else { "application/json" }
+                r.content.push(hemotype.schema.Media.new(mt, hemotype.schema.Schema.reference(x.model)))
+            }
+            oa_set_response(mut rs, r)
+        }
+    }
+    if has_input {
+        let seen = for r in rs { if r.status == "422" { break true } } else { false }
+        if !seen {
+            let r = hemotype.schema.ResponseDoc.new("422", "Validation Error")
+            r.content.push(oa_problem_media("ValidationProblem"))
+            rs.push(r)
+        }
+    }
+    rs
+}
+
+/// Splits a meta list by op name; reports two metas with the same name and different content.
+priv fn oa_meta_conflict(spec: Spec) -> Option<str> {
+    let ops = spec.meta.ops
+    for i in 0..ops.len() {
+        for j in i + 1..ops.len() {
+            if ops[i].op == ops[j].op && ops[i] != ops[j] {
+                return .Some("two services declare operation '${ops[i].op}' with different metadata; rename one of them")
+            }
+        }
+    }
+    .None
+}
+
+/// The component registry: every model of the metadata plus the built-in problem schemas.
+pub fn build_registry(spec: Spec) -> hemotype.schema.Registry fails { SpecError } {
+    let reg = hemotype.schema.Registry.new()
+    let entries: Vec<ModelEntry> = spec.meta.models.clone()
+    for m in spec.models { entries.push(m.clone()) }
+    for m in entries {
+        let s = oa_parse(m.schema_json) ?? fail SpecError { detail: "model '${m.name}' has a schema text that cannot be parsed" }
+        match try reg.add(m.name, s) {
+            .Ok(_) => (),
+            .Err(_) => fail SpecError { detail: "schema name conflict: two different models are called '${m.name}'" },
+        }
+    }
+    for n in oa_builtin_schemas() {
+        match try reg.add(n.name, n.schema.clone()) {
+            .Ok(_) => (),
+            .Err(_) => fail SpecError { detail: "schema name conflict: '${n.name}' is reserved for the built-in problem schemas" },
+        }
+    }
+    reg
+}
+
+priv fn oa_builtin_schemas() -> Vec<hemotype.schema.Named> {
+    let problem = hemotype.schema.Schema.object()
+        .prop("type", hemotype.schema.Schema.string())
+        .prop("title", hemotype.schema.Schema.string())
+        .prop("status", hemotype.schema.Schema.integer())
+        .optional_prop("detail", hemotype.schema.Schema.string())
+        .optional_prop("instance", hemotype.schema.Schema.string())
+        .describe("An RFC 9457 problem details object.")
+    let field = hemotype.schema.Schema.object()
+        .prop("loc", hemotype.schema.Schema.array(hemotype.schema.Schema.any()))
+        .prop("field", hemotype.schema.Schema.string())
+        .prop("rule", hemotype.schema.Schema.string())
+        .prop("message", hemotype.schema.Schema.string())
+        .optional_prop("input", hemotype.schema.Schema.any())
+        .describe("One validation failure.")
+    let validation = hemotype.schema.Schema.object()
+        .prop("type", hemotype.schema.Schema.string())
+        .prop("title", hemotype.schema.Schema.string())
+        .prop("status", hemotype.schema.Schema.integer())
+        .optional_prop("detail", hemotype.schema.Schema.string())
+        .prop("errors", hemotype.schema.Schema.array(hemotype.schema.Schema.reference("FieldError")))
+        .describe("A problem details object with every validation failure.")
+    [
+        hemotype.schema.Named { name: "Problem", schema: problem },
+        hemotype.schema.Named { name: "ValidationProblem", schema: validation },
+        hemotype.schema.Named { name: "FieldError", schema: field },
+    ]
+}
+
+priv fn oa_add_tag(mut tags: Vec<str>, t: str) {
+    if !tags.contains(t) { tags.push(t.clone()) }
+}
+
+/// Builds the document model. `hidden` keeps operations marked hidden (for validation).
+priv fn oa_build(spec: Spec, hidden: bool) -> hemotype.schema.OpenApi fails { SpecError } {
+    if oa_meta_conflict(spec) is .Some(d) { fail SpecError { detail: d } }
+    let reg = build_registry(spec)?
+    let info = hemotype.schema.Info.new(spec.title, spec.version)
+    info.summary = spec.summary.clone()
+    info.description = spec.description.clone()
+    info.terms_of_service = spec.terms.clone()
+    info.contact = spec.contact.clone()
+    info.license = spec.license.clone()
+    let doc = hemotype.schema.OpenApi.new(info)
+    let used: Vec<str> = []
+    let ids: Vec<str> = []
+    let explicit: Vec<str> = []
+    for t in spec.meta.tags { oa_add_tag(mut used, t) }
+    for ep in spec.endpoints {
+        let om = oa_find_meta(spec, ep.operation)
+        let is_hidden = if om is .Some(m) { m.hidden } else { false }
+        if is_hidden && !hidden { continue }
+        let method = oa_method(ep.method)
+        let op = hemotype.schema.Operation.new(method, oa_path(ep.path))
+        let name: str = ep.operation.clone()
+        if om is .Some(m) {
+            if m.operation_id.len() > 0 {
+                name = m.operation_id.clone()
+                if explicit.contains(name) { fail SpecError { detail: "duplicate operation id '${name}'" } }
+                explicit.push(name.clone())
+            }
+        }
+        let id = name.clone()
+        if ids.contains(id) { id = "${name}_${method}" }
+        let n = 2u64
+        while ids.contains(id) {
+            id = "${name}_${method}_${n}"
+            n += 1
+        }
+        ids.push(id.clone())
+        op.operation_id = id
+        op.summary = ep.summary.clone()
+        op.tags = spec.meta.tags.clone()
+        if om is .Some(m) {
+            if m.summary.len() > 0 { op.summary = m.summary.clone() }
+            op.description = m.description.clone()
+            if m.tags.len() > 0 { op.tags = m.tags.clone() }
+            op.deprecated = m.deprecated
+            op.extensions = m.extensions.clone()
+        }
+        for t in op.tags { oa_add_tag(mut used, t) }
+        op.parameters = oa_params(ep, om, reg)
+        op.request_body = oa_body(spec, reg, ep, om)
+        op.responses = oa_responses(spec, ep, om, op.parameters.len() > 0 || op.request_body.len() > 0)
+        oa_op_extras(mut op, spec)?
+        sec_decorate_op(spec, mut op, ep, om)
+        doc.operations.push(op)
+    }
+    oa_check_op_names(spec, ids)?
+    sec_decorate_doc(spec, mut doc)
+    doc.tags = spec.tags.clone()
+    for t in used {
+        let known = for x in doc.tags { if x.name == t { break true } } else { false }
+        if !known { doc.tags.push(hemotype.schema.Tag.new(t)) }
+    }
+    doc.servers = spec.servers.clone()
+    if doc.servers.len() == 0 && spec.root_path.len() > 0 {
+        doc.servers.push(hemotype.schema.Server.new(spec.root_path))
+    }
+    for o in spec.operations { doc.operations.push(o.clone()) }
+    doc.webhooks = spec.webhooks.clone()
+    doc.schemas = reg.schemas.clone()
+    if spec.extra_json.len() > 0 { oa_extras(mut doc, spec.extra_json)? }
+    doc
+}
+
+/// Fails when a per-operation setting (form registration, form file type, `operation_extra`) names an
+/// operation the contract does not have. Forms accept the contract name or the `operation_id` override;
+/// `operation_extra` takes the final `operationId` (`ids`).
+priv fn oa_check_op_names(spec: Spec, ids: Vec<str>) fails { SpecError } {
+    let known: Vec<str> = []
+    for ep in spec.endpoints {
+        known.push(ep.operation.clone())
+        if oa_find_meta(spec, ep.operation) is .Some(m) {
+            if m.operation_id.len() > 0 { known.push(m.operation_id.clone()) }
+        }
+    }
+    for f in spec.forms.ops {
+        if !known.contains(f.operation) {
+            fail SpecError { detail: "form registration names unknown operation '${f.operation}'" }
+        }
+    }
+    for t in spec.forms.file_types {
+        let name: str = std.text.split(t.0, "/")[0].clone()
+        if !known.contains(name) {
+            fail SpecError { detail: "form file type names unknown operation '${name}'" }
+        }
+    }
+    for x in spec.op_extras {
+        if !ids.contains(x.0) && !known.contains(x.0) {
+            fail SpecError { detail: "operation_extra names unknown operation '${x.0}'" }
+        }
+    }
+}
+
+priv fn oa_op_extras(mut op: hemotype.schema.Operation, spec: Spec) fails { SpecError } {
+    for x in spec.op_extras {
+        if x.0 != op.operation_id { continue }
+        let v = match try std.json.Value.parse(x.1) {
+            .Ok(j) => j,
+            .Err(_) => fail SpecError { detail: "operation_extra for '${x.0}' is not valid JSON" },
+        }
+        let std.json.Value.Object { keys, values } = v else { fail SpecError { detail: "operation_extra for '${x.0}' must be a JSON object" } }
+        for i in 0..keys.len() { op.extensions.push((keys[i].clone(), values[i].encode())) }
+    }
+}
+
+priv fn oa_extras(mut doc: hemotype.schema.OpenApi, json: str) fails { SpecError } {
+    let v = match try std.json.Value.parse(json) {
+        .Ok(x) => x,
+        .Err(_) => fail SpecError { detail: "openapi_extra is not valid JSON" },
+    }
+    let std.json.Value.Object { keys, values } = v else { fail SpecError { detail: "openapi_extra must be a JSON object" } }
+    for i in 0..keys.len() { doc.extensions.push((keys[i].clone(), values[i].encode())) }
+}
+
+/// The OpenAPI document the application publishes: visible operations.
+pub fn build_openapi(spec: Spec) -> hemotype.schema.OpenApi fails { SpecError } {
+    let doc = oa_build(spec, false)?
+    doc
+}
+
+/// The document including hidden operations, used for request validation.
+pub fn build_validation_doc(spec: Spec) -> hemotype.schema.OpenApi fails { SpecError } {
+    let doc = oa_build(spec, true)?
+    doc
+}
+
+/// Builds everything once and reports the first problem (schema name conflict, duplicate operation id,
+/// unparsable schema text, conflicting metadata) with a clear `detail`.
+pub fn Spec.check(spec: Spec) -> () fails { SpecError } {
+    let _doc = build_openapi(spec)?
+    let _all = build_validation_doc(spec)?
+}

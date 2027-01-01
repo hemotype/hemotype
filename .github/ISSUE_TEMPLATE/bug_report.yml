@@ -1,0 +1,54 @@
+name: Bug report
+description: Something does not work as the documentation says.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for the report. Check [troubleshooting](https://github.com/hemotype/hemotype/blob/main/docs/troubleshooting.md) first.
+        Do not paste secrets, tokens or private data. For a security problem, use the
+        [Security policy](https://github.com/hemotype/hemotype/security/policy) instead.
+  - type: textarea
+    id: doctor
+    attributes:
+      label: "`hemotype doctor` output"
+      description: Run `hemotype doctor` in your project folder and paste everything it prints. If the CLI is not installed (or `hemotype doctor` fails), write "not installed" and make sure the Blood version and OS fields below are filled in.
+      render: text
+    validations:
+      required: true
+  - type: input
+    id: blood-version
+    attributes:
+      label: Blood version
+      description: The output of `blood --version`. Hemotype is tested on Blood 0.0.28.
+      placeholder: "0.0.28"
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: Operating system and architecture
+      placeholder: macOS 15 arm64, Ubuntu 24.04 x86_64
+    validations:
+      required: true
+  - type: textarea
+    id: reproduction
+    attributes:
+      label: Minimal reproduction
+      description: The smallest Blood code and the exact commands that show the problem.
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+    validations:
+      required: true
+  - type: textarea
+    id: message
+    attributes:
+      label: Full compiler or server message
+      description: The complete output, not a shortened one. Remove secrets first.
+      render: text
+    validations:
+      required: true

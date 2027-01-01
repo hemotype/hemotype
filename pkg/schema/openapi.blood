@@ -1,0 +1,290 @@
+namespace hemotype.schema
+
+/// Contact information of the API (`info.contact`); empty strings are omitted.
+@derive(Eq, Show)
+pub struct Contact { pub name: str, pub url: str, pub email: str }
+
+/// A contact with every field unset.
+pub fn Contact.new() -> Contact { Contact { name: "", url: "", email: "" } }
+
+/// The API license (`info.license`); set `identifier` (SPDX) or `url`, not both.
+@derive(Eq, Show)
+pub struct License { pub name: str, pub identifier: str, pub url: str }
+
+/// A license called `name`.
+pub fn License.new(name: str) -> License { License { name: name.clone(), identifier: "", url: "" } }
+
+/// The `info` object.
+@derive(Eq, Show)
+pub struct Info {
+    pub title: str,
+    pub summary: str,
+    pub description: str,
+    pub version: str,
+    pub terms_of_service: str,
+    pub contact: Contact,
+    pub license: License,
+}
+
+/// An `Info` with a title and version; `license.name == ""` means no license is rendered.
+pub fn Info.new(title: str, version: str) -> Info {
+    Info {
+        title: title.clone(),
+        summary: "",
+        description: "",
+        version: version.clone(),
+        terms_of_service: "",
+        contact: Contact.new(),
+        license: License.new(""),
+    }
+}
+
+/// A server entry.
+@derive(Eq, Show)
+pub struct Server { pub url: str, pub description: str }
+
+/// A server at `url`.
+pub fn Server.new(url: str) -> Server { Server { url: url.clone(), description: "" } }
+
+/// A tag with optional external documentation.
+@derive(Eq, Show)
+pub struct Tag { pub name: str, pub description: str, pub docs_url: str, pub docs_description: str }
+
+/// A tag called `name`.
+pub fn Tag.new(name: str) -> Tag { Tag { name: name.clone(), description: "", docs_url: "", docs_description: "" } }
+
+/// Where a parameter travels.
+@derive(Copy, Eq, Show)
+pub enum ParamIn { Path, Query, Header, Cookie }
+
+/// An example value: unnamed single examples render as `example`, named ones as the `examples` map.
+@derive(Eq, Show)
+pub struct Example {
+    pub name: str,
+    pub summary: str,
+    pub description: str,
+    pub value_json: str,
+    pub external_value: str,
+}
+
+/// An unnamed example holding the raw JSON `value_json`.
+pub fn Example.new(value_json: str) -> Example {
+    Example { name: "", summary: "", description: "", value_json: value_json.clone(), external_value: "" }
+}
+
+/// An operation parameter.
+@derive(Eq, Show)
+pub struct Parameter {
+    pub name: str,
+    pub location: ParamIn,
+    pub required: bool,
+    pub deprecated: bool,
+    pub description: str,
+    pub schema: Schema,
+    pub examples: Vec<Example>,
+    pub explode: Option<bool>,
+}
+
+/// A parameter; path parameters are always rendered as required.
+pub fn Parameter.new(name: str, location: ParamIn, schema: Schema) -> Parameter {
+    Parameter {
+        name: name.clone(),
+        location: location,
+        required: location == .Path,
+        deprecated: false,
+        description: "",
+        schema: schema.clone(),
+        examples: [],
+        explode: .None,
+    }
+}
+
+/// One media type of a request or response body.
+@derive(Eq, Show)
+pub struct Media { pub media_type: str, pub schema: Schema, pub examples: Vec<Example> }
+
+/// A media entry of `media_type` (for example `application/json`).
+pub fn Media.new(media_type: str, schema: Schema) -> Media {
+    Media { media_type: media_type.clone(), schema: schema.clone(), examples: [] }
+}
+
+/// A request body.
+@derive(Eq, Show)
+pub struct RequestBody { pub description: str, pub required: bool, pub content: Vec<Media> }
+
+/// An empty, optional request body.
+pub fn RequestBody.new() -> RequestBody { RequestBody { description: "", required: false, content: [] } }
+
+/// A response header.
+@derive(Eq, Show)
+pub struct HeaderDoc { pub name: str, pub description: str, pub schema: Schema }
+
+/// A header called `name`.
+pub fn HeaderDoc.new(name: str, schema: Schema) -> HeaderDoc {
+    HeaderDoc { name: name.clone(), description: "", schema: schema.clone() }
+}
+
+/// One documented response; `status` is text such as `200`, `422` or `default`.
+@derive(Eq, Show)
+pub struct ResponseDoc { pub status: str, pub description: str, pub content: Vec<Media>, pub headers: Vec<HeaderDoc> }
+
+/// A response without content.
+pub fn ResponseDoc.new(status: str, description: str) -> ResponseDoc {
+    ResponseDoc { status: status.clone(), description: description.clone(), content: [], headers: [] }
+}
+
+/// A security requirement; a `Vec` of them are alternatives.
+@derive(Eq, Show)
+pub struct SecurityRequirement { pub scheme: str, pub scopes: Vec<str> }
+
+/// A requirement of `scheme` with no scopes.
+pub fn SecurityRequirement.new(scheme: str) -> SecurityRequirement {
+    SecurityRequirement { scheme: scheme.clone(), scopes: [] }
+}
+
+/// One OAuth2 flow.
+@derive(Eq, Show)
+pub struct OAuthFlow {
+    pub kind: str,
+    pub authorization_url: str,
+    pub token_url: str,
+    pub refresh_url: str,
+    pub scopes: Vec<(str, str)>,
+}
+
+/// A flow of `kind`: `password`, `clientCredentials`, `authorizationCode` or `implicit`.
+pub fn OAuthFlow.new(kind: str) -> OAuthFlow {
+    OAuthFlow { kind: kind.clone(), authorization_url: "", token_url: "", refresh_url: "", scopes: [] }
+}
+
+/// A security scheme of `components.securitySchemes`.
+@derive(Eq, Show)
+pub struct SecurityScheme {
+    pub name: str,
+    pub kind: str,
+    pub description: str,
+    pub param_name: str,
+    pub location: str,
+    pub scheme: str,
+    pub bearer_format: str,
+    pub flows: Vec<OAuthFlow>,
+    pub open_id_connect_url: str,
+}
+
+/// A scheme called `name` of `kind`: `apiKey`, `http`, `oauth2` or `openIdConnect`.
+pub fn SecurityScheme.new(name: str, kind: str) -> SecurityScheme {
+    SecurityScheme {
+        name: name.clone(),
+        kind: kind.clone(),
+        description: "",
+        param_name: "",
+        location: "",
+        scheme: "",
+        bearer_format: "",
+        flows: [],
+        open_id_connect_url: "",
+    }
+}
+
+/// One HTTP operation.
+@derive(Eq, Show)
+pub struct Operation {
+    pub method: str,
+    pub path: str,
+    pub operation_id: str,
+    pub summary: str,
+    pub description: str,
+    pub tags: Vec<str>,
+    pub deprecated: bool,
+    pub parameters: Vec<Parameter>,
+    pub request_body: Vec<RequestBody>,
+    pub responses: Vec<ResponseDoc>,
+    pub security: Vec<SecurityRequirement>,
+    pub security_override: bool,
+    pub callbacks: Vec<Callback>,
+    pub extensions: Vec<(str, str)>,
+}
+
+/// A callback: operations the API sends to a URL `expression` supplied by the client.
+@derive(Eq, Show)
+pub struct Callback { pub name: str, pub expression: str, pub operations: Vec<Operation> }
+
+/// A callback called `name` at `expression`.
+pub fn Callback.new(name: str, expression: str) -> Callback {
+    Callback { name: name.clone(), expression: expression.clone(), operations: [] }
+}
+
+/// An operation with a lowercase `method` and a `path`.
+pub fn Operation.new(method: str, path: str) -> Operation {
+    Operation {
+        method: method.clone(),
+        path: path.clone(),
+        operation_id: "",
+        summary: "",
+        description: "",
+        tags: [],
+        deprecated: false,
+        parameters: [],
+        request_body: [],
+        responses: [],
+        security: [],
+        security_override: false,
+        callbacks: [],
+        extensions: [],
+    }
+}
+
+/// An OpenAPI 3.1 document model.
+@derive(Eq, Show)
+pub struct OpenApi {
+    pub openapi: str,
+    pub info: Info,
+    pub servers: Vec<Server>,
+    pub tags: Vec<Tag>,
+    pub operations: Vec<Operation>,
+    pub webhooks: Vec<Operation>,
+    pub schemas: Vec<Named>,
+    pub security_schemes: Vec<SecurityScheme>,
+    pub security: Vec<SecurityRequirement>,
+    pub extensions: Vec<(str, str)>,
+}
+
+/// An empty document at version `3.1.0`.
+pub fn OpenApi.new(info: Info) -> OpenApi {
+    OpenApi {
+        openapi: "3.1.0",
+        info: info.clone(),
+        servers: [],
+        tags: [],
+        operations: [],
+        webhooks: [],
+        schemas: [],
+        security_schemes: [],
+        security: [],
+        extensions: [],
+    }
+}
+
+/// The operation with lowercase `method` and `path`, if any.
+pub fn OpenApi.find(doc: OpenApi, method: str, path: str) -> Option<Operation> {
+    for op in doc.operations {
+        if op.method == method && op.path == path { return .Some(op.clone()) }
+    }
+    .None
+}
+
+/// The operation with `operation_id`, if any.
+pub fn OpenApi.find_op(doc: OpenApi, operation_id: str) -> Option<Operation> {
+    for op in doc.operations {
+        if op.operation_id == operation_id { return .Some(op.clone()) }
+    }
+    .None
+}
+
+/// The component schema called `name`, if any.
+pub fn OpenApi.schema(doc: OpenApi, name: str) -> Option<Schema> {
+    for n in doc.schemas {
+        if n.name == name { return .Some(n.schema.clone()) }
+    }
+    .None
+}

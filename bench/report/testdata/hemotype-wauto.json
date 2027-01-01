@@ -1,0 +1,61 @@
+{
+  "schema": 1,
+  "server": "Hemotype",
+  "config": "auto reactors",
+  "workers": 14,
+  "date": "2000-01-01",
+  "machine": {
+    "cpu": "Fixture CPU",
+    "cores": 14,
+    "memory_gb": 48,
+    "os": "FixtureOS 1.0",
+    "load_1m": 1.5
+  },
+  "versions": {
+    "blood": "0.0.28",
+    "oha": "1.0.0",
+    "python": "",
+    "fastapi": "",
+    "uvicorn": ""
+  },
+  "rounds": 3,
+  "duration_s": 10,
+  "connections": 32,
+  "results": [
+    {
+      "endpoint": "GET /health",
+      "mode": "keep-alive",
+      "rps": 150000.0,
+      "p50_ms": 0.2,
+      "p99_ms": 1.6,
+      "ok": true
+    },
+    {
+      "endpoint": "POST /hello",
+      "mode": "keep-alive",
+      "rps": 140000.0,
+      "p50_ms": 0.30000000000000004,
+      "p99_ms": 2.1,
+      "ok": true
+    },
+    {
+      "endpoint": "GET /health",
+      "mode": "new-connection",
+      "rps": 13000.0,
+      "p50_ms": 2.2,
+      "p99_ms": 5.0,
+      "ok": true
+    },
+    {
+      "endpoint": "POST /hello",
+      "mode": "new-connection",
+      "rps": 12500.0,
+      "p50_ms": 2.4000000000000004,
+      "p99_ms": 6.0,
+      "ok": true
+    }
+  ],
+  "peak_rss_kb": 90000,
+  "startup_ms": 14.0,
+  "artifact_bytes": 2500000
+}

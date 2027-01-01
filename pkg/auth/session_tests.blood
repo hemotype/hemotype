@@ -1,0 +1,74 @@
+namespace hemotype.auth.tests
+
+priv const SECRET: str = "session-secret-key-session-secret"
+
+test "sign and unsign round trip" {
+    provide { crypto.Unaudited } {
+        let s = hemotype.auth.sign("abc123", SECRET)?
+        assert std.text.starts_with(s, "abc123.")
+        assert hemotype.auth.unsign(s, SECRET) == .Some("abc123")
+        let dotted = hemotype.auth.sign("a.b", SECRET)?
+        assert hemotype.auth.unsign(dotted, SECRET) == .Some("a.b")
+    }
+}
+
+test "unsign rejects tampering and wrong secret" {
+    provide { crypto.Unaudited } {
+        let s = hemotype.auth.sign("abc123", SECRET)?
+        assert hemotype.auth.unsign(s, "other-secret") == .None
+        assert hemotype.auth.unsign(std.text.replace(s, "abc123", "abc124"), SECRET) == .None
+        assert hemotype.auth.unsign("abc123", SECRET) == .None
+        assert hemotype.auth.unsign("abc123.", SECRET) == .None
+        assert hemotype.auth.unsign("", SECRET) == .None
+        assert hemotype.auth.unsign("abc123.AAAA", SECRET) == .None
+    }
+}
+
+test "cookie defaults are secure" {
+    let c = hemotype.auth.SessionCookie.new("sid")
+    assert c.http_only
+    assert c.secure
+    assert c.same_site == .Lax
+    assert c.path == "/"
+    assert hemotype.auth.set_cookie(c, "v") == "sid=v; Path=/; HttpOnly; Secure; SameSite=Lax"
+}
+
+test "set_cookie with max age and clear_cookie" {
+    let c = hemotype.auth.SessionCookie { max_age: 3600, same_site: .Strict, secure: false, ..hemotype.auth.SessionCookie.new("sid") }
+    assert hemotype.auth.set_cookie(c, "v") == "sid=v; Max-Age=3600; Path=/; HttpOnly; SameSite=Strict"
+    let gone = hemotype.auth.clear_cookie(hemotype.auth.SessionCookie.new("sid"))
+    assert gone == "sid=; Max-Age=0; Expires=Thu, 01 Jan 1970 00:00:00 GMT; Path=/; HttpOnly; Secure; SameSite=Lax"
+}
+
+test "new_session_id is 43 base64url chars and unique" {
+    provide { std.sys.Random.Live } {
+        let a = hemotype.auth.new_session_id()?
+        let b = hemotype.auth.new_session_id()?
+        assert a.len() == 43
+        assert a != b
+        assert !std.text.contains(a, "=")
+        assert !std.text.contains(a, "+")
+        assert !std.text.contains(a, "/")
+    }
+}
+
+test "signed sessions carry an expiry" {
+    provide { crypto.Unaudited } {
+        let s = hemotype.auth.sign_until("abc", SECRET, 1000)?
+        assert hemotype.auth.unsign_at(s, SECRET, 999) == .Some("abc")
+        assert hemotype.auth.unsign_at(s, SECRET, 1000) == .None
+        assert hemotype.auth.unsign_at(std.text.replace(s, ".1000.", ".9999."), SECRET, 1000) == .None
+        assert hemotype.auth.unsign(s, SECRET) == .None
+        let forever = hemotype.auth.sign("abc", SECRET)?
+        assert hemotype.auth.unsign_at(forever, SECRET, 99999) == .Some("abc")
+    }
+}
+
+test "a bare hmac of the value is not a valid session signature" {
+    provide { crypto.Unaudited } {
+        let tag = crypto.hmac.sha256(SECRET, "abc")?
+        let bare = std.enc.base64_str(tag, .UrlNoPad)
+        assert hemotype.auth.unsign("abc.${bare}", SECRET) == .None
+        assert hemotype.auth.unsign("abc.0.${bare}", SECRET) == .None
+    }
+}

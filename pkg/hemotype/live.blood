@@ -1,0 +1,400 @@
+namespace hemotype
+
+priv const LIVE_SSE_BASE: u32 = 910000
+priv const LIVE_PULL_BASE: u32 = 920000
+priv const LIVE_WS_BASE: u32 = 930000
+
+/// One SSE route bound to a hub topic.
+pub struct LiveSse {
+    pub path: str,
+    pub topic: str,
+    pub heartbeat_ms: u64 = 15_000,
+    pub replay: bool = false,
+}
+
+/// One pull-stream route: `route` names it for [[Streamer.open]], `media_type` is its `Content-Type`.
+pub struct LivePull {
+    pub path: str,
+    pub route: str,
+    pub media_type: str,
+}
+
+/// The live routes served by [[Live]] next to the REST routes (WebSocket routes come from [[WsApp.routes]]).
+pub struct LiveConfig {
+    pub sse_routes: Vec<LiveSse> = [],
+    pub pull_routes: Vec<LivePull> = [],
+    pub ws: bool = true,
+    pub auth: Option<hemotype.auth.AuthConfig> = .None,
+    pub rules: Vec<LiveRule> = [],
+    pub pending_ms: u64 = 10_000,
+}
+
+/// The access rule of one live route (by its path): public, or the scopes it asks for.
+pub struct LiveRule { pub path: str, pub public: bool, pub scopes: Vec<str> }
+
+/// An empty [[LiveConfig]] (WebSocket routes of the provided [[WsApp]] are on).
+pub fn LiveConfig.new() -> LiveConfig { LiveConfig {} }
+
+/// Adds an SSE route `path`: every client that connects receives what is published to `topic` with `http.SseHub`.
+pub fn LiveConfig.sse(move c: LiveConfig, path: str, topic: str) -> LiveConfig {
+    c.sse_routes.push(LiveSse { path: path.clone(), topic: topic.clone() })
+    c
+}
+
+/// Like [[LiveConfig.sse]] and a client that reconnects with `Last-Event-ID` first receives the frames it missed
+/// (the history kept by the [[SseReplay]] hub wrapper, which must be provided; with a plain hub the resume is not done).
+pub fn LiveConfig.sse_replay(move c: LiveConfig, path: str, topic: str) -> LiveConfig {
+    c.sse_routes.push(LiveSse { path: path.clone(), topic: topic.clone(), replay: true })
+    c
+}
+
+/// Adds a pull-stream route `path` served by [[Streamer]] under the name `route_name` with `media_type`.
+pub fn LiveConfig.pull(move c: LiveConfig, path: str, route_name: str, media_type: str) -> LiveConfig {
+    c.pull_routes.push(LivePull { path: path.clone(), route: route_name.clone(), media_type: media_type.clone() })
+    c
+}
+
+/// How long (milliseconds, default 10 000) a WebSocket handshake may wait for its socket to be handed to a session
+/// before its slot is reclaimed. A client that resets before the `101` is flushed reaches neither `on_upgrade` nor
+/// `on_close`, so without this its slot would count against the session cap forever.
+pub fn LiveConfig.pending_ms(move c: LiveConfig, ms: u64) -> LiveConfig {
+    c.pending_ms = ms
+    c
+}
+
+/// Turns the WebSocket routes of [[WsApp]] on or off.
+pub fn LiveConfig.websockets(move c: LiveConfig, on: bool) -> LiveConfig {
+    c.ws = on
+    c
+}
+
+/// Protects the live routes with `auth`, the same [[hemotype.auth.AuthConfig]] given to `Spec.security(..)`: every SSE,
+/// pull and WebSocket route is denied by default (401 without credentials, 403 without the scopes of its rule,
+/// whatever `deny_by_default` says) and only [[LiveConfig.public_route]] opens one. The check runs before the
+/// subscription, the stream or the upgrade; [[WsApp]].`authorize` still runs afterwards as an extra hook. Without
+/// this call the live routes are open (as with an unsecured [[App]]). Browsers cannot set `Authorization` on a
+/// WebSocket: use a cookie, a query API key or `Sec-WebSocket-Protocol`-free tokens your scheme accepts.
+pub fn LiveConfig.secure(move c: LiveConfig, auth: hemotype.auth.AuthConfig) -> LiveConfig {
+    c.auth = .Some(auth.clone())
+    c
+}
+
+/// Marks the live route at `path` (an SSE, pull or WebSocket path) as public: no credentials needed.
+pub fn LiveConfig.public_route(move c: LiveConfig, path: str) -> LiveConfig {
+    c.rules.push(LiveRule { path: path.clone(), public: true, scopes: [] })
+    c
+}
+
+/// Requires `scopes` for the live route at `path` (credentials are always required for it).
+pub fn LiveConfig.scopes(move c: LiveConfig, path: str, scopes: Vec<str>) -> LiveConfig {
+    c.rules.push(LiveRule { path: path.clone(), public: false, scopes: scopes.clone() })
+    c
+}
+
+/// `(public, scopes)` of the live route at `path`: the last matching rule, else protected with no scopes.
+priv fn live_rule_for(cfg: LiveConfig, path: str) -> (bool, Vec<str>) {
+    let out: (bool, Vec<str>) = (false, [])
+    for r in cfg.rules {
+        if r.path == path { out = (r.public, r.scopes.clone()) }
+    }
+    out
+}
+
+/// The guard verdict for the live route at `path`: `None` lets the request through, `Some` is the problem answer.
+priv fn live_denied(cfg: LiveConfig, path: str, req: http.Request) -> Option<http.Response> needs { crypto.Crypto, std.sys.Clock } {
+    if cfg.auth is .Some(auth) {
+        let rule = live_rule_for(cfg, path)
+        let view = hemotype.auth.RequestView {
+            method: "GET",
+            path: app_text(req.path()),
+            headers: app_header_lines(req, sec_cred_header_names(auth)),
+            query: app_text(req.query()),
+        }
+        let op = hemotype.auth.OpAuth { public: rule.0, scopes: rule.1.clone() }
+        match hemotype.auth.decide(auth.clone().deny_by_default(true), op, view, sec_now()) {
+            .Allow(_) => return .None,
+            .Deny(d) => return .Some(sec_denied(d)),
+        }
+    }
+    .None
+}
+
+/// The producer of pull streams. `open` starts a stream for the route called `route` (with the raw query string
+/// and the raw request header lines) and returns its id, or `None` to answer 404; each `next` writes the next
+/// chunk (for `application/jsonl`: one JSON line ending in `\n`) into `out` and says whether there is more
+/// (`More`), nothing yet (`Wait`, the reactor asks again on its next turn), the end (`Done`) or a failure
+/// (`Abort`); `close` is called once when the stream ends for any reason (end, client gone, shutdown).
+pub service Streamer {
+    fn open(route: str, query: str, headers: str) -> Option<u64>
+    fn next(id: u64, mut out: std.bytes.Bytes) -> http.PullStep
+    fn close(id: u64)
+}
+
+/// A [[Streamer]] without streams (`open` always answers `None`).
+pub layer NoStreams: Streamer {
+    fn open(_route: str, _query: str, _headers: str) -> Option<u64> { Option.None }
+    fn next(_id: u64, mut _out: std.bytes.Bytes) -> http.PullStep { http.PullStep.Done }
+    fn close(_id: u64) {}
+}
+
+/// A [[WsApp]] without routes: provide it when the live server serves no WebSockets.
+pub layer NoWs: WsApp {
+    fn routes() -> Vec<WsRoute> { [] }
+    fn authorize(_req: WsRequest) -> WsGate { WsGate.Reject { status: 404u16, detail: "no websocket routes" } }
+    fn serve(_req: WsRequest, mut _ws: WebSocket) fails { WsClose } {
+    }
+}
+
+priv fn live_in_range(id: u32, base: u32, n: u64) -> bool {
+    id >= base && (id - base).to_u64() < n
+}
+
+priv fn live_raw_headers(req: http.Request) -> str {
+    let rx: [u8] = req.rx.view_of()
+    let start: u64 = req.head.headers.off.to_u64()
+    let len: u64 = req.head.headers.len.to_u64()
+    if start + len > rx.len() { return "" }
+    std.bytes.to_str(rx[start..start + len]) ?? ""
+}
+
+priv fn live_ok_head(media_type: str) -> http.ResponseHead {
+    let head = http.ResponseHead.ok()
+    head.headers.set("Content-Type", media_type) ?? ()
+    head
+}
+
+priv fn live_upgrade_head(accept: str, proto: str) -> http.ResponseHead {
+    let head = http.ResponseHead.new(101u16)
+    head.headers.set("Upgrade", "websocket") ?? ()
+    head.headers.set("Connection", "Upgrade") ?? ()
+    head.headers.set("Sec-WebSocket-Accept", accept) ?? ()
+    if proto.len() > 0 { head.headers.set("Sec-WebSocket-Protocol", proto) ?? () }
+    head
+}
+
+priv fn live_stream_new() -> std.sync.Mutex<Map<u64, u64>> {
+    std.sync.Mutex.new(Map.new())
+}
+
+priv fn live_stream_put(m: std.sync.Mutex<Map<u64, u64>>, request: u64, id: u64) {
+    std.sync.Mutex.with(m) { mut s => let _ = s.put(request, id) }
+}
+
+priv fn live_stream_take(m: std.sync.Mutex<Map<u64, u64>>, request: u64) -> Option<u64> {
+    std.sync.Mutex.with(m) { mut s =>
+        let got = s.get_cloned(request)
+        if got is .Some(_) { let _ = s.remove(request) }
+        got
+    }
+}
+
+priv fn live_pending(cfg: LiveConfig) -> std.sync.Shared<std.sync.Mutex<WsPending>> needs { LiveSessions } {
+    let capacity = LiveSessions.capacity()
+    let p = if capacity == 0 { ws_pending() } else { ws_pending_max(capacity) }
+    std.sync.Shared.with_mutex(p, |mut w: WsPending| { w.ttl_ms = cfg.pending_ms })
+    p
+}
+
+priv fn live_pending_free(move p: std.sync.Shared<std.sync.Mutex<WsPending>>) {
+    std.sync.Shared.release_mutex(move p)
+}
+
+/// Serves live routes on the same port as the REST routes. Wrap the application's Exchange:
+/// `provide { <app layers>, http.Exchange.FromApp, hemotype.Live(move cfg) } { .. }` with [[Streamer]], [[WsApp]]
+/// and `http.SseHub` provided as well. REST requests go to the inner exchange (the `hemotype.App` stack) unchanged;
+/// SSE routes subscribe the connection to the topic of the route, pull routes stream what [[Streamer]] produces,
+/// and WebSocket routes of [[WsApp]] are upgraded (the handshake checks of [[WsServer]] apply).
+layer Live(move cfg: LiveConfig): http.Exchange needs { http.Exchange, http.SseHub, Streamer, WsApp, LiveSessions, crypto.Crypto, std.sys.Net, std.sys.Clock } {
+    let streams: std.sync.Mutex<Map<u64, u64>> = live_stream_new()
+    let pending: std.sync.Shared<std.sync.Mutex<WsPending>> = live_pending(cfg)
+    defer live_pending_free(move pending)
+
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        http.Exchange.routes(mut b)?
+        for i in 0..cfg.sse_routes.len() {
+            b.add(.Get, cfg.sse_routes[i].path, LIVE_SSE_BASE + i.to_u32())?
+        }
+        for i in 0..cfg.pull_routes.len() {
+            b.add(.Get, cfg.pull_routes[i].path, LIVE_PULL_BASE + i.to_u32())?
+        }
+        if cfg.ws {
+            let rs = WsApp.routes()
+            for i in 0..rs.len() {
+                b.add(.Get, rs[i].path, LIVE_WS_BASE + i.to_u32())?
+            }
+        }
+    }
+
+    fn handle(meta: http.RequestMeta, mut req: http.Request, body: http.CompletedBody) -> http.Outcome {
+        let rid = meta.route_id
+        if live_in_range(rid, LIVE_SSE_BASE, cfg.sse_routes.len()) {
+            let r = cfg.sse_routes[(rid - LIVE_SSE_BASE).to_u64()].clone()
+            if live_denied(cfg, r.path, req) is .Some(resp) { return http.Outcome.Reply(resp.clone()) }
+            let last: str = if r.replay { req.header("Last-Event-ID") ?? "" } else { "" }
+            let topic: str = if last.len() > 0 { replay_topic(r.topic, last) } else { r.topic.clone() }
+            if !http.SseHub.subscribe(meta.conn_id, topic) {
+                return http.Outcome.Reply(http.problem(503u16, "too many subscriptions"))
+            }
+            return http.Outcome.Sse { head: http.ResponseHead.sse(), config: http.SseConfig { heartbeat_ms: r.heartbeat_ms } }
+        }
+        if live_in_range(rid, LIVE_PULL_BASE, cfg.pull_routes.len()) {
+            let r = cfg.pull_routes[(rid - LIVE_PULL_BASE).to_u64()].clone()
+            if live_denied(cfg, r.path, req) is .Some(resp) { return http.Outcome.Reply(resp.clone()) }
+            let q = std.bytes.to_str(req.query()) ?? ""
+            let opened = Streamer.open(r.route, q, live_raw_headers(req))
+            match opened {
+                .Some(id) => {
+                    live_stream_put(streams, meta.request_id, id)
+                    return http.Outcome.Pull { head: live_ok_head(r.media_type), flight: http.FlightId.new(id) }
+                },
+                .None => return http.Outcome.Reply(http.problem(404u16, "no such stream")),
+            }
+        }
+        if cfg.ws {
+            let rs = WsApp.routes()
+            if live_in_range(rid, LIVE_WS_BASE, rs.len()) {
+                let route = rs[(rid - LIVE_WS_BASE).to_u64()].clone()
+                if live_denied(cfg, route.path, req) is .Some(resp) { return http.Outcome.Reply(resp.clone()) }
+                return live_ws_handshake(pending, meta, req, route)
+            }
+        }
+        http.Exchange.handle(meta, mut req, body)
+    }
+
+    fn pull(meta: http.RequestMeta, flight: http.FlightId, mut out: std.bytes.Bytes) -> http.PullStep {
+        if live_stream_has(streams, meta.request_id) {
+            return Streamer.next(flight.raw(), mut out)
+        }
+        http.Exchange.pull(meta, flight, mut out)
+    }
+
+    fn on_upgrade(meta: http.RequestMeta, flight: http.FlightId, move detached: http.DetachedConn) -> Option<http.DetachedConn> {
+        if meta.route_id >= LIVE_WS_BASE {
+            live_hand_off(pending, move detached)
+            return Option.None
+        }
+        http.Exchange.on_upgrade(meta, flight, move detached)
+    }
+
+    fn on_close(meta: http.RequestMeta, reason: http.StreamCloseReason) {
+        ws_purge_pending(pending, meta.conn_id.raw())
+        if live_stream_take(streams, meta.request_id) is .Some(id) { Streamer.close(id) }
+        http.Exchange.on_close(meta, reason)
+    }
+
+    ..
+}
+
+priv fn live_stream_has(m: std.sync.Mutex<Map<u64, u64>>, request: u64) -> bool {
+    std.sync.Mutex.with(m) { s => s.get_cloned(request) is .Some(_) }
+}
+
+priv fn live_ws_handshake(pending: std.sync.Shared<std.sync.Mutex<WsPending>>, meta: http.RequestMeta, req: http.Request, route: WsRoute) -> http.Outcome needs { WsApp, std.sys.Clock } {
+    if (req.header("Sec-WebSocket-Version") ?? "") != "13" {
+        return http.Outcome.Reply(http.problem(426u16, "WebSocket version 13 required").with_header("Sec-WebSocket-Version", "13"))
+    }
+    let key = req.header("Sec-WebSocket-Key") ?? ""
+    let accept = http.websocket_accept_key(key)
+    if accept == "" { return http.Outcome.Reply(http.problem(400u16, "bad Sec-WebSocket-Key")) }
+    if !ws_origin_allowed(route, req.header("Origin") ?? "", req.header("Host") ?? "") {
+        return http.Outcome.Reply(http.problem(403u16, "origin not allowed"))
+    }
+    let busy = ws_pending_busy(pending, ws_now_ms())
+    if busy { return http.Outcome.Reply(http.problem(503u16, "too many WebSocket sessions")) }
+    let pattern: str = match req.route_pattern() { .Some(p) => p.to_owned(), .None => "" }
+    let wr = ws_request_of(req, meta.route_id - LIVE_WS_BASE, pattern)
+    match WsApp.authorize(wr) {
+        WsGate.Reject { status, detail } => return http.Outcome.Reply(http.problem(status, detail)),
+        WsGate.Accept => (),
+    }
+    let proto = ws_pick_protocol(req.header("Sec-WebSocket-Protocol") ?? "", route.subprotocols)
+    let item = (meta.conn_id.raw(), wr, proto.clone(), route.max_message, route.idle_ms)
+    ws_pending_push(pending, move item, ws_now_ms())
+    http.Outcome.Upgrade { head: live_upgrade_head(accept, proto) }
+}
+
+priv fn live_op_id(prefix: str, path: str) -> str {
+    let id = "$prefix"
+    for c in path.chars() {
+        let b: u32 = c
+        let keep = (b >= 97 && b <= 122) || (b >= 65 && b <= 90) || (b >= 48 && b <= 57)
+        if keep { id.push_char(c) } else if !id.ends_with("_") { id.push("_") }
+    }
+    if id.ends_with("_") { id = id[0..id.len() - 1].clone() }
+    id
+}
+
+priv fn live_stream_operation(path: str, prefix: str, summary: str) -> hemotype.schema.Operation {
+    let op = hemotype.schema.Operation.new("get", path)
+    op.operation_id = live_op_id(prefix, path)
+    op.summary = summary.clone()
+    op
+}
+
+priv fn live_stream_response(mut op: hemotype.schema.Operation, media_type: str, description: str) {
+    let ok = hemotype.schema.ResponseDoc.new("200", description)
+    ok.content.push(hemotype.schema.Media.new(media_type, hemotype.schema.Schema.string()))
+    op.responses.push(ok)
+}
+
+/// The OpenAPI operation of a live SSE route: `GET path` answering `text/event-stream`.
+pub fn live_sse_operation(path: str, summary: str) -> hemotype.schema.Operation {
+    let op = live_stream_operation(path, "sse", summary)
+    live_stream_response(mut op, "text/event-stream", "A Server-Sent Events stream that stays open.")
+    op
+}
+
+/// The OpenAPI operation of a pull stream: `GET path` answering a chunked body of `media_type`.
+pub fn live_pull_operation(path: str, media_type: str, summary: str) -> hemotype.schema.Operation {
+    let op = live_stream_operation(path, "stream", summary)
+    live_stream_response(mut op, media_type, "A chunked stream sent while it is produced.")
+    op
+}
+
+/// The OpenAPI operation of a WebSocket route: `GET path` answering `101`, marked with `x-websocket: true`.
+pub fn live_ws_operation(path: str, summary: str) -> hemotype.schema.Operation {
+    let op = hemotype.schema.Operation.new("get", path)
+    op.operation_id = live_op_id("ws", path)
+    op.summary = summary.clone()
+    op.responses.push(hemotype.schema.ResponseDoc.new("101", "Switching Protocols: the connection becomes a WebSocket."))
+    op.extensions.push(("x-websocket", "true"))
+    op
+}
+
+priv fn live_secured(cfg: LiveConfig, mut op: hemotype.schema.Operation) {
+    if cfg.auth is .Some(auth) {
+        let rule = live_rule_for(cfg, op.path)
+        sec_decorate_auth(auth, mut op, rule.0, rule.1)
+    }
+}
+
+/// Documents every SSE and pull route of `cfg`. When `cfg` is secured ([[LiveConfig.secure]]) each operation
+/// carries the same security requirement, scopes and 401/403 responses that the routes enforce.
+pub fn Spec.document_live(move s: Spec, cfg: LiveConfig) -> Spec {
+    for r in cfg.sse_routes {
+        let op = live_sse_operation(r.path, "Live events of topic ${r.topic}")
+        live_secured(cfg, mut op)
+        s.operations.push(op)
+    }
+    for r in cfg.pull_routes {
+        let op = live_pull_operation(r.path, r.media_type, "Stream ${r.route}")
+        live_secured(cfg, mut op)
+        s.operations.push(op)
+    }
+    s
+}
+
+/// Documents a WebSocket route `path` (see [[live_ws_operation]]) without security information.
+pub fn Spec.document_websocket(move s: Spec, path: str, summary: str) -> Spec {
+    s.operations.push(live_ws_operation(path, summary))
+    s
+}
+
+/// Like [[Spec.document_websocket]], with the security of `cfg` ([[LiveConfig.secure]], [[LiveConfig.public_route]],
+/// [[LiveConfig.scopes]]) so the document matches what [[Live]] enforces.
+pub fn Spec.document_websocket_in(move s: Spec, cfg: LiveConfig, path: str, summary: str) -> Spec {
+    let op = live_ws_operation(path, summary)
+    live_secured(cfg, mut op)
+    s.operations.push(op)
+    s
+}

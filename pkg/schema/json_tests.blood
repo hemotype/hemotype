@@ -1,0 +1,23 @@
+namespace hemotype.schema
+
+test "quote escapes quotes, backslashes and control chars and keeps utf-8" {
+    assert hemotype.schema.quote("a\"b") == "\"a\\\"b\""
+    assert hemotype.schema.quote("a\\b") == "\"a\\\\b\""
+    assert hemotype.schema.quote("a\nb") == "\"a\\nb\""
+    assert hemotype.schema.quote("café") == "\"café\""
+}
+
+test "JsonObject keeps insertion order" {
+    let o = hemotype.schema.JsonObject.new()
+    o.put_str("z", "x")
+    o.put_bool("a", true)
+    o.put_u64("n", 7)
+    o.put_raw("r", "[1,2]")
+    assert o.finish() == "{\"z\":\"x\",\"a\":true,\"n\":7,\"r\":[1,2]}"
+}
+
+test "empty JsonObject and json_array" {
+    assert hemotype.schema.JsonObject.new().finish() == "{}"
+    assert hemotype.schema.json_array([]) == "[]"
+    assert hemotype.schema.json_array(["1", "\"a\""]) == "[1,\"a\"]"
+}

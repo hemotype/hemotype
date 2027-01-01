@@ -1,0 +1,196 @@
+namespace hemotype
+
+@derive(std.Json, Eq, Show)
+struct RespUser { id: u64, name: str, password: str }
+
+@derive(std.Json, Eq, Show)
+struct RespUserOut { id: u64, name: str }
+
+@derive(std.Json, Eq, Show)
+struct RespTrim {
+    id: u64,
+    @std.Json(omit_empty: true) note: str = "",
+    @std.Json(omit_empty: true) tag: Option<str> = .None,
+}
+
+@derive(std.Json, Eq, Show, Copy)
+enum RespShape { Circle { r: u64 }, Dot }
+
+@derive(http.Api)
+service RespApi {
+    /// Raw response bypass.
+    @http.get(path: "/raw")
+    fn raw() -> http.Response
+
+    /// Typed body with custom status, header and cookie.
+    @http.post(path: "/users", status: 201)
+    fn create() -> http.With<RespUserOut>
+
+    /// Main status 200, alternative 202.
+    @http.post(path: "/jobs")
+    @http.query_params(queued)
+    fn job(queued: Option<str>) -> http.With<RespTrim>
+
+    /// Output filtering by type.
+    @http.get(path: "/me")
+    fn me() -> RespUserOut
+
+    /// Trimmed.
+    @http.get(path: "/trim")
+    fn trim() -> RespTrim
+
+    /// Map body.
+    @http.get(path: "/map")
+    fn dict() -> Map<str, u64>
+
+    /// Enum body.
+    @http.get(path: "/shape")
+    fn shape() -> RespShape
+}
+
+priv fn resp_user_out(u: RespUser) -> RespUserOut {
+    RespUserOut { id: u.id, name: u.name.clone() }
+}
+
+layer RespApi.Impl: RespApi {
+    fn raw() -> http.Response { hemotype.html(200, "<b>hi</b>").with_header("X-Raw", "1") }
+
+    fn create() -> http.With<RespUserOut> {
+        let w = http.With.new(201u16, RespUserOut { id: 1, name: "ada" })
+        let w2 = w.with_header("X-Id", "1").with_added_header("Set-Cookie", "a=1; Path=/").with_added_header("Set-Cookie", "b=2; Path=/")
+        w2
+    }
+
+    fn job(queued: Option<str>) -> http.With<RespTrim> {
+        let w = http.With.ok(RespTrim { id: 7 })
+        if queued is .Some(_) { w.with_status(202) } else { w }
+    }
+
+    fn me() -> RespUserOut {
+        let u = RespUser { id: 3, name: "bo", password: "hunter2" }
+        resp_user_out(u)
+    }
+
+    fn trim() -> RespTrim { RespTrim { id: 1 } }
+
+    fn dict() -> Map<str, u64> {
+        let m: Map<str, u64> = Map.new()
+        m.insert("a", 1)
+        m
+    }
+
+    fn shape() -> RespShape { RespShape.Circle { r: 2 } }
+}
+
+test "op returning http.Response directly bypasses encoding" {
+    provide { RespApi.Impl, RespApi.Http.App } {
+        let r = http.call(.Get, "/raw")
+        assert r.status == 200
+        assert r.content_type == "text/html; charset=utf-8"
+        assert r.header("X-Raw") == .Some("1")
+        assert mw_body(r) == "<b>hi</b>"
+    }
+}
+
+test "With sets status, headers and repeated cookies and keeps typed body" {
+    provide { RespApi.Impl, RespApi.Http.App } {
+        let r = http.call(.Post, "/users")
+        assert r.status == 201
+        assert r.content_type == "application/json"
+        assert r.header("X-Id") == .Some("1")
+        assert r.headers.contains("Set-Cookie: a=1")
+        assert r.headers.contains("Set-Cookie: b=2")
+        assert mw_body(r) == "{\"id\":1,\"name\":\"ada\"}"
+    }
+}
+
+test "an alternative status 202 next to the main 200" {
+    provide { RespApi.Impl, RespApi.Http.App } {
+        assert http.call(.Post, "/jobs").status == 200
+        assert http.call(.Post, "/jobs?queued=y").status == 202
+    }
+}
+
+test "output filtering by type never leaks the password" {
+    provide { RespApi.Impl, RespApi.Http.App } {
+        let r = http.call(.Get, "/me")
+        assert mw_body(r) == "{\"id\":3,\"name\":\"bo\"}"
+        assert !mw_body(r).contains("hunter2")
+        assert !mw_body(r).contains("password")
+    }
+}
+
+test "omit_empty trims empty fields" {
+    provide { RespApi.Impl, RespApi.Http.App } {
+        assert mw_body(http.call(.Get, "/trim")) == "{\"id\":1}"
+    }
+}
+
+test "Map and enum bodies" {
+    provide { RespApi.Impl, RespApi.Http.App } {
+        assert mw_body(http.call(.Get, "/map")) == "{\"a\":1}"
+        let s: RespShape = std.json.decode(mw_body(http.call(.Get, "/shape")))?
+        assert s == RespShape.Circle { r: 2 }
+    }
+}
+
+test "std.json.encode of any Json value feeds json_text" {
+    let r = hemotype.json_text(200, std.json.encode(RespShape.Dot))
+    assert r.content_type == "application/json"
+    let back: RespShape = std.json.decode(mw_body(r))?
+    assert back == RespShape.Dot
+    assert hemotype.json_text(201, "[1,2]").status == 201
+}
+
+test "html text and respond set content types" {
+    assert hemotype.html(200, "x").content_type == "text/html; charset=utf-8"
+    assert hemotype.text(404, "no").status == 404
+    assert hemotype.text(200, "a").content_type == "text/plain; charset=utf-8"
+    let bytes: Vec<u8> = [1, 2, 3]
+    let r = hemotype.respond(200, "application/x-demo", bytes)
+    assert r.content_type == "application/x-demo"
+    assert r.body.len() == 3
+    assert hemotype.respond(200, "a\r\nb", [1]).status == 500
+}
+
+test "redirect defaults and refuses CR LF" {
+    let r = hemotype.redirect("/next", 307)
+    assert r.status == 307
+    assert r.header("Location") == .Some("/next")
+    assert hemotype.redirect("/x", 303).status == 303
+    let bad = hemotype.redirect("/x\r\nSet-Cookie: a=b", 307)
+    assert bad.status == 500
+    assert bad.header("Set-Cookie") is .None
+    assert bad.header("Location") is .None
+}
+
+test "redirect only accepts 3xx statuses" {
+    assert hemotype.redirect("/x", 200).status == 500
+    assert hemotype.redirect("/x", 299).status == 500
+    assert hemotype.redirect("/x", 400).status == 500
+    assert hemotype.redirect("/x", 300).status == 300
+    assert hemotype.redirect("/x", 399).status == 399
+}
+
+test "with_header replaces and ignores injection" {
+    let r = hemotype.text(200, "x").with_header("X-A", "1")
+    let r2 = hemotype.with_header(r, "X-A", "2")
+    assert r2.header("X-A") == .Some("2")
+    let r3 = hemotype.with_header(r2, "X-B", "v\r\nX-C: 1")
+    assert r3.header("X-B") is .None
+}
+
+test "set_cookie writes attributes and delete_cookie expires" {
+    let spec = CookieSpec { name: "sid", value: "abc", max_age: .Some(60), path: "/app", domain: "example.com", same_site: .Strict }
+    let r = hemotype.set_cookie(hemotype.text(200, "ok"), spec)
+    let line = r.header("Set-Cookie") ?? ""
+    assert line.starts_with("sid=abc; Path=/app; Max-Age=60; SameSite=Strict")
+    assert line.contains("; Secure") && line.contains("; HttpOnly") && line.ends_with("; Domain=example.com")
+    let d = hemotype.delete_cookie(hemotype.text(200, "ok"), "sid", "/app")
+    let dl = d.header("Set-Cookie") ?? ""
+    assert dl.contains("sid=;") && dl.contains("Max-Age=0")
+    let bad = hemotype.set_cookie(hemotype.text(200, "ok"), CookieSpec { name: "a", value: "x; evil=1" })
+    assert bad.status == 500
+    let nosec = hemotype.set_cookie(hemotype.text(200, "ok"), CookieSpec { name: "a", value: "x", same_site: .None, secure: false })
+    assert nosec.status == 500
+}

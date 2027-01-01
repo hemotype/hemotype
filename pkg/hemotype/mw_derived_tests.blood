@@ -1,0 +1,27 @@
+namespace hemotype
+
+/// Tiny derived service: layers must also wrap a `@derive(http.Api)` app.
+@derive(http.Api)
+service MwNotes {
+    /// Greeting.
+    @http.get(path: "/greet")
+    fn greet() -> MwMsg
+}
+
+layer MwNotes.Fixed: MwNotes {
+    fn greet() -> MwMsg { MwMsg { text: mw_test_repeat("hi ", 300) } }
+}
+
+test "layers wrap a derived api service" {
+    let cors = CorsConfig.new().allow_origin("https://a.dev")
+    provide { std.sys.Clock.Test, LogSink.Memory, MwNotes.Fixed, MwNotes.Http.App, Cors(move cors), Gzip(GzipConfig.default()), AccessLog(AccessLogConfig.default()) } {
+        let r = http.call(.Get, "/greet", "Origin: https://a.dev\r\nAccept-Encoding: gzip")
+        assert r.status == 200
+        assert r.header("Content-Encoding") == .Some("gzip")
+        assert r.header("Access-Control-Allow-Origin") == .Some("https://a.dev")
+        let raw = std.compress.gzip.decompress(r.body.as_bytes(), 100_000)?
+        let msg: MwMsg = std.json.decode(std.bytes.to_str(raw.view_of())?)?
+        assert msg.text.len() == 900
+        assert LogSink.lines()[0].contains("\"route\":\"/greet\"")
+    }
+}

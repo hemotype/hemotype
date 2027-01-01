@@ -1,0 +1,444 @@
+namespace hemotype
+
+@derive(std.Json, Eq, Show, hemotype.Model, http.Query)
+@hemotype.Model(forbid_extra: true)
+priv struct FmLogin {
+    @hemotype.Model(min_len: 3)
+    user: str,
+    @hemotype.Model(ge: 1, le: 120)
+    age: u8,
+    remember: bool,
+    tags: Vec<str>,
+}
+
+@derive(std.Json, Eq, Show, hemotype.Model)
+priv struct FmOne {
+    @hemotype.Model(min_len: 2)
+    title: str,
+    @hemotype.Model(format: "binary")
+    avatar: str,
+}
+
+@derive(std.Json, Eq, Show, hemotype.Model)
+priv struct FmMany {
+    @hemotype.Model(format: "binary", min_items: 1, max_items: 3)
+    docs: Vec<str>,
+}
+
+@derive(std.Json, Eq, Show, hemotype.Model)
+priv struct FmNote {
+    @hemotype.Model(min_len: 3)
+    title: str,
+    @hemotype.Model(ge: 1, le: 10)
+    stars: u8,
+    done: bool,
+    tags: Vec<str>,
+    note: Option<str>,
+}
+
+@derive(std.Json, Eq, Show, hemotype.Model)
+priv struct FmAddress {
+    city: str,
+    zip: str,
+}
+
+@derive(std.Json, Eq, Show, hemotype.Model)
+priv struct FmProfile {
+    name: str,
+    address: Option<FmAddress>,
+}
+
+@derive(std.Json, Eq, Show, hemotype.Model)
+priv struct FmCard {
+    @hemotype.Model(min_len: 4)
+    card: str,
+    cvv: u16,
+}
+
+@derive(std.Json, Eq, Show, hemotype.Model)
+priv struct FmBank {
+    iban: str,
+}
+
+/// Form handlers.
+@derive(http.Api, hemotype.ApiMeta)
+priv service FmApi {
+    /// Logs in with an urlencoded form.
+    @http.post(path: "/login")
+    @http.form(creds)
+    fn login(creds: FmLogin) -> str
+
+    /// Uploads one file.
+    @http.post(path: "/upload")
+    @http.raw_body(raw)
+    @http.headers(ct: "Content-Type")
+    @hemotype.param(ct, hidden: true)
+    fn upload(raw: Vec<u8>, ct: str) -> str fails { http.Answered }
+
+    /// Uploads several files.
+    @http.post(path: "/many")
+    @http.raw_body(raw)
+    @http.headers(ct: "Content-Type")
+    @hemotype.param(ct, hidden: true)
+    fn many(raw: Vec<u8>, ct: str) -> str fails { http.Answered }
+
+    /// Form without files.
+    @http.post(path: "/note")
+    @http.raw_body(raw)
+    @http.headers(ct: "Content-Type")
+    @hemotype.param(ct, hidden: true)
+    fn note(raw: Vec<u8>, ct: str) -> str fails { http.Answered }
+
+    /// Optional address group.
+    @http.post(path: "/profile")
+    @http.raw_body(raw)
+    @http.headers(ct: "Content-Type")
+    @hemotype.param(ct, hidden: true)
+    fn profile(raw: Vec<u8>, ct: str) -> str fails { http.Answered }
+
+    /// Pays with a card or a bank.
+    @http.post(path: "/pay")
+    @http.raw_body(raw)
+    @http.headers(ct: "Content-Type")
+    @hemotype.param(ct, hidden: true)
+    fn pay(raw: Vec<u8>, ct: str) -> str fails { http.Answered }
+}
+
+priv fn fm_entries(m: Vec<ModelEntry>, n: Vec<ModelEntry>) -> Vec<ModelEntry> {
+    let out: Vec<ModelEntry> = m.clone()
+    for e in n { out.push(e.clone()) }
+    out
+}
+
+layer FmApi.Impl: FmApi {
+    fn login(creds: FmLogin) -> str { "hello ${creds.user} ${creds.age} ${creds.remember} ${creds.tags.len()}" }
+
+    fn upload(raw: Vec<u8>, ct: str) -> str fails { http.Answered } {
+        let form = form_of(ct, raw, hemotype.multipart.Limits.default())?
+        let m: FmOne = form_model_with(form, FmOne.Model.entries(), "FmOne")?
+        let ups = uploads(form, "avatar")
+        "${m.title}:${m.avatar}:${ups[0].size}:${ups[0].safe_name}"
+    }
+
+    fn many(raw: Vec<u8>, ct: str) -> str fails { http.Answered } {
+        let form = form_of(ct, raw, hemotype.multipart.Limits.default())?
+        let m: FmMany = form_model(form, FmMany.Model.schema())?
+        let names = ""
+        for u in uploads(form, "docs") { names.push("${u.safe_name}=${u.size};") }
+        "${m.docs.len()} ${names}"
+    }
+
+    fn note(raw: Vec<u8>, ct: str) -> str fails { http.Answered } {
+        let form = form_of(ct, raw, hemotype.multipart.Limits.default())?
+        let m: FmNote = form_model(form, FmNote.Model.schema())?
+        "${m.title} ${m.stars} ${m.done} ${m.tags.len()} ${m.note}"
+    }
+
+    fn profile(raw: Vec<u8>, ct: str) -> str fails { http.Answered } {
+        let form = form_of(ct, raw, hemotype.multipart.Limits.default())?
+        let es = fm_entries(FmProfile.Model.entries(), [])
+        let p: FmProfile = form_model_with(form, es, "FmProfile")?
+        let a: Option<FmAddress> = form_model_opt(form, FmAddress.Model.entries(), "FmAddress")?
+        "${p.name} ${p.address} ${a}"
+    }
+
+    fn pay(raw: Vec<u8>, ct: str) -> str fails { http.Answered } {
+        let form = form_of(ct, raw, hemotype.multipart.Limits.default())?
+        let es = fm_entries(FmCard.Model.entries(), FmBank.Model.entries())
+        let pick = form_pick(form, es, ["FmCard", "FmBank"])?
+        if pick.index == 0 {
+            let c: FmCard = std.json.decode(pick.json) ?? fail hemotype.problem(500, "decode")
+            return "card ${c.card}"
+        }
+        let b: FmBank = std.json.decode(pick.json) ?? fail hemotype.problem(500, "decode")
+        "bank ${b.iban}"
+    }
+}
+
+priv fn fm_models() -> Vec<ModelEntry> {
+    let es = fm_entries(FmLogin.Model.entries(), FmOne.Model.entries())
+    es = fm_entries(es, FmMany.Model.entries())
+    es = fm_entries(es, FmNote.Model.entries())
+    es = fm_entries(es, FmProfile.Model.entries())
+    es = fm_entries(es, FmCard.Model.entries())
+    fm_entries(es, FmBank.Model.entries())
+}
+
+priv fn fm_spec() -> Spec {
+    Spec.new("Forms").models(fm_models())
+        .form("upload", "FmOne").form("many", "FmMany").form("note", "FmNote")
+        .form("profile", "FmProfile").form_union("pay", ["FmCard", "FmBank"])
+        .form_file_type("upload", "avatar", "image/png")
+        .api(FmApi.Http.contract(), FmApi.Api.meta())
+}
+
+priv const FM_URLENC: str = "Content-Type: application/x-www-form-urlencoded"
+
+priv fn fm_text(r: http.Response) -> str {
+    match r.body {
+        .Text(t) => t.clone(),
+        _ => "",
+    }
+}
+
+priv fn fm_field(name: str, value: str) -> hemotype.multipart.Field {
+    hemotype.multipart.Field { name: name.clone(), value: value.clone() }
+}
+
+priv fn fm_file(field: str, filename: str, data: str) -> hemotype.multipart.FilePart {
+    hemotype.multipart.FilePart { field: field.clone(), filename: filename.clone(), content_type: "text/plain", headers: [], data: std.bytes.of_str(data) }
+}
+
+priv fn fm_multipart(fields: Vec<hemotype.multipart.Field>, files: Vec<hemotype.multipart.FilePart>) -> str {
+    std.text.from_utf8_lossy(hemotype.multipart.encode_multipart("XBOUNDARY", fields, files))
+}
+
+priv const FM_MULTI: str = "Content-Type: multipart/form-data; boundary=XBOUNDARY"
+
+priv fn fm_errors(r: http.Response) -> Vec<str> {
+    let out: Vec<str> = []
+    let text = fm_text(r)
+    for i in 0..64u64 {
+        let rule = e2e_at(text, ["errors", "#${i}", "rule"])
+        if rule == "<none>" { break }
+        out.push("${e2e_at(text, ["errors", "#${i}", "field"])}:${rule}")
+    }
+    out
+}
+
+test "forms urlencoded: valid model reaches the handler" {
+    provide { FmApi.Impl, FmApi.Http.App, App(move fm_spec()) } {
+        let r = http.call(.Post, "/login", FM_URLENC, "user=ann&age=30&remember=true&tags=a&tags=b")
+        assert r.status == 200
+        assert fm_text(r) == "hello ann 30 true 2"
+    }
+}
+
+test "forms urlencoded: three errors at once" {
+    provide { FmApi.Impl, FmApi.Http.App, App(move fm_spec()) } {
+        let r = http.call(.Post, "/login", FM_URLENC, "user=an&age=500&remember=true")
+        assert r.status == 422
+        let errs = fm_errors(r)
+        assert errs.len() == 3
+        assert errs.contains("\"user\":\"min_len\"")
+        assert errs.contains("\"age\":\"le\"")
+        assert errs.contains("\"tags\":\"required\"")
+    }
+}
+
+test "forms urlencoded: a boolean must be one the decoder reads, repeated keys become arrays" {
+    provide { FmApi.Impl, FmApi.Http.App, App(move fm_spec()) } {
+        let r = http.call(.Post, "/login", FM_URLENC, "user=ann&age=3&remember=maybe&tags=x")
+        assert r.status == 422
+        assert fm_errors(r) == ["\"remember\":\"type\""]
+        let ok = http.call(.Post, "/login", FM_URLENC, "user=ann&age=3&remember=0&tags=x&tags=y&tags=z")
+        assert fm_text(ok) == "hello ann 3 false 3"
+    }
+}
+
+test "forms urlencoded: an extra field is refused when the model forbids it" {
+    provide { FmApi.Impl, FmApi.Http.App, App(move fm_spec()) } {
+        let r = http.call(.Post, "/login", FM_URLENC, "user=ann&age=3&remember=1&tags=x&admin=1")
+        assert r.status == 422
+        assert fm_errors(r) == ["\"admin\":\"extra\""]
+    }
+}
+
+test "forms urlencoded: a JSON body to a form operation is 415" {
+    provide { FmApi.Impl, FmApi.Http.App, App(move fm_spec()) } {
+        let r = http.call(.Post, "/login", "Content-Type: application/json", "{\"user\":\"ann\"}")
+        assert r.status == 415
+    }
+}
+
+test "forms multipart: one file and fields" {
+    provide { FmApi.Impl, FmApi.Http.App, App(move fm_spec()) } {
+        let body = fm_multipart([fm_field("title", "Me")], [fm_file("avatar", "../../me.png", "12345")])
+        let r = http.call(.Post, "/upload", FM_MULTI, body)
+        assert r.status == 200
+        assert fm_text(r) == "Me:me.png:5:me.png"
+    }
+}
+
+test "forms multipart: several files in one field" {
+    provide { FmApi.Impl, FmApi.Http.App, App(move fm_spec()) } {
+        let body = fm_multipart([], [fm_file("docs", "a.txt", "aa"), fm_file("docs", "b.txt", "bbb")])
+        let r = http.call(.Post, "/many", FM_MULTI, body)
+        assert r.status == 200
+        assert fm_text(r) == "2 a.txt=2;b.txt=3;"
+        let none = http.call(.Post, "/many", FM_MULTI, fm_multipart([], []))
+        assert none.status == 422
+        assert fm_errors(none) == ["\"docs\":\"min_items\""]
+        let four = fm_multipart([], [fm_file("docs", "1", "x"), fm_file("docs", "2", "x"), fm_file("docs", "3", "x"), fm_file("docs", "4", "x")])
+        let r4 = http.call(.Post, "/many", FM_MULTI, four)
+        assert fm_errors(r4) == ["\"docs\":\"max_items\""]
+    }
+}
+
+test "forms multipart: form-only with coercion and checkbox" {
+    provide { FmApi.Impl, FmApi.Http.App, App(move fm_spec()) } {
+        let body = fm_multipart([fm_field("title", "milk"), fm_field("stars", "4"), fm_field("done", "on"), fm_field("tags", "a"), fm_field("tags", "b")], [])
+        let r = http.call(.Post, "/note", FM_MULTI, body)
+        assert r.status == 200
+        assert fm_text(r) == "milk 4 true 2 Option.None"
+        let unchecked = fm_multipart([fm_field("title", "milk"), fm_field("stars", "4"), fm_field("tags", "a")], [])
+        assert fm_text(http.call(.Post, "/note", FM_MULTI, unchecked)) == "milk 4 false 1 Option.None"
+        let url = http.call(.Post, "/note", FM_URLENC, "title=tea&stars=2&tags=x&note=hot")
+        assert fm_text(url) == "tea 2 false 1 Option.Some { value: hot }"
+    }
+}
+
+test "forms multipart: a missing required file is a 422" {
+    provide { FmApi.Impl, FmApi.Http.App, App(move fm_spec()) } {
+        let r = http.call(.Post, "/upload", FM_MULTI, fm_multipart([fm_field("title", "Me")], []))
+        assert r.status == 422
+        assert fm_errors(r) == ["\"avatar\":\"required\""]
+        let bad = http.call(.Post, "/upload", FM_MULTI, fm_multipart([fm_field("title", "M")], []))
+        assert fm_errors(bad).len() == 2
+    }
+}
+
+test "forms multipart: limits answer 413 and a broken body 400" {
+    let spec = fm_spec().form_limits(hemotype.multipart.Limits.default().with_max_part_bytes(8))
+    provide { FmApi.Impl, FmApi.Http.App, App(move spec) } {
+        let big = fm_multipart([fm_field("title", "Me")], [fm_file("avatar", "a.bin", "0123456789")])
+        assert http.call(.Post, "/upload", FM_MULTI, big).status == 413
+        let broken = http.call(.Post, "/upload", "Content-Type: multipart/form-data", "xx")
+        assert broken.status == 400
+        let torn = http.call(.Post, "/upload", FM_MULTI, "--XBOUNDARY\r\nContent-Disposition: form-data; name=\"title\"\r\n\r\nnever ends")
+        assert torn.status == 400
+    }
+}
+
+test "forms multipart: limits also apply to the helper" {
+    let body = std.bytes.of_str(fm_multipart([fm_field("a", "1"), fm_field("b", "2")], []))
+    let limits = hemotype.multipart.Limits.default().with_max_fields(1)
+    let r = try form_of("multipart/form-data; boundary=XBOUNDARY", body, limits)
+    assert r is .Err(_)
+    let e = try form_of("text/plain", body, limits)
+    assert e is .Err(_)
+}
+
+test "forms: optional model group is absent, present or incomplete" {
+    provide { FmApi.Impl, FmApi.Http.App, App(move fm_spec()) } {
+        let absent = http.call(.Post, "/profile", FM_URLENC, "name=Ann")
+        assert fm_text(absent) == "Ann Option.None Option.None"
+        let full = http.call(.Post, "/profile", FM_URLENC, "name=Ann&address.city=Lima&address.zip=15")
+        assert full.status == 200
+        assert fm_text(full) == "Ann Option.Some { value: FmAddress { city: Lima, zip: 15 } } Option.None"
+        let half = http.call(.Post, "/profile", FM_URLENC, "name=Ann&address.city=Lima")
+        assert half.status == 422
+        assert fm_errors(half) == ["\"address.zip\":\"required\""]
+    }
+}
+
+test "forms: a union of models picks the first match or reports the closest" {
+    provide { FmApi.Impl, FmApi.Http.App, App(move fm_spec()) } {
+        let bank = http.call(.Post, "/pay", FM_URLENC, "iban=PE001")
+        assert fm_text(bank) == "bank PE001"
+        let card = http.call(.Post, "/pay", FM_URLENC, "card=4111&cvv=123")
+        assert fm_text(card) == "card 4111"
+        let near = http.call(.Post, "/pay", FM_URLENC, "card=41&cvv=123")
+        assert near.status == 422
+        assert fm_errors(near) == ["\"card\":\"min_len\""]
+    }
+}
+
+test "forms: uploads keep raw and safe names" {
+    let body = std.bytes.of_str(fm_multipart([], [fm_file("f", "..\\..\\etc/passwd", "root")]))
+    let form = form_of("multipart/form-data; boundary=XBOUNDARY", body, hemotype.multipart.Limits.default())?
+    let ups = uploads(form, "f")
+    assert ups.len() == 1
+    assert ups[0].safe_name == "passwd"
+    assert ups[0].filename == "..\\..\\etc/passwd"
+    assert ups[0].size == 4
+    assert ups[0].content_type == "text/plain"
+    assert uploads(form, "g").len() == 0
+}
+
+test "forms: spooling writes the bytes under the safe name and can be removed" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        std.sys.Fs.create_dir("/spool")?
+        let u = Upload { field: "f", filename: "../x.bin", safe_name: "x.bin", content_type: "", size: 5, data: std.bytes.of_str("hello") }
+        let path = u.spool("/spool")?
+        assert std.text.starts_with(path, "/spool/")
+        assert std.text.ends_with(path, "-x.bin")
+        assert std.sys.Fs.read(path)? == std.bytes.of_str("hello")
+        assert (u.spool_over(10, "/spool")?) is .None
+        Upload.discard(path)
+        let big = u.spool_over(2, "/spool")?
+        assert big is .Some(_)
+        Upload.discard(big ?? "")
+        let gone = try std.sys.Fs.read(path)
+        assert gone is .Err(_)
+    }
+}
+
+test "forms: openapi documents urlencoded and multipart bodies" {
+    provide { FmApi.Impl, FmApi.Http.App, App(move fm_spec()) } {
+        let j = fm_text(http.call(.Get, "/openapi.json"))
+        assert e2e_at(j, ["paths", "/login", "post", "requestBody", "content", "application/x-www-form-urlencoded", "schema", "$$ref"]) == "\"#/components/schemas/FmLogin\""
+        assert e2e_at(j, ["paths", "/login", "post", "requestBody", "content", "application/json"]) == "<none>"
+        assert e2e_at(j, ["paths", "/many", "post", "requestBody", "content", "multipart/form-data", "schema", "properties", "docs", "type"]) == "\"array\""
+        assert e2e_at(j, ["paths", "/pay", "post", "requestBody", "content", "multipart/form-data", "schema", "oneOf", "#1", "$$ref"]) == "\"#/components/schemas/FmBank\""
+        assert e2e_at(j, ["paths", "/many", "post", "requestBody", "content", "application/octet-stream"]) == "<none>"
+        assert e2e_at(j, ["paths", "/upload", "post", "requestBody", "content", "multipart/form-data", "schema", "properties", "avatar", "format"]) == "\"binary\""
+        assert e2e_at(j, ["paths", "/upload", "post", "requestBody", "content", "multipart/form-data", "schema", "properties", "avatar", "contentMediaType"]) == "\"image/png\""
+        assert e2e_at(j, ["components", "schemas", "FmMany", "properties", "docs", "type"]) == "\"array\""
+        assert e2e_at(j, ["components", "schemas", "FmMany", "properties", "docs", "items", "format"]) == "\"binary\""
+        assert e2e_at(j, ["components", "schemas", "FmLogin", "additionalProperties"]) == "false"
+    }
+}
+
+test "forms: form_model_opt is None without the group fields and Some with them" {
+    let none = form_of("application/x-www-form-urlencoded", std.bytes.of_str("zzz=1"), hemotype.multipart.Limits.default())?
+    let a: Option<FmAddress> = form_model_opt(none, FmAddress.Model.entries(), "FmAddress")?
+    assert a is .None
+    let some = form_of("application/x-www-form-urlencoded", std.bytes.of_str("city=Lima&zip=15"), hemotype.multipart.Limits.default())?
+    let b: Option<FmAddress> = form_model_opt(some, FmAddress.Model.entries(), "FmAddress")?
+    assert b == .Some(FmAddress { city: "Lima", zip: "15" })
+}
+
+priv layer FmNoRandom: std.sys.Random {
+    fn bytes(_n: u64) -> Vec<u8> fails { std.os.Errno } { fail std.os.Errno { code: 5 } }
+}
+
+priv fn r3_upload(name: str, text: str) -> Upload {
+    Upload { field: "f", filename: name.clone(), safe_name: name.clone(), content_type: "", size: text.len(), data: std.bytes.of_str(text) }
+}
+
+test "forms: spool fails when the random source fails instead of using an empty tag" {
+    provide { std.sys.MemFs, FmNoRandom } {
+        std.sys.Fs.create_dir("/spool")?
+        let r = try r3_upload("a.bin", "x").spool("/spool")
+        assert r is .Err(_)
+        assert std.sys.Fs.list("/spool")?.len() == 0
+    }
+}
+
+test "forms: spool never overwrites an existing name and leaves no temporary file" {
+    provide { std.sys.MemFs, std.sys.Random.Fixed } {
+        std.sys.Fs.create_dir("/spool")?
+        let first = r3_upload("a.bin", "one").spool("/spool")?
+        let again = try r3_upload("a.bin", "two").spool("/spool")
+        assert again is .Err(_)
+        assert std.sys.Fs.read(first)? == std.bytes.of_str("one")
+        let names = std.sys.Fs.list("/spool")?
+        assert names.len() == 1
+        let missing = try r3_upload("a.bin", "x").spool("/nope")
+        assert missing is .Err(_)
+        assert std.sys.Fs.exists("/nope")? == false
+    }
+}
+
+test "forms: a spooled file on the real filesystem has mode 0600" {
+    provide { std.sys.SystemFs, std.sys.Random.Live } {
+        let dir = "r3-spool-test-dir"
+        std.sys.Fs.make_dir_all(dir)?
+        let path = r3_upload("m.bin", "secret").spool(dir)?
+        let mode = std.sys.Fs.stat(path)?.mode
+        Upload.discard(path)
+        std.sys.Fs.remove_tree(dir)?
+        assert mode & 511u16 == 384u16
+    }
+}

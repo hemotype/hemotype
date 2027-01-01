@@ -1,0 +1,379 @@
+namespace hemotype.cli
+
+/// What `hemotype doctor` learned about this machine.
+@derive(Eq, Show)
+pub struct DoctorFacts {
+    os: str,
+    arch: str,
+    os_version: str,
+    blood_version: Option<str>,
+    pinned: Option<str>,
+    clang: Option<str>,
+    cache_dir: str,
+    cache_writable: bool,
+    port: u16,
+    port_free: bool,
+    in_project: bool,
+    grants_ok: bool,
+    optional: Vec<(str, bool)>,
+}
+
+/// The outcome of one check.
+@derive(Copy, Eq, Show)
+pub enum CheckStatus {
+    Ok,
+    Warn,
+    Fail,
+    Skip,
+}
+
+/// One line of the doctor report; `fix` is empty unless there is something to do.
+@derive(Eq, Show)
+pub struct Check {
+    id: str,
+    status: CheckStatus,
+    detail: str,
+    fix: str,
+}
+
+priv fn doc_check(id: str, status: CheckStatus, detail: str, fix: str) -> Check {
+    Check { id: id.clone(), status: status, detail: detail.clone(), fix: fix.clone() }
+}
+
+priv fn doc_major(version: str) -> u64 {
+    let dot = version.find(".") ?? version.len()
+    let head = version[0..dot].clone()
+    std.num.parse_u64(head) catch { std.Malformed { .. } => 0u64, std.Overflow { .. } => 0u64 }
+}
+
+priv fn doc_blood(f: DoctorFacts) -> Check {
+    match f.blood_version {
+        .Some(v) => doc_check("blood", .Ok, "blood $v", "")
+        .None => doc_check("blood", .Fail, "blood is not on PATH", "curl -fsSL https://blood-lang.org/install.sh | sh, then add export PATH=\"$$HOME/.blood/bin:$$PATH\" to your shell profile")
+    }
+}
+
+priv fn doc_toolchain(f: DoctorFacts) -> Check {
+    match f.pinned {
+        .None => doc_check("toolchain", .Skip, "no toolchain pin found in workspace.blood", "")
+        .Some(pin) => match f.blood_version {
+            .None => doc_check("toolchain", .Skip, "pin $pin, blood not found", "")
+            .Some(v) => {
+                if v == pin {
+                    doc_check("toolchain", .Ok, "pinned $pin matches", "")
+                } else {
+                    doc_check("toolchain", .Warn, "pinned $pin, installed $v", "blood toolchain install $pin")
+                }
+            }
+        }
+    }
+}
+
+priv fn doc_platform(f: DoctorFacts) -> Check {
+    let label = "${f.os} ${f.arch} ${f.os_version}"
+    if f.os == "macos" {
+        if f.arch != "arm64" {
+            return doc_check("platform", .Fail, "$label: macOS needs Apple silicon (arm64)", "use an arm64 Mac or a Linux machine")
+        }
+        if doc_major(f.os_version) < 15 {
+            return doc_check("platform", .Fail, "$label: macOS 15 or newer is required", "update macOS to version 15 or newer")
+        }
+        return doc_check("platform", .Ok, label, "")
+    }
+    if f.os == "linux" {
+        return doc_check("platform", .Ok, label, "")
+    }
+    if f.os == "windows" {
+        return doc_check("platform", .Warn, "$label: Windows support is experimental", "use WSL2 with a Linux image for a supported setup")
+    }
+    doc_check("platform", .Warn, "$label: not a tested platform", "")
+}
+
+priv fn doc_build_tools(f: DoctorFacts) -> Check {
+    match f.clang {
+        .Some(v) => doc_check("build-tools", .Ok, v, "")
+        .None => {
+            let fix = if f.os == "macos" { "xcode-select --install" } else { "install clang with your package manager" }
+            doc_check("build-tools", .Fail, "clang was not found", fix)
+        }
+    }
+}
+
+priv fn doc_cache(f: DoctorFacts) -> Check {
+    if f.cache_writable {
+        return doc_check("cache", .Ok, "${f.cache_dir} is writable", "")
+    }
+    doc_check("cache", .Fail, "${f.cache_dir} is not writable", "make the folder writable: chmod u+w ${doc_quote(f.cache_dir)}")
+}
+
+priv fn doc_port(f: DoctorFacts) -> Check {
+    if f.port_free {
+        return doc_check("port", .Ok, "127.0.0.1:${f.port} is free", "")
+    }
+    doc_check("port", .Warn, "127.0.0.1:${f.port} is in use", "pass another port: hemotype dev --port N")
+}
+
+priv fn doc_project(f: DoctorFacts) -> Check {
+    if !f.in_project {
+        return doc_check("project", .Skip, "no package.blood in this folder", "")
+    }
+    if f.grants_ok {
+        return doc_check("project", .Ok, "package.blood lists the grants", "")
+    }
+    doc_check("project", .Fail, "package.blood has no grants for the framework dependencies", "add the grants listed in docs/install.md#grants, then run blood pkg lock")
+}
+
+priv fn doc_purpose(tool: str) -> str {
+    if tool == "podman" {
+        return "runs the container demos"
+    }
+    if tool == "docker" {
+        return "runs the container demos when podman is absent"
+    }
+    if tool == "uv" {
+        return "runs the Python tools of the docs and benchmarks"
+    }
+    if tool == "oha" {
+        return "load generator for the benchmarks"
+    }
+    "optional"
+}
+
+/// Turns the facts into the ordered list of checks.
+pub fn doctor_checks(f: DoctorFacts) -> Vec<Check> {
+    let out: Vec<Check> = [doc_blood(f), doc_toolchain(f), doc_platform(f), doc_build_tools(f), doc_cache(f), doc_port(f), doc_project(f)]
+    for t in f.optional {
+        let id = "optional:${t.0}"
+        if t.1 {
+            out.push(doc_check(id, .Ok, "found", ""))
+        } else {
+            out.push(doc_check(id, .Skip, "not found; ${doc_purpose(t.0)}", ""))
+        }
+    }
+    out
+}
+
+priv fn doc_label(s: CheckStatus) -> str {
+    match s {
+        .Ok => "ok  "
+        .Warn => "warn"
+        .Fail => "FAIL"
+        .Skip => "skip"
+    }
+}
+
+priv fn doc_word(s: CheckStatus) -> str {
+    match s {
+        .Ok => "ok"
+        .Warn => "warn"
+        .Fail => "fail"
+        .Skip => "skip"
+    }
+}
+
+/// The text report, one line per check and a summary line.
+pub fn doctor_text(checks: Vec<Check>) -> str {
+    let s = ""
+    let n_ok = 0u64
+    let n_warn = 0u64
+    let n_fail = 0u64
+    let n_skip = 0u64
+    for c in checks {
+        let id = c.id.clone()
+        while id.len() < 12 {
+            id.push(" ")
+        }
+        s.push("${doc_label(c.status)} $id ${c.detail}\n")
+        if c.status == CheckStatus.Warn || c.status == CheckStatus.Fail {
+            s.push("  fix: ${c.fix}\n")
+        }
+        match c.status {
+            .Ok => n_ok = n_ok + 1
+            .Warn => n_warn = n_warn + 1
+            .Fail => n_fail = n_fail + 1
+            .Skip => n_skip = n_skip + 1
+        }
+    }
+    s.push("doctor: $n_ok ok, $n_warn warn, $n_fail fail, $n_skip skipped\n")
+    s
+}
+
+priv fn doc_json_str(text: str) -> str {
+    let s = "\""
+    for c in text.chars() {
+        let code: u32 = c
+        if code == 34u32 {
+            s.push("\\\"")
+        } else if code == 92u32 {
+            s.push("\\\\")
+        } else if code == 10u32 {
+            s.push("\\n")
+        } else if code == 13u32 {
+            s.push("\\r")
+        } else if code == 9u32 {
+            s.push("\\t")
+        } else if code < 32u32 {
+            s.push("\\u00")
+            std.text.push_hex_u64_upper(mut s, code.to_u64(), 2)
+        } else {
+            s.push_char(c)
+        }
+    }
+    s.push("\"")
+    s
+}
+
+/// The JSON report: `{"checks":[{"id","status","detail","fix"}],"ok":bool}`.
+pub fn doctor_json(checks: Vec<Check>) -> str {
+    let s = "{\"checks\":["
+    let first = true
+    for c in checks.clone() {
+        if !first {
+            s.push(",")
+        }
+        first = false
+        s.push("{\"id\":${doc_json_str(c.id)},\"status\":\"${doc_word(c.status)}\",\"detail\":${doc_json_str(c.detail)},\"fix\":${doc_json_str(c.fix)}}")
+    }
+    s.push("],\"ok\":${exit_code(checks) == 0u8}}")
+    s
+}
+
+/// 1 when any check failed, else 0.
+pub fn exit_code(checks: Vec<Check>) -> u8 {
+    for c in checks {
+        if c.status == CheckStatus.Fail {
+            return 1u8
+        }
+    }
+    0u8
+}
+
+priv fn doc_run(program: str, args: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    let c = std.sys.command(program)
+    c.args = args.clone()
+    let r = try { std.sys.Process.run_status(c)? }
+    match r {
+        .Ok(out) => {
+            if out.status == (std.sys.Exit.Code { code: 0u8 }) { .Some(out.stdout.clone()) } else { .None }
+        }
+        .Err(_) => .None
+    }
+}
+
+priv fn doc_first_line(text: str) -> str {
+    let nl = text.find("\n") ?? text.len()
+    text[0..nl].clone()
+}
+
+priv fn doc_second_word(line: str) -> str {
+    let sp = line.find(" ") ?? 0
+    if sp == 0 {
+        return line.clone()
+    }
+    let rest = line[sp + 1..line.len()].clone()
+    let end = rest.find(" ") ?? rest.len()
+    rest[0..end].clone()
+}
+
+priv fn doc_pin() -> Option<str> needs { std.sys.Fs } {
+    let here = "workspace.blood"
+    let text = if std.sys.Fs.exists(here) ?? false { std.sys.Fs.read_text(here) ?? "" } else { "" }
+    let at = text.find("toolchain: \"") ?? 0
+    if at == 0 {
+        return .None
+    }
+    let rest = text[at + 12..text.len()].clone()
+    let end = rest.find("\"") ?? 0
+    if end == 0 {
+        return .None
+    }
+    .Some(rest[0..end].clone())
+}
+
+priv fn doc_writable(dir: str) -> bool needs { std.sys.Fs } {
+    let here = dir.clone()
+    for _k in 0..16 {
+        if std.sys.Fs.exists(here) ?? false {
+            let st = try { std.sys.Fs.stat(here)? }
+            return match st {
+                .Ok(s) => (s.mode & 128u16) != 0u16
+                .Err(_) => false
+            }
+        }
+        here = std.path.parent(here) ?? "/"
+    }
+    false
+}
+
+priv fn doc_port_free(port: u16) -> bool needs { std.sys.Net } {
+    let r = try {
+        let fd = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions { backlog: 1i32 })?
+        std.sys.Net.close(move fd)?
+    }
+    r is .Ok(_)
+}
+
+priv fn doc_grants_ok(text: str) -> bool {
+    let at = text.find("Dep { name: \"hemotype\"") ?? text.len() + 1
+    if at > text.len() {
+        return true
+    }
+    let rest = text[at..text.len()].clone()
+    let eol = rest.find("\n") ?? rest.len()
+    let line = rest[0..eol].clone()
+    if !line.contains("source: .Git") && !line.contains("source: .Path") {
+        return true
+    }
+    text.contains("Grant {")
+}
+
+priv fn doc_cache_dir(home: str, xdg: str) -> str {
+    let base = if xdg.is_empty() { std.path.join(home, ".cache") } else { xdg.clone() }
+    std.path.join(base, "blood")
+}
+
+priv fn doc_quote(path: str) -> str {
+    "'${std.text.replace(path, "'", "'\\''")}'"
+}
+
+/// Detects tools and reads the environment; it never starts, stops or configures anything.
+pub fn gather_facts(port: u16) -> DoctorFacts needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net } {
+    let uname = doc_run("uname", ["-s"]) ?? ""
+    let os = doc_first_line(uname).lower()
+    let arch = doc_first_line(doc_run("uname", ["-m"]) ?? "")
+    let version = if os == "darwin" { doc_first_line(doc_run("sw_vers", ["-productVersion"]) ?? "") } else { doc_first_line(doc_run("uname", ["-r"]) ?? "") }
+    let os_name = if os == "darwin" { "macos" } else { os.clone() }
+    let blood = doc_run("blood", ["--version"])
+    let blood_version: Option<str> = match blood {
+        .Some(t) => .Some(doc_second_word(doc_first_line(t)))
+        .None => .None
+    }
+    let clang_out = doc_run("clang", ["--version"])
+    let clang: Option<str> = match clang_out {
+        .Some(t) => .Some(doc_first_line(t))
+        .None => .None
+    }
+    let home = std.sys.Env.var("HOME") ?? "."
+    let cache_dir = doc_cache_dir(home, std.sys.Env.var("XDG_CACHE_HOME") ?? "")
+    let pkg_text = if std.sys.Fs.exists("package.blood") ?? false { std.sys.Fs.read_text("package.blood") ?? "" } else { "" }
+    let in_project = !pkg_text.is_empty()
+    let optional: Vec<(str, bool)> = []
+    for t in ["podman", "docker", "uv", "oha"] {
+        optional.push((t.clone(), (doc_run(t, ["--version"])) is .Some(_)))
+    }
+    DoctorFacts {
+        os: os_name,
+        arch,
+        os_version: version,
+        blood_version,
+        pinned: doc_pin(),
+        clang,
+        cache_dir: cache_dir.clone(),
+        cache_writable: doc_writable(cache_dir),
+        port,
+        port_free: doc_port_free(port),
+        in_project,
+        grants_ok: doc_grants_ok(pkg_text),
+        optional,
+    }
+}
